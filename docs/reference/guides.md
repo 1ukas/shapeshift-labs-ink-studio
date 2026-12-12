@@ -343,6 +343,7 @@ All checked-in guides, indexed by title and section headings.
 - [Measure sections along a path](../path-sections.md)
 - [Shared PBR materials](../pbr-materials.md)
 - [Groove from a performance](../performance-groove.md)
+- [Procedural character motion](../performance-motion.md)
 - [Performance-driven mouth cels](../performance-mouth-cels.md)
 - [Persistent spatial fields](../persistent-spatial-fields.md)
 - [Phrase composer](../phrase-composer.md)

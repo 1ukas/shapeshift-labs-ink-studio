@@ -172,6 +172,23 @@ Members and callable signatures come from the public entry point. Guide links po
 | `KIT.pbr.splatNormal` | function | `(world, i, frame, M)` | [guide](../pbr-materials.md), [source](../../src/pbr-materials.js) |
 | `KIT.pbr.uniforms` | function | `(plan, ramps = rampTable(plan))` | [guide](../pbr-materials.md), [source](../../src/pbr-materials.js) |
 
+## KIT.performanceMotion
+
+| Member | Kind | Signature or value | Guides and source |
+| --- | --- | --- | --- |
+| `KIT.performanceMotion` | namespace |  | [guide](../performance-motion.md) |
+| `KIT.performanceMotion.accent` | function | `(t,amount=.35,keys=1)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.clamp` | function | `(x,a=0,b=1)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.curve` | function | `(keys,{loop=false}={})` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.drop` | function | `(hip,ankle,span,maxDrop)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.pulse` | function | `(t,start,peak,end)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.reach` | function | `(a,b,minFlex)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.smooth` | function | `(x)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.spring` | function | `(initial=0)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.stride` | function | `(phase,length,duty,lift,curl=0)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.style` | function | `(exaggeration,weight,elasticity,anticipation,followThrough,limits)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+| `KIT.performanceMotion.wrap` | function | `(p)` | [guide](../performance-motion.md), [source](../../src/kit/k2-performance.js) |
+
 ## KIT.pick
 
 | Member | Kind | Signature or value | Guides and source |
