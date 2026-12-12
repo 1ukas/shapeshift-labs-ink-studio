@@ -112,7 +112,7 @@ Members and callable signatures come from the public entry point. Guide links po
 
 | Member | Kind | Signature or value | Guides and source |
 | --- | --- | --- | --- |
-| `KIT.ik2` | function | `(a, target, l1, l2, pole)` | [guide](../motion-matching.md), [source](../../src/kit/k2-motion.js) |
+| `KIT.ik2` | function | `(a, target, l1, l2, pole)` | [guide](../motion-matching.md), [guide](../performance-motion.md), [source](../../src/kit/k2-motion.js) |
 
 ## KIT.inside
 

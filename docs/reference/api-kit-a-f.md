@@ -560,7 +560,7 @@ Members and callable signatures come from the public entry point. Guide links po
 | `KIT.anim.show` | function | `(anim, s, pal, o)` | [guide](../../README.md#animation-and-puppets), [source](../../src/kit/kh-animate.js) |
 | `KIT.anim.solo` | function | `(group, keys, time)` | [guide](../../README.md#animation-and-puppets), [source](../../src/kit/kh-animate.js) |
 | `KIT.anim.soloPose` | function | `(group, keys, time, pose)` | [guide](../../README.md#animation-and-puppets), [source](../../src/kit/kh-animate.js) |
-| `KIT.anim.spring` | function | `(value, velocity, target, dt, frequency, ratio)` | [guide](../../README.md#animation-and-puppets), [source](../../src/kit/kh-animate.js) |
+| `KIT.anim.spring` | function | `(value, velocity, target, dt, frequency, ratio)` | [guide](../performance-motion.md), [guide](../../README.md#animation-and-puppets), [source](../../src/kit/kh-animate.js) |
 | `KIT.anim.stateGraph` | namespace |  | [guide](../../README.md#animation-and-puppets) |
 | `KIT.anim.stateGraph.create` | function | `(spec)` | [guide](../headless-authoring.md#materials-artwork-and-animation-signals), [guide](../../README.md#animation-and-puppets), [source](../../src/kit/pas-animation-states.js) |
 | `KIT.anim.steer` | function | `(m, state, at, forward, target, dt)` | [guide](../../README.md#animation-and-puppets), [source](../../src/kit/kh-animate.js) |
