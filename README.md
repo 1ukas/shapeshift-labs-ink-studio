@@ -352,6 +352,8 @@ The larger [lab/data-shrine.json](lab/data-shrine.json) demonstrates joins, fold
 
 ## Animation and puppets
 
+[Procedural character motion](docs/performance-motion.md) adds distance-driven strides, hip correction, keyed accents and bounded follow-through to existing clips.
+
 Named framing targets, rails, occlusion avoidance, and shot blends work across the CPU and WebGL renderers. [Camera rigs and staging](docs/camera-rigs.md)
 
 Tables, spatial features, and time series can drive shared parameters and simulation queries with declared types, units, coordinate systems, and missing-value policies. [Typed data inputs](docs/typed-data-inputs.md)
