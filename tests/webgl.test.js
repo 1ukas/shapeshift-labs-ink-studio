@@ -73,6 +73,24 @@ test('the GPU pipeline chooses the full shader as soon as a visual feature turns
   assert.throws(() => pipeline.draw(), /disposed/);
 });
 
+test('direct splat draws have a lazy, independent vertex array and leave sorted draws intact', async () => {
+  const { createSplatPipeline } = await import('../webgl.mjs');
+  const { gl, calls } = testContext();
+  const pipeline = createSplatPipeline(gl);
+  pipeline.setOrder(Int32Array.of(0, 1));
+  const direct = pipeline.programFor({ opaque: true });
+  assert.ok(direct.opaqueVAO);
+  assert.equal(pipeline.programFor({ opaque: true }), direct);
+  assert.equal(pipeline.programFor({ opaque: true, materialStyles: true }).opaqueVAO, undefined);
+  pipeline.draw(1000, direct.opaqueVAO);
+  assert.deepEqual(calls.at(-1), [gl.TRIANGLE_STRIP, 0, 4, 1000]);
+  pipeline.draw();
+  assert.deepEqual(calls.at(-1), [gl.TRIANGLE_STRIP, 0, 4, 2]);
+  pipeline.dispose();
+  assert.equal(calls.filter(call => call === 'delete vao').length, 2);
+  assert.equal(calls.filter(call => call === 'delete program').length, 3);
+});
+
 test('texture tables batch adjacent dirty rows and zero-pad the final row', async () => {
   const { createTargets } = await import('../src/webgl/targets.mjs');
   const calls = [];

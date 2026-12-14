@@ -234,6 +234,12 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
     let packed = empty, historyValid = false, previousVP, previousPalette, previousDetailRanges, previousSection, lastQualityKey;
     let toneKey, tone, uploadedTone, sorted, instanceDraw, expandInstances, lastInstances;
 
+    let lastOpaque = false;
+    function hasGlass(rows, count) {
+      for (let i = 11; i < count * 16; i += 16) if (Math.round(rows[i]) & 256) return true;
+      return false;
+    }
+
     function orderFor(world, frame, camera, time, isNew, plan, width, height, scale,
       tolerance, histories, source, rainClocks, rainWind, quality, spriteMask, curveRows, rasterRows) {
       const far = spriteMask?.hasFar ? spriteMask : null;
@@ -766,7 +772,15 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
         gl.colorMask(false,false,false,false);shader.set({u_idx:4});pipeline.draw();
         gl.colorMask(true,true,true,true);gl.depthMask(false);shader.set({u_idx:options.u_idx??0});
       }
-      if(options.u_idx===3){
+      if (shader.opaqueVAO) {
+        buffer.ensureDepth();
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+        gl.clearBufferfv(gl.DEPTH, 0, [1]);
+        gl.disable(gl.BLEND);
+        pipeline.draw(options.opaqueCount, shader.opaqueVAO);
+      } else if(options.u_idx===3){
         pipeline.drawSubset(options.indices);
         gl.disable(gl.DEPTH_TEST);
       } else if (options.contourStage) {
@@ -1544,8 +1558,16 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
         visible:sampleCoverage && (flags=>sampleCoverage.visible(flags,withdrawal))
       };
       const curvePlan = curveSettings && prepareFiniteCurves(toolkit.KIT,world,geometryData,camera,width,height,curveSettings);
-      orderFor(world, frame, camera, time, isNew, plan, width, height, scale, tolerance, histories, source, rainClocks, rainWind,
+      // Surface ordering needs the submitted count before shader selection.
+      // For an opaque request, defer the sort until we know which shader can run.
+      const tryOpaque = frame.opaque === true && !raw && !frame.order && !tolerance && !localOrder &&
+        orderMode !== 'selective' && !group && !selection && !splatCoverage && !waterScene &&
+        !coverage && !filter && !vote && !liveBoundaryPass && !temporal && !finiteCurves && !trails &&
+        !paintActive && !paintOnPatterns && !portableStages && !captureNormals && !hybridDepthCapture &&
+        !reflectionCapture && !world.gaussianCloud && !world.gaussianHarmonics;
+      const submitOrder = () => orderFor(world, frame, camera, time, isNew, plan, width, height, scale, tolerance, histories, source, rainClocks, rainWind,
         selection, spriteMask, curvePlan?.rows, !plan && !engraved && !localOrder && geometryData === world.data ? geometryData : undefined);
+      if (!tryOpaque) submitOrder();
       if (patterned) {
         const pixelRows=()=>{
           const source=diffuseRamps?.pixels ?? world.pix;
@@ -1640,6 +1662,9 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
           layers: ordering?.layers ?? 0, passes: ordering ? (ordering.layers + Number(ordering.overflow)) * (colored ? 2 : 1) : 0 };
       }
       const shader = pipeline.programFor({
+        // Glass beams are a resolve effect. Actual glass rows require blending.
+        opaque: tryOpaque && !surfaces && !preview && !spriteRows?.length && !emitterFrame?.display &&
+          !hasGlass(geometryData, world.count),
         sharedContours: frame.sharedContourProjection === true && colored && !gaussianProfile?.pixelArea && !gaussianProfile?.automatic && !ordering && !hasFine && !waterScene &&
           !env && !surfaces && !preview && !proxy && !depthProxy && !spriteRows?.length && !emitterFrame?.display &&
           detailGeometry[1] <= detailGeometry[0],
@@ -1650,6 +1675,15 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
         instances: !!plan, contributions:coverage && !!constraints, masked, textured:constraints?.textured, layeredGlass,
         engraving:engraved, marks:!!marks, footprints, materialStyles, facingColors:facing && facingAPI, environment:env?.media,emitterFog:!!env?.lit, relighting, optical:opticalMaterials, cutaway:!!section, spriteReconstruction:!!spriteMask
       });
+      const opaque = !!shader.opaqueVAO;
+      if (tryOpaque && !opaque) submitOrder();
+      if (opaque) {
+        sorted = null;
+        histories.delete(source);
+      }
+      if (opaque !== lastOpaque) historyValid = false;
+      lastOpaque = opaque;
+      if (frame.opaque && primary) frame.opaqueReport?.({ active: opaque });
       shader.bindFilterRows = filterBuffers?.centerMatte ? filterBuffers.bindRows : undefined;
       shader.footprints=footprints;
       shader.gaussianRows = !!gaussianUniforms;
@@ -1721,11 +1755,11 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
           indices, surfaceFrame: { ...surfaceFrame, lighting: undefined } });
         textureUnit(13,glassBoundary.textures[0]);
       }
-      drawGeometry(shader, geometry, rw, rh, { u_idx: 0, u_snap: +(!raw && !colored), u_hard: 0,
+      drawGeometry(shader, geometry, rw, rh, { u_idx: 0, u_snap: +(!raw && !colored), u_hard: +opaque, opaqueCount: world.count,
         contourStage: shader.sharedContours && 2,
         u_materialGridScale: samples, background, tangent, proxy, lookGrid:coverage&&[width,height],layeredGlass,surfaces,scaleSurfaces,spriteRows,spriteGrid:[width/rw,height/rh],surfaceFrame }, water, wet, env);
       if (colored)
-        drawGeometry(shader, contours, width, height, { u_idx: 0, u_snap: 1, u_hard: 0, contourStage: shader.sharedContours && 3, background, tangent,proxy,surfaces,scaleSurfaces,spriteRows,surfaceFrame }, water, wet, env);
+        drawGeometry(shader, contours, width, height, { u_idx: 0, u_snap: 1, u_hard: +opaque, opaqueCount: world.count, contourStage: shader.sharedContours && 3, background, tangent,proxy,surfaces,scaleSurfaces,spriteRows,surfaceFrame }, water, wet, env);
       if (ordering) {
         function sortedGeometry(center, index, snap, scale) {
           const rect = surfaceOrderRegion(ordering.region, center.width, center.height);
@@ -1771,7 +1805,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly }) {
           tangent, lookGrid: coverage && [width, height] }, water, wet, env);
       }
       if (drawOwnership)
-        drawGeometry(shader, owner, width, height, { u_idx: 1, u_snap: +(!liveBoundaryPass || !raw), u_hard: 0, tangent,proxy,surfaces,scaleSurfaces,spriteRows,historyOwner,surfaceFrame:{...surfaceFrame,index:true,graphDepth:packedDepth} });
+        drawGeometry(shader, owner, width, height, { u_idx: 1, u_snap: +(!liveBoundaryPass || !raw), u_hard: 0, opaqueCount: world.count, tangent,proxy,surfaces,scaleSurfaces,spriteRows,historyOwner,surfaceFrame:{...surfaceFrame,index:true,graphDepth:packedDepth} });
       if(marks){
         marks.bindSites();
         drawGeometry(shader,restTarget,width,height,{u_idx:1,u_markPass:true,u_snap:1,u_hard:0,tangent,proxy,
@@ -2379,6 +2413,10 @@ export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder 
     if (world.opticalSplats != null && (!(world.opticalSplats instanceof Float32Array) ||
         world.opticalSplats.length !== world.count * 12))
       throw new RangeError('Ink Studio optical materials must match the splat count');
+    if (frame.opaque !== undefined && typeof frame.opaque !== 'boolean')
+      throw new TypeError('opaque must be a boolean');
+    if (frame.opaqueReport !== undefined && typeof frame.opaqueReport !== 'function')
+      throw new TypeError('opaqueReport must be a function');
     const plan = frame.instances === undefined ? null : instancePlan(frame.instances);
     if (plan) validateSize(world.count,plan);
     const logicalCount = world.count + (plan?.count ?? 0);
