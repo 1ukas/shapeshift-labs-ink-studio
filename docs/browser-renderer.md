@@ -68,6 +68,7 @@ sorting or `specialize: false` in auto mode to compare the full resolve.
 
 | Frame control | Effect |
 | --- | --- |
+| `opaque`, `opaqueReport` | Request [sort-free opaque splats](#sort-free-opaque-splats) and check if the frame used them. |
 | `raw` | Show the directly blended RGB instead of the palette resolve. |
 | `renderGraph` | Run ordered, scoped screen passes after the scene draw. See [the render graph](render-graph.md). |
 | `renderGraphInputs` | Bind named procedural rasters to render graph image and mask slots. See [raster bindings](render-graph.md#connect-procedural-rasters). |
@@ -98,6 +99,41 @@ Set `frame.target` to a same-context framebuffer descriptor with `framebuffer`,
 `width`, and `height` to draw offscreen. Its dimensions supply the defaults for
 the frame. The [screen transition compositor](transitions.md#render-ink-studio-worlds-directly-into-a-transition)
 can create these targets and reuse their color textures on the GPU.
+
+### Sort-free opaque splats
+
+For a stylised preview or a moving camera over many splats, opt in per
+WebGL frame. Omit `opaque` or pass `false` for regular sorted blending.
+
+```js
+renderer.render(world, {
+  width: 320, height: 200, time,
+  opaque: true,
+  opaqueReport({ active }) {
+    // Optional. A fallback frame reports false.
+    console.log(active ? 'Opaque splats' : 'Sorted splats');
+  }
+});
+```
+
+On compatible palette frames the GPU draws the packed rows directly, without
+a CPU depth sort or a draw-order upload. Each splat uses the usual projected
+quad, including at close range. Animation, fog, palette resolve, ownership
+and both Colored Contours grids still run. Each grid projects separately.
+The mode can save time when sorting dominates. Measure on the target device,
+especially for still cameras where the default renderer can reuse its order.
+
+The image changes. Solid splats have a hard edge at weight 0.5. A fixed
+4×4 pattern selects pixels for thin splats and fading detail. Depth testing
+keeps the nearest surviving sample, with later rows winning equal-depth
+ties. This can change silhouettes, overlap colours and fine detail.
+
+The request applies to the whole draw. Frames that require ordered
+composition or a specialised splat shader use the standard path. Examples
+include raw RGB, explicit draw order, stable transparency, continuous or
+soft coverage, glass rows, water, mesh surfaces, instanced groups, Gaussian
+clouds and material edge styles. A scene with only a glass beam effect can
+still use opaque splats because the beam runs at resolve time.
 
 ## Shared rendering contract
 

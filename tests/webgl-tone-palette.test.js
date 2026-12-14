@@ -322,6 +322,85 @@ function checkContourProjection({ createRenderer }) {
   renderer.dispose();
 }
 
+function checkOpaque({ createRenderer }) {
+  const canvas = new OffscreenCanvas(96, 64);
+  const renderer = createRenderer(canvas, { toolkit: { KIT, PixelLook } });
+  const gl = canvas.getContext('webgl2');
+  const frame = { width: 96, height: 64, time: 0, colored: false, clean: false, outline: false,
+    edges: false, dither: 0, damp: false };
+  const palette = [0x000000, 0xff0000, 0x00ff00];
+  const camera = { target: [0, 0, 0], dist: 5, yaw: 0, pitch: 0 };
+  function scene(rows) {
+    const b = makeBuilder(1, palette);
+    for (const [z, color, density, radius = 1] of rows)
+      b.disc(0, 0, z, [0, 0, 1], radius, .04, b.P[color], density);
+    return b.finish({ cam: camera, radius: 6 });
+  }
+  let uploads = 0, depthDraws = 0;
+  for (const name of ['bufferData', 'bufferSubData']) {
+    const call = gl[name].bind(gl);
+    gl[name] = (...args) => {
+      if (args[0] === gl.ARRAY_BUFFER && args.some(x => x instanceof Int32Array)) uploads++;
+      call(...args);
+    };
+  }
+  const drawInstances = gl.drawArraysInstanced.bind(gl);
+  gl.drawArraysInstanced = (...args) => {
+    if (args[0] === gl.TRIANGLE_STRIP && gl.isEnabled(gl.DEPTH_TEST) && !gl.isEnabled(gl.BLEND)) depthDraws++;
+    drawInstances(...args);
+  };
+  function draw(world, options = {}, expected = true) {
+    uploads = depthDraws = 0;
+    let active;
+    renderer.render(world, { ...frame, opaque: true, ...options, opaqueReport: report => { active = report.active; } });
+    if (options.opaque !== false && active !== expected)
+      throw Error('Unexpected opaque mode selection ' + JSON.stringify(options));
+    if (expected && (uploads || !depthDraws)) throw Error('Expected depth draws without an order upload');
+    const bytes = new Uint8Array(canvas.width * canvas.height * 4);
+    gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+    if (gl.getError() !== gl.NO_ERROR) throw Error('Opaque draw WebGL error');
+    return bytes;
+  }
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const near = [-.4, 1, 3], far = [.4, 2, 3];
+  const pair = scene([near, far]), reverse = scene([far, near]);
+  for (const ortho of [false, true]) {
+    const options = { ortho, colored: true, sharedContourProjection: true };
+    const first = draw(pair, options);
+    if (depthDraws !== 2 || !same(first, draw(reverse, options))) throw Error('Opaque visibility depended on row order');
+    const center = (32 * frame.width + 48) * 4;
+    const eye = renderer.cameraPose(pair, { ...frame, ortho }).eye;
+    if (first[center + (eye[2] < 0 ? 0 : 1)] < 200) throw Error('Expected nearest splat at center');
+  }
+  const blank = draw(scene([[0, 1, 0]]));
+  const large = scene([[0, 1, 3, 100]]);
+  const wide = draw(large, { width: 1024 });
+  if (!wide[32 * 1024 * 4] || !wide[(33 * 1024 - 1) * 4]) throw Error('Large splat was truncated');
+  const thin = scene([[0, 1, .5, 100]]);
+  const stipple = draw(thin);
+  if (same(stipple, blank) || same(stipple, draw(large)) || !same(stipple, draw(thin, { time: 1 })))
+    throw Error('Expected stable dither for a thin splat');
+  const animated = scene([[0, 1, .9, 100]]);
+  animated.data.set([1, 0, 1], 11);
+  if (same(draw(animated, { time: Math.PI / 2 }), draw(animated, { time: 3 * Math.PI / 2, changedRows: [] })))
+    throw Error('Twinkle animation was lost');
+  const normal = draw(thin, { opaque: false }, false);
+  if (same(stipple, normal) || !uploads) throw Error('Sorted rendering did not resume');
+  draw(thin, { changedRows: [] });
+  if (!same(normal, draw(thin, { opaque: false, changedRows: [] }, false))) throw Error('Mode switch changed sorted pixels');
+  for (const options of [{ raw: true }, { splatCoverage: 'soft' }, { splatCoverage: 'continuous' },
+    { order: Int32Array.of(0, 1) }, { coverageAware: true }]) {
+    const reference = draw(pair, { ...options, opaque: false }, false);
+    if (!same(reference, draw(pair, options, false))) throw Error('Sorted fallback changed pixels');
+  }
+  pair.materialPixelStyles = new Float32Array(8);
+  if (!same(draw(pair, {}, false), draw(pair, { opaque: false }, false))) throw Error('Material fallback changed pixels');
+  delete pair.materialPixelStyles;
+  pair.data[11] = 256;
+  if (!same(draw(pair, {}, false), draw(pair, { opaque: false }, false))) throw Error('Glass needs sorted blending');
+  renderer.dispose();
+}
+
 function runChromeFixture(t, fixture) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ink-webgl-tone-palette-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
@@ -358,4 +437,7 @@ test('WebGL simple mode avoids the full resolve and auto mode loads it on demand
 });
 test('WebGL Colored Contours shares projection and preserves the two-grid pixels', browser, t => {
   runChromeFixture(t, checkContourProjection);
+});
+test('WebGL opaque splats use depth, preserve large quads and fall back to sorted blending', browser, t => {
+  runChromeFixture(t, checkOpaque);
 });

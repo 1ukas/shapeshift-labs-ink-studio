@@ -14,7 +14,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
     const { vertex, fragment } = splatShaderSources(ascii, sampleCoverage, { coverageRules, stableDetail, airflow });
     const full = resources.program(vertex, fragment);
     const variants = new Map();
-    let plain, plainUnavailable = false, subset, shared, projection;
+    let opaque, plain, plainUnavailable = false, subset, shared, projection;
     let disposed = false;
     let orderCapacity = 0, orderCount = 0, hasReferences = false;
     const vao = resources.allocate('VertexArray');
@@ -93,6 +93,22 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
             variants.set(key, resources.program(shader.vertex, shader.fragment));
           }
           return variants.get(key);
+        }
+        // Only the base splat shader supports direct instance indexing.
+        // Specialised material and composition variants above keep their sorted draw.
+        if (features?.opaque && !ascii) {
+          if (!opaque) {
+            const shader = splatShaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, opaque: true });
+            opaque = resources.program(shader.vertex, shader.fragment);
+            opaque.opaqueVAO = resources.allocate('VertexArray');
+            gl.bindVertexArray(opaque.opaqueVAO);
+            gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuffer);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+            gl.bindVertexArray(null);
+            gl.bindBuffer(gl.ARRAY_BUFFER, null);
+          }
+          return opaque;
         }
         if (features?.sharedContours && !ascii) {
           if (shared === undefined) {

@@ -38,7 +38,7 @@ vec4 relightAt(int row) { return texelFetch(u_relight, ivec2(row & 511, row >> 9
 export function splatShaderSources(ascii, sampleCoverage, {
   water = false, airPockets = false, layered = false, atlas = false, portal = false, instances = false,
   contributions = false, masked = false, textured = false, layeredGlass = false, coverageRules, materialStyles = false,
-  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false
+  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false
 } = {}) {
   if (footprints && typeof footprintGLSL !== 'string') throw new Error('Footprint shaders need SplatFootprints.glsl');
   const coverageStride = coverageRules?.coverageStride ?? 4;
@@ -100,7 +100,7 @@ uniform vec3 u_fog;
 uniform vec4 u_arrivalPlane;
 uniform vec4 u_fogp;   // haze start, haze max, depth range near, depth range far
 layout(location=0) in vec2 a_corner;
-layout(location=1) in int a_index;
+${opaque ? '#define a_index gl_InstanceID' : 'layout(location=1) in int a_index;'}
 ${instances ? 'layout(location=2) in int a_instance; uniform highp sampler2D u_instances;' : ''}
 ${footprints ? 'uniform highp sampler2D u_footprintRows,u_footprintParams; flat out vec4 v_footprintMap; flat out vec2 v_footprintStyle, v_footprintZ; flat out vec4 v_footprintPlane;' : ''}
 out vec2 v_d; out vec3 v_conic; out vec4 v_color; out float v_depth;
@@ -591,7 +591,11 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   v_gl = (flags & 16) != 0 ? 1.0 : 0.0;   // glass
   ${textMask}
 
-${ascii ? ascii.vsMain : ''}  gl_Position = vec4(ndc + a_corner * extN, u_geometryDepth ? clip.z/clip.w : 0.0, 1.0);
+${ascii ? ascii.vsMain : ''}  gl_Position = vec4(ndc + a_corner * extN, ${opaque ?
+    // Map all positive view distances monotonically into the depth buffer.
+    // Reserve the far plane for backdrop rows, regardless of their position.
+    '((flags & 4) != 0 ? 1.0 : 2.0 * (-cam.z / (max(1.0, u_fogp.w) - cam.z)) - 1.0)' :
+    'u_geometryDepth ? clip.z/clip.w : 0.0'}, 1.0);
 }`;
   const SPLAT_FS = `#version 300 es
 precision highp float; precision highp int;
@@ -621,9 +625,9 @@ uniform bool u_geometryDepth;` : ''}
 in float v_gl; in float v_as; in float v_ast;
 ${ascii ? ascii.fsDecl : 'uniform float u_gly;\n'}uniform float u_crisp, u_hard;
 flat in vec4 v_fm; flat in vec4 v_ft; flat in float v_fk; flat in float v_lit; flat in float v_ix; uniform vec3 u_fpal[${scenePaletteSize}]; uniform vec3 u_fog;
-${materialStyles || pbr || gaussianFilter ? 'uniform float u_materialGridScale;' : ''}
+${materialStyles || pbr || gaussianFilter || opaque ? 'uniform float u_materialGridScale;' : ''}
 ${materialStyles ? `flat in vec4 v_pixelStyle; flat in float v_pixelFog;
-${materialStyleThreshold}` : ''}
+${materialStyleThreshold}` : opaque ? materialStyleThreshold : ''}
 uniform float u_idx, u_gaussianNormalCutoff;
 uniform bool u_paintPass,u_historyOwner; flat in int v_paint;
 ${depthMeshProxy ? 'uniform highp sampler2D u_meshDepthProxy;' : ''}
@@ -823,7 +827,7 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
     oa = vec4(mod(graphDepth,256.0), mod(floor(graphDepth/256.0),256.0), floor(graphDepth/65536.0),255.0)/255.0; ${layeredGlass && !water ? 'o_back = oa;' : ''} return; }
   bool solid = u_crisp > 0.5 && v_color.a >= 1.0 && v_coverage != ${softMode};
   float a = ${gaussianFilter ? 'v_gaussianGain>=0.0 ? min(.99,g) : ' : ''}continuous ? surfaceAlpha :
-    (solid && u_hard > 0.5 ? (g > 0.5 ? 1.0 : 0.0) : contributionAlpha(power,v_color.a,solid));
+    (solid && u_hard > 0.5 ? (g ${opaque ? '>=' : '>'} 0.5 ? 1.0 : 0.0) : contributionAlpha(power,v_color.a,solid));
   ${materialStyles ? `
   if (!continuous && solid && u_hard < 0.5 && v_pixelStyle.x > 0.0) {
     float width = 0.36 * (2.0 - v_pixelStyle.x);
@@ -836,7 +840,10 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
     o=vec4(vec3(filterSoftness(int(v_ix))*a),a);od=vec4(0);oa=vec4(0);
     return;
   }` : ''}
-  vec3 rgb = v_color.rgb;
+${opaque ? `  // Thin rows and fading detail use a stable 4x4 screen-door pattern.
+  if (a < pixelStyleThreshold(1, ivec2(gl_FragCoord.xy / u_materialGridScale))) discard;
+  a = 1.0;
+` : ''}  vec3 rgb = v_color.rgb;
 ${materialStyles ? `
   if ((v_fk < 0.0${stableDetail ? ' || v_detailTexture < 1.0' : ''}) && (int(v_pixelStyle.y) & 2048) != 0) {
     float rank = pixelStyleThreshold(int(v_pixelStyle.y) & 7, ivec2(gl_FragCoord.xy / u_materialGridScale));
