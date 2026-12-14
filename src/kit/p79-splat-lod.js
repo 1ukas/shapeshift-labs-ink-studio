@@ -7,7 +7,7 @@
     finite = (n, a, b) => Number.isFinite(n) && n >= a && n <= b,
     name = s => typeof s === 'string' && s.length <= 256,
     label = s => name(s) || Number.isSafeInteger(s),
-    vector = p => Array.isArray(p) && p.length === 3 && p.every(v => finite(v, -1e6, 1e6)),
+    vector = p => components(p, 3, 1e6),
     covar = (n, r) => {
       const f = r * r,
         k = f * 0.9775,
@@ -25,8 +25,16 @@
     return distance;
   }
 
+  // Array.every skips holes. A missing coordinate would otherwise become NaN
+  // when copied into the spatial search columns.
+  function components(values, length, limit) {
+    if (!Array.isArray(values) || values.length !== length) return false;
+    for (let i = 0; i < length; i++) if (!finite(values[i], -limit, limit)) return false;
+    return true;
+  }
+
   function covariance(raw) {
-    if (!Array.isArray(raw) || raw.length !== 6 || !raw.every(v => finite(v, -1e12, 1e12)))
+    if (!components(raw, 6, 1e12))
       throw new Error('Splat covariances need six finite symmetric components');
     const [a, b, c, d, e, f] = raw,
       peak = Math.max(a, d, f),
@@ -55,6 +63,93 @@
   };
 
   const nativePartition = Symbol('native splat partition');
+
+  // Store only candidates that pass scoring. Pages grow on demand up to the
+  // pair budget and are reused across rounds. Two doubles per pair:
+  // the score and the lexicographic key a.first * input.length + b.first
+  // (at most 250000 ** 2, exactly representable).
+  function pairQueue(limit) {
+    const pages = [], shift = 12, pageSize = 1 << shift, mask = pageSize - 1;
+    let size = 0;
+    const score = i => pages[i >>> shift][(i & mask) * 2];
+    const key = i => pages[i >>> shift][(i & mask) * 2 + 1];
+    function write(i, s, k) {
+      const page = pages[i >>> shift], offset = (i & mask) * 2;
+      page[offset] = s;
+      page[offset + 1] = k;
+    }
+    function append(s, k) {
+      if (!pages[size >>> shift]) pages.push(new Float64Array(2 * Math.min(pageSize, limit - size)));
+      write(size++, s, k);
+    }
+    function sift(i, s, k) {
+      while (i * 2 + 1 < size) {
+        let child = i * 2 + 1;
+        if (child + 1 < size && (score(child + 1) < score(child) ||
+            (score(child + 1) === score(child) && key(child + 1) < key(child)))) child++;
+        const cs = score(child), ck = key(child);
+        if (cs > s || (cs === s && ck >= k)) break;
+        write(i, cs, ck);
+        i = child;
+      }
+      write(i, s, k);
+    }
+    return {
+      append,
+      get size() { return size; },
+      heapify() {
+        for (let i = (size >>> 1) - 1; i >= 0; i--) sift(i, score(i), key(i));
+      },
+      score: () => score(0),
+      pop() {
+        const first = key(0);
+        if (--size) sift(0, score(size), key(size));
+        return first;
+      },
+      clear() { size = 0; }
+    };
+  }
+
+  // Split at the same median as a full sort. Only leaves retain their
+  // parent's order, which matters if the pair budget ends during a scan.
+  function splitRange(group, first, end, middle, compare) {
+    let lo = first, hi = end;
+    // Fall back to sorting the remaining interval on skewed partitions.
+    let budget = 3 * (end - first);
+    while (hi - lo > 16 && (budget -= hi - lo) >= 0) {
+      const pivot = group[(lo + hi) >>> 1];
+      let i = lo, j = hi - 1;
+      while (i <= j) {
+        while (compare(group[i], pivot) < 0) i++;
+        while (compare(group[j], pivot) > 0) j--;
+        if (i <= j) {
+          const tmp = group[i];
+          group[i++] = group[j];
+          group[j--] = tmp;
+        }
+      }
+      if (middle <= j) hi = j + 1;
+      else if (middle >= i) lo = i;
+      else return;
+    }
+    if (hi - lo > 16) {
+      group.subarray(lo, hi).sort(compare);
+      return;
+    }
+    insertionSort(group, lo, hi, compare);
+  }
+
+  function insertionSort(group, lo, hi, compare) {
+    for (let i = lo + 1; i < hi; i++) {
+      const value = group[i];
+      let j = i;
+      while (j > lo && compare(value, group[j - 1]) < 0) {
+        group[j] = group[j - 1];
+        j--;
+      }
+      group[j] = value;
+    }
+  }
 
   function mergeSplats(
     input,
@@ -98,6 +193,18 @@
       !integer(candidateLimit, 1, 64)
     )
       throw new Error('Splat LOD needs bounded samples, error and view controls');
+    // Consecutive samples often have the same provenance. Keep only the last
+    // key, including the native style partition and the full target selector.
+    let lastGroup;
+    function groupKey(owner, material, surface, binding, partition) {
+      const targetKey = binding && SplatProvenance.targetKey(binding);
+      if (lastGroup && owner === lastGroup.owner && material === lastGroup.material &&
+          surface === lastGroup.surface && targetKey === lastGroup.targetKey && partition === lastGroup.partition)
+        return lastGroup.key;
+      const key = JSON.stringify([owner, material, surface, targetKey, partition]);
+      lastGroup = { owner, material, surface, targetKey, partition, key };
+      return key;
+    }
     const views = viewDirections.map(v => V.norm(v)),
       goal = target ?? Math.floor(input.length * ratio),
       ids = new Set(),
@@ -150,12 +257,13 @@
           material,
           surface, binding,
           weight: projected * opacity,
-          group: JSON.stringify([owner, material, surface, binding && SplatProvenance.targetKey(binding), partition]),
+          group: groupKey(owner, material, surface, binding, partition),
           locked,
           alive: true,
           first: i
         };
       });
+    ids.clear();
     // Allow for rounding between this squared bound and the exact distance check.
     const seamLimit = seamDistance ** 2 * (1 + 4 * Number.EPSILON),
       cell = p => p.map(v => Math.floor(v / seamDistance)),
@@ -207,13 +315,8 @@
       if (node.locked) work.protected++;
       else if (node.first >= seamChecked) work.seamUnverified++;
     }
+    const count = nodes.length, distanceLimit = maxDistance ** 2;
     let mergeLimited = false;
-    const makeHeap = () =>
-      new ProceduralHeap(
-        (a, b) =>
-          a.score < b.score ||
-          (a.score === b.score && (a.a.first < b.a.first || (a.a.first === b.a.first && a.b.first < b.b.first)))
-      );
     function enqueue(heap, a, b) {
       if (a.first > b.first) [a, b] = [b, a];
       if (work.pairs >= maxPairs) {
@@ -227,7 +330,7 @@
       if (d > maxDistance || c > maxColor || alignment < minNormal) return;
       const score =
         (d / maxDistance) ** 2 + 0.45 * (c / maxColor) ** 2 + (0.65 * Math.max(0, 1 - alignment)) / (1 - minNormal);
-      if (score <= maxError) heap.push({ a, b, score });
+      if (score <= maxError) heap.append(score, a.first * count + b.first);
     }
 
     function mergePair(a, b) {
@@ -251,147 +354,166 @@
       };
     }
 
-    // Partition each material independently. Query a bounded set of spatial neighbours
-    // per survivor, then rebuild after a disjoint round of merges.
-    const distanceLimit = maxDistance ** 2;
-    function spatialTree(group, first = 0, end = group.length) {
-      const min = [Infinity, Infinity, Infinity],
-        max = [-Infinity, -Infinity, -Infinity];
-      let earliest = Infinity;
-      for (let i = first; i < end; i++) {
-        const { position, first: source } = group[i];
-        earliest = Math.min(earliest, source);
-        for (let axis = 0; axis < 3; axis++) {
-          min[axis] = Math.min(min[axis], position[axis]);
-          max[axis] = Math.max(max[axis], position[axis]);
-        }
-      }
-      if (end - first <= 12) return { group, first, end, min, max, earliest };
-      let axis = 0;
-      for (let i = 1; i < 3; i++) if (max[i] - min[i] > max[axis] - min[axis]) axis = i;
-      const sorted = group.slice(first, end).sort((a, b) => a.position[axis] - b.position[axis] || a.first - b.first);
-      for (let i = 0; i < sorted.length; i++) group[first + i] = sorted[i];
-      const middle = (first + end) >>> 1;
-      return {
-        axis,
-        split: group[middle].position[axis],
-        min,
-        max,
-        earliest,
-        left: spatialTree(group, first, middle),
-        right: spatialTree(group, middle, end)
-      };
-    }
+    // Keep validation, metadata, seam checks and the actual merge on the
+    // original records. Only the hot spatial search uses numeric columns.
+    let active = count;
+    if (active > goal && count - work.protected - work.seamUnverified >= 2) mergeRounds();
 
-    function closest(node, tree, best) {
-      const bound = boxDistanceSquared(node.position, tree);
-      if (bound > distanceLimit) return;
-      if (best.length === candidateLimit) {
-        const last = best[best.length - 1];
-        if (bound > last.distance || (bound === last.distance && tree.earliest >= last.peer.first)) return;
-      }
-      if (tree.group) {
-        for (let j = tree.first; j < tree.end; j++) {
-          const peer = tree.group[j];
-          if (peer === node) continue;
-          const dx = peer.position[0] - node.position[0],
-            dy = peer.position[1] - node.position[1],
-            dz = peer.position[2] - node.position[2],
-            distance = dx * dx + dy * dy + dz * dz;
-          if (distance > distanceLimit) continue;
-          let slot = best.length;
-          while (
-            slot > 0 &&
-            (distance < best[slot - 1].distance ||
-              (distance === best[slot - 1].distance && peer.first < best[slot - 1].peer.first))
-          )
-            slot--;
-          if (slot >= candidateLimit) continue;
-          best.splice(slot, 0, { peer, distance });
-          if (best.length > candidateLimit) best.pop();
-        }
-        return;
-      }
-      if (node.position[tree.axis] < tree.split) {
-        closest(node, tree.left, best);
-        closest(node, tree.right, best);
-      } else {
-        closest(node, tree.right, best);
-        closest(node, tree.left, best);
-      }
-    }
+    function mergeRounds() {
+      // Each survivor has a unique first input index. Freeze this mapping for
+      // the entire round so a new parent never consumes a child's queued pair.
+      const byFirst = new Array(count), position = new Float64Array(3 * count);
+      const peers = new Uint32Array(candidateLimit + 1), distances = new Float64Array(candidateLimit + 1);
+      const cutoff = new Float64Array(count), tie = new Uint32Array(count);
+      const queue = pairQueue(Math.min(maxPairs, count * candidateLimit, count * (count - 1) / 2));
+      const compare = [0, 1, 2].map(axis => (a, b) => position[a * 3 + axis] - position[b * 3 + axis] || a - b);
+      const leaf = 12;
+      const group = new Uint32Array(count);
+      let found = 0;
 
-    let active = nodes.length;
-    while (!mergeLimited && active > goal) {
-      const groups = new Map();
-      for (const node of nodes) {
-        // Only checked interiors can merge. Leave unverified rows available for a retry.
-        if (!node.alive || node.locked || node.first >= seamChecked) continue;
-        let group = groups.get(node.group);
-        if (!group) groups.set(node.group, (group = []));
-        group.push(node);
-      }
-      const heap = makeHeap(),
-        pairs = new Set();
-      search: for (const group of groups.values()) {
-        if (group.length < 2) continue;
-        const tree = spatialTree(group);
-        const candidates = [];
-        for (const node of group) {
-          candidates.length = 0;
-          closest(node, tree, candidates);
-          for (const { peer } of candidates) {
-            const id = Math.min(node.first, peer.first) * input.length + Math.max(node.first, peer.first);
-            if (pairs.has(id)) continue;
-            pairs.add(id);
-            enqueue(heap, node, peer);
-            if (mergeLimited) break search;
+      function spatialTree(first, end) {
+        const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+        let earliest = Infinity;
+        for (let i = first; i < end; i++) {
+          const index = group[i];
+          earliest = Math.min(earliest, index);
+          for (let axis = 0; axis < 3; axis++) {
+            const value = position[3 * index + axis];
+            min[axis] = Math.min(min[axis], value);
+            max[axis] = Math.max(max[axis], value);
           }
         }
+        if (end - first <= leaf) return { first, end, min, max, earliest };
+        let axis = 0;
+        for (let i = 1; i < 3; i++) if (max[i] - min[i] > max[axis] - min[axis]) axis = i;
+        const middle = (first + end) >>> 1;
+        splitRange(group, first, end, middle, compare[axis]);
+        if (middle - first <= leaf) insertionSort(group, first, middle, compare[axis]);
+        if (end - middle <= leaf) insertionSort(group, middle, end, compare[axis]);
+        return {
+          axis, split: position[group[middle] * 3 + axis], min, max, earliest,
+          left: spatialTree(first, middle),
+          right: spatialTree(middle, end)
+        };
       }
-      if (!heap.size) break;
-      const before = active;
-      while (active > goal && heap.size) {
-        const { a, b, score } = heap.pop();
-        if (!a.alive || !b.alive) continue;
-        const hit = mergePair(a, b);
-        if (!hit) continue;
-        a.alive = b.alive = false;
-        nodes.push({
-          id: a.id,
-          position: hit.position,
-          normal: hit.normal,
-          covariance: hit.covariance,
-          opacity: hit.opacity,
-          color: hit.color,
-          owner: a.owner,
-          material: a.material,
-          surface: a.surface,
-          binding: a.binding,
-          group: a.group,
-          weight: hit.weight,
-          locked: false,
-          alive: true,
-          first: a.first,
-          parts: [a, b]
-        });
-        active--;
-        work.merged++;
-        work.maxError = Math.max(work.maxError, score);
+
+      function closest(index, point, tree) {
+        const bound = boxDistanceSquared(point, tree);
+        if (bound > distanceLimit) return;
+        if (found === candidateLimit) {
+          const last = distances[found - 1];
+          if (bound > last || (bound === last && tree.earliest >= peers[found - 1])) return;
+        }
+        if (tree.first !== undefined) {
+          for (let j = tree.first; j < tree.end; j++) {
+            const peer = group[j];
+            if (peer === index) continue;
+            const dx = position[peer * 3] - point[0],
+              dy = position[peer * 3 + 1] - point[1],
+              dz = position[peer * 3 + 2] - point[2],
+              distance = dx * dx + dy * dy + dz * dz;
+            if (distance > distanceLimit) continue;
+            let slot = found;
+            while (slot > 0 && (distance < distances[slot - 1] ||
+                (distance === distances[slot - 1] && peer < peers[slot - 1]))) {
+              distances[slot] = distances[slot - 1];
+              peers[slot] = peers[slot - 1];
+              slot--;
+            }
+            distances[slot] = distance;
+            peers[slot] = peer;
+            if (found < candidateLimit) found++;
+          }
+          return;
+        }
+        const left = point[tree.axis] < tree.split;
+        closest(index, point, left ? tree.left : tree.right);
+        closest(index, point, left ? tree.right : tree.left);
       }
-      if (active === before) break;
+
+      while (!mergeLimited && active > goal) {
+        const groups = new Map();
+        for (const node of nodes) {
+          if (!node.alive || node.locked || node.first >= seamChecked) continue;
+          let group = groups.get(node.group);
+          if (!group) groups.set(node.group, (group = []));
+          group.push(node.first);
+          byFirst[node.first] = node;
+          position.set(node.position, node.first * 3);
+        }
+        queue.clear();
+        cutoff.fill(-1);
+        search: for (const indices of groups.values()) {
+          if (indices.length < 2) continue;
+          group.set(indices);
+          const tree = spatialTree(0, indices.length);
+          for (let j = 0; j < indices.length; j++) {
+            const index = group[j];
+            found = 0;
+            closest(index, byFirst[index].position, tree);
+            for (let i = 0; i < found; i++) {
+              const peer = peers[i], distance = distances[i];
+              // Distance is symmetric. A previously visited peer already
+              // offered this pair iff (distance, index) ranked within its
+              // nearest list. This replaces a Set of every examined pair.
+              if (distance < cutoff[peer] || (distance === cutoff[peer] && index <= tie[peer])) continue;
+              enqueue(queue, byFirst[index], byFirst[peer]);
+              if (mergeLimited) break search;
+            }
+            cutoff[index] = found === candidateLimit ? distances[found - 1] : Infinity;
+            if (found === candidateLimit) tie[index] = peers[found - 1];
+          }
+        }
+        if (!queue.size) break;
+        queue.heapify();
+        const before = active;
+        while (active > goal && queue.size) {
+          const score = queue.score(), key = queue.pop();
+          const a = byFirst[Math.floor(key / count)], b = byFirst[key % count];
+          if (!a.alive || !b.alive) continue;
+          const hit = mergePair(a, b);
+          if (!hit) continue;
+          a.alive = b.alive = false;
+          nodes.push({
+            id: a.id,
+            position: hit.position,
+            normal: hit.normal,
+            covariance: hit.covariance,
+            opacity: hit.opacity,
+            color: hit.color,
+            owner: a.owner,
+            material: a.material,
+            surface: a.surface,
+            binding: a.binding,
+            group: a.group,
+            weight: hit.weight,
+            locked: false,
+            alive: true,
+            first: a.first,
+            parts: [a, b]
+          });
+          active--;
+          work.merged++;
+          work.maxError = Math.max(work.maxError, score);
+        }
+        if (active === before) break;
+      }
     }
+
     function records(selection) {
       const rows = selection
         .sort((a, b) => a.first - b.first)
         .map(n => {
-          const { id, position, normal, covariance, opacity, color, owner, material, surface, binding, locked: protect } = n,
-            members = [],
-            pending = [n];
-          while (pending.length) {
-            const node = pending.pop();
-            if (node.parts) pending.push(node.parts[1], node.parts[0]);
-            else members.push(node.id);
+          const { id, position, normal, covariance, opacity, color, owner, material, surface, binding, locked: protect } = n;
+          // Most rows survive unchanged on protected or budget-limited bakes.
+          const members = n.parts ? [] : [id];
+          if (n.parts) {
+            const pending = [n];
+            while (pending.length) {
+              const node = pending.pop();
+              if (node.parts) pending.push(node.parts[1], node.parts[0]);
+              else members.push(node.id);
+            }
           }
           return Object.freeze({
             id, position: Object.freeze(position), normal: Object.freeze(normal), covariance: Object.freeze(covariance),

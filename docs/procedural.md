@@ -2892,8 +2892,9 @@ viewDirections, silhouette, lockSeams, seamDistance, maxSeamPairs, maxPairs})`
 reduces up to 250,000 native Gaussian samples.
 Each record has `id`, `position`, `normal`, `color` in normalized RGB,
 optional `opacity`, and a `radius` or symmetric six-component
-`covariance`. Owner, material, and surface names define independent
-groups. The merger matches weighted centers and covariances, keeps
+`covariance`. Supply dense numeric arrays for all vectors and covariances.
+Owner, material, surface and target bindings define independent groups.
+The merger matches weighted centers and covariances, keeps
 group boundaries, and can lock near-grazing samples for specified
 view directions. Use `protect: true` for individually authored dabs.
 Constraints may stop reduction above the requested count.
@@ -2910,6 +2911,22 @@ cross-group distance checks (`work.seamPairs`). Both default to 1,900,000 and
 accept integers from 1 to 10,000,000. Spatial index traversal is separate
 from these pair counts. Increase `candidateLimit` if close samples have
 incompatible normals or colours.
+
+The search keeps position and neighbour data in typed arrays. The queue
+allocates space for scored pairs as needed, in pages of up to 4,096 entries
+at 16 bytes per entry. Its capacity is capped by `maxPairs`. The index,
+records and output use additional memory. Reducing the budget preserves the
+deterministic candidate order but can stop the search early.
+
+To compare two revisions, save a copy of the baseline's
+`dist/ink-studio.node.cjs` after running `node scripts/build.js node`.
+Rebuild on the candidate revision and run
+`node --expose-gc scripts/benchmark-splat-lod.js /path/to/baseline.cjs`.
+Append scene IDs such as `garden watcher` to select a subset. The script
+checks the complete result of each pass before timing three-pass cascades
+on static samples from the Rebirth examples and built-in scenes. It measures
+merge time only. Live scene playback and extraction are outside the timers.
+
 Use `seamDistance` to set the width of the protected area around boundaries
 independently of the merge distance. It defaults to `maxDistance`.
 If the seam scan runs out of checks, verified interiors can still merge.
