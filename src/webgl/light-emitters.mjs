@@ -588,7 +588,7 @@ uniform vec3 u_fogMin,u_fogExtent,u_fogSize;uniform int u_fogSlice;out vec4 colo
       }
     }
     normalRows = rows;
-    const posesChanged = !same(lastPoses, rows),
+    const posesChanged = !reuse && !same(lastPoses, rows),
       base = baseActive ? baseRows : null;
     if (
       !posesChanged &&

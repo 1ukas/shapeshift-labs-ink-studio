@@ -1,10 +1,26 @@
 export function createTargets(gl, resources) {
+  const supportsHalfFloatFbo = Boolean(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'));
+  let sortScratch = new Int32Array(64);
+  const sortedRows = dirtyRows => {
+    const len = dirtyRows.length;
+    if (len > sortScratch.length) {
+      let cap = sortScratch.length;
+      while (cap < len) cap *= 2;
+      sortScratch = new Int32Array(cap);
+    }
+    for (let i = 0; i < len; i++) sortScratch[i] = dirtyRows[i];
+    const view = sortScratch.subarray(0, len);
+    view.sort();
+    return view;
+  };
+  const subImage = (row, rowCount, values, floatOffset, width) =>
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, width, rowCount, gl.RGBA, gl.FLOAT, values, floatOffset);
   const textureUnit = (unit, texture) => {
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, texture);
   };
 
-  function target(colors = 1, { integer = false, floating = false, depth = false, halfColor = false } = {}) {
+  function target(colors = 1, { integer = false, floating = false, depth = false, halfColor = false, halfAll = false } = {}) {
     if (floating && !gl.getExtension('EXT_color_buffer_float'))
       throw new Error('Spatial dither needs WebGL floating-point render attachments');
     const framebuffer = resources.allocate('Framebuffer');
@@ -41,11 +57,13 @@ export function createTargets(gl, resources) {
         gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,depthBuffer);
       },
       resize(width, height) {
+        width = Math.max(1, Math.floor(width));
+        height = Math.max(1, Math.floor(height));
         if (w === width && h === height) return;
         for (const [i, texture] of textures.entries()) {
           textureUnit(0, texture);
           if (integer) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32I, width, height, 0, gl.RGBA_INTEGER, gl.INT, null);
-          else if (halfColor && i === 0) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+          else if ((halfAll || halfColor && i === 0) && supportsHalfFloatFbo) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
           else if (floating) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, height, 0, gl.RGBA, gl.FLOAT, null);
           else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
         }
@@ -69,19 +87,19 @@ export function createTargets(gl, resources) {
     const stride = width * 4;
     const tail = new Float32Array(stride);
     let rows = 0;
-    function upload(values, count = values.length, dirtyRows) {
+    function upload(values, count = values.length, dirtyRows, sparseAllocation = false) {
       const next = Math.max(1, Math.ceil(count / stride));
       if (next > maxSize) throw new RangeError('Ink Studio data exceeds the WebGL texture size limit');
       textureUnit(unit, texture);
       if (next !== rows) {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
         rows = next;
-        dirtyRows = undefined;
+        if (!sparseAllocation) dirtyRows = undefined;
       }
       const full = Math.floor(count / stride);
       let uploadTail = dirtyRows === undefined && full < next;
       if (dirtyRows !== undefined) {
-        const ordered = dirtyRows.length > 1 ? [...dirtyRows].sort((a, b) => a - b) : dirtyRows;
+        const ordered = dirtyRows.length > 1 ? sortedRows(dirtyRows) : dirtyRows;
         for (let i = 0; i < ordered.length;) {
           const first = ordered[i++];
           if (first >= full) {
@@ -92,7 +110,7 @@ export function createTargets(gl, resources) {
           while (i < ordered.length && ordered[i] <= end && ordered[i] < full) {
             end = ordered[i++] + 1;
           }
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, first, width, end - first, gl.RGBA, gl.FLOAT, values, first * stride);
+          subImage(first, end - first, values, first * stride, width);
         }
       } else if (full) {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, full, gl.RGBA, gl.FLOAT, values);
@@ -100,11 +118,39 @@ export function createTargets(gl, resources) {
       if (uploadTail) {
         tail.fill(0);
         tail.set(values.subarray(full * stride, count));
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, full, width, 1, gl.RGBA, gl.FLOAT, tail);
+        subImage(full, 1, tail, 0, width);
       }
     }
-    return { bind: (at = unit) => textureUnit(at, texture), upload };
+    function uploadRows(count, chunks) {
+      const next = Math.max(1, Math.ceil(count / stride));
+      if (next > maxSize) throw new RangeError('Ink Studio data exceeds the WebGL texture size limit');
+      textureUnit(unit, texture);
+      if (next !== rows) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
+        rows = next;
+      }
+      const full = Math.floor(count / stride);
+      if (!chunks.length) return;
+      const ordered = chunks.length > 1 ? [...chunks].sort((a, b) => a.row - b.row) : chunks;
+      for (let i = 0; i < ordered.length;) {
+        const { row, values, offset, length } = ordered[i++];
+        if (row < full) {
+          let run = 1;
+          while (i < ordered.length && ordered[i].row === row + run && ordered[i].row < full &&
+              ordered[i].values === values && ordered[i].offset === offset + run * stride) {
+            run++;
+            i++;
+          }
+          subImage(row, run, values, offset, width);
+        } else if (row === full && full < next) {
+          tail.fill(0);
+          tail.set(values.subarray(offset, offset + length));
+          subImage(full, 1, tail, 0, width);
+        }
+      }
+    }
+    return { bind: (at = unit) => textureUnit(at, texture), upload, uploadRows };
   }
 
-  return { target, table, textureUnit };
+  return { target, table, textureUnit, supportsHalfFloatFbo };
 }
