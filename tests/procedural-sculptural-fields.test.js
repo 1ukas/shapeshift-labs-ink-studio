@@ -13,9 +13,10 @@ test('tube group bounds preserve signed distances across tapered segments', () =
   const unbounded = point => points.slice(1).reduce((best, end, i) => {
     const start = points[i], axis = end.map((v, j) => v - start[j]), delta = point.map((v, j) => v - start[j]);
     const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    const t = Math.max(0, Math.min(1, dot(axis, delta) / dot(axis, axis)));
+    const t = Math.max(0, Math.min(1, dot(axis, delta) * (1 / dot(axis, axis))));
     const first = radius(arc[i] / arc.at(-1)), last = radius(arc[i + 1] / arc.at(-1));
-    return Math.min(best, Math.hypot(...delta.map((v, j) => v - axis[j] * t)) - (first + (last - first) * t));
+    const offset = delta.map((v, j) => v - axis[j] * t);
+    return Math.min(best, Math.sqrt(dot(offset, offset)) - (first + (last - first) * t));
   }, 1e9);
   for (let i = 0; i < points.length; i++) {
     const [x, y, z] = points[i];

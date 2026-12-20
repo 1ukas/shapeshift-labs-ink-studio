@@ -143,6 +143,7 @@ function makeSculpt(B, rest) {
     }
     p.mat = controlled(Array.isArray(mat) ? { r: mat } : mat || {});
     p.res = o.res || S.res;
+    if (o.maxThickness !== undefined) p.maxThickness = o.maxThickness;
     p.k = o.k || 0;
     p.g = o.g || gid++;
     p.bump = o.bump || null;
@@ -156,7 +157,20 @@ function makeSculpt(B, rest) {
     } else if (shadowArt?.cast) p.shadowCaster = ShadowArt.allows(shadowArt.cast, shadowTarget(p, p.mat));
     if (budgetFor) p.detailBudget = budgetFor(p);
     p.model = o.model;
-    if (p.bump) p.br += p.bump[0];
+    if (p.bump) {
+      p.br += p.bump[0];
+      if (p.aabb) {
+        const b0 = p.bump[0];
+        p.aabb = [
+          p.aabb[0] - b0,
+          p.aabb[1] - b0,
+          p.aabb[2] - b0,
+          p.aabb[3] + b0,
+          p.aabb[4] + b0,
+          p.aabb[5] + b0,
+        ];
+      }
+    }
     p.reach = o.reach || 0;
     p.whole = !!o.whole;
     if (o.paintLayer) p.paintLayer = true;
@@ -393,6 +407,31 @@ function makeSculpt(B, rest) {
           ...(analytic.radii ? { radii: analytic.radii.map(r => r * scale) } :
             { major: analytic.major * scale, minor: analytic.minor * scale }) };
       }
+      if (solid.aabb) {
+        const a = solid.aabb;
+        let nx0 = Infinity;
+        let ny0 = Infinity;
+        let nz0 = Infinity;
+        let nx1 = -Infinity;
+        let ny1 = -Infinity;
+        let nz1 = -Infinity;
+        for (let xi = 0; xi < 2; xi++) {
+          const vx = xi ? a[3] : a[0];
+          for (let yi = 0; yi < 2; yi++) {
+            const vy = yi ? a[4] : a[1];
+            for (let zi = 0; zi < 2; zi++) {
+              const tp = point([vx, vy, zi ? a[5] : a[2]]);
+              if (tp[0] < nx0) nx0 = tp[0];
+              if (tp[1] < ny0) ny0 = tp[1];
+              if (tp[2] < nz0) nz0 = tp[2];
+              if (tp[0] > nx1) nx1 = tp[0];
+              if (tp[1] > ny1) ny1 = tp[1];
+              if (tp[2] > nz1) nz1 = tp[2];
+            }
+          }
+        }
+        solid.aabb = [nx0, ny0, nz0, nx1, ny1, nz1];
+      }
       if (geometryBounds) {
         const { min, max } = geometryBounds;
         const corners = [min[0], max[0]].flatMap(x =>
@@ -500,12 +539,19 @@ function makeSculpt(B, rest) {
     const solid = local(
       c,
       Math.max(rx, ry, rz),
-      (x, y, z) => {
-        if (sph) return Math.hypot(x, y, z) - rx;
-        const k0 = Math.hypot(x / rx, y / ry, z / rz),
-          k1 = Math.hypot(x / (rx * rx), y / (ry * ry), z / (rz * rz));
-        return k1 > 1e-9 ? (k0 * (k0 - 1)) / k1 : -Math.min(rx, ry, rz);
-      },
+      sph
+        ? (x, y, z) => Math.sqrt(x * x + y * y + z * z) - rx
+        : (x, y, z) => {
+            const x0 = x / rx;
+            const y0 = y / ry;
+            const z0 = z / rz;
+            const k0 = Math.sqrt(x0 * x0 + y0 * y0 + z0 * z0);
+            const x1 = x0 / rx;
+            const y1 = y0 / ry;
+            const z1 = z0 / rz;
+            const k1 = Math.sqrt(x1 * x1 + y1 * y1 + z1 * z1);
+            return k1 > 1e-9 ? (k0 * (k0 - 1)) / k1 : -Math.min(rx, ry, rz);
+          },
       (res, f) => {
         const n = Math.ceil(
           (1.3 *
@@ -530,36 +576,97 @@ function makeSculpt(B, rest) {
   S.box = (c, h, mat, o) => {
     const rd = (o && o.rd) || 0,
       hs = h;
+    const hx = h[0];
+    const hy = h[1];
+    const hz = h[2];
+    const hxRd = hx - rd;
+    const hyRd = hy - rd;
+    const hzRd = hz - rd;
+    const hasAx = !!(o && o.ax);
     const solid = local(
       c,
-      Math.hypot(h[0], h[1], h[2]),
+      Math.hypot(hx, hy, hz),
       (x, y, z) => {
-        const qx = Math.abs(x) - h[0] + rd,
-          qy = Math.abs(y) - h[1] + rd,
-          qz = Math.abs(z) - h[2] + rd;
-        return Math.hypot(Math.max(qx, 0), Math.max(qy, 0), Math.max(qz, 0)) + Math.min(Math.max(qx, qy, qz), 0) - rd;
+        const qx = Math.abs(x) - hxRd;
+        const qy = Math.abs(y) - hyRd;
+        const qz = Math.abs(z) - hzRd;
+        const mx = qx > 0 ? qx : 0;
+        const my = qy > 0 ? qy : 0;
+        const mz = qz > 0 ? qz : 0;
+        const inner = qx > qy ? (qx > qz ? qx : qz) : (qy > qz ? qy : qz);
+        return Math.sqrt(mx * mx + my * my + mz * mz) + (inner < 0 ? inner : 0) - rd;
       },
       (res, f) => {
+        const wb = !hasAx ? S.windowBounds : null;
         for (let a = 0; a < 3; a++) {
-          const b = (a + 1) % 3,
-            c2 = (a + 2) % 3,
-            nb = Math.max(1, Math.round((2 * hs[b]) / res)),
-            nc = Math.max(1, Math.round((2 * hs[c2]) / res)),
-            q = [0, 0, 0];
-          for (let i = 0; i < nb; i++)
-            for (let j = 0; j < nc; j++)
-              for (let sg = -1; sg <= 1; sg += 2) {
+          const b = (a + 1) % 3;
+          const c2 = (a + 2) % 3;
+          const nb = Math.max(1, Math.round((2 * hs[b]) / res));
+          const nc = Math.max(1, Math.round((2 * hs[c2]) / res));
+          let i0 = 0;
+          let i1 = nb - 1;
+          let j0 = 0;
+          let j1 = nc - 1;
+          let sg0 = -1;
+          let sg1 = 1;
+          if (wb) {
+            if (a === 0) {
+              if (c[0] - hs[0] >= wb.x1 || c[0] + hs[0] < wb.x0) {
+                if (c[0] - hs[0] < wb.x0) sg0 = 1;
+                if (c[0] + hs[0] >= wb.x1) sg1 = -1;
+              } else {
+                if (c[0] - hs[0] < wb.x0) sg0 = 1;
+                if (c[0] + hs[0] >= wb.x1) sg1 = -1;
+              }
+            } else if (a === 2) {
+              if (c[2] - hs[2] < wb.z0) sg0 = 1;
+              if (c[2] + hs[2] >= wb.z1) sg1 = -1;
+            }
+            if (b === 0) {
+              i0 = Math.max(0, Math.floor((((wb.x0 - c[0]) / hs[0] + 1) * 0.5) * nb - 0.5));
+              i1 = Math.min(nb - 1, Math.ceil((((wb.x1 - c[0]) / hs[0] + 1) * 0.5) * nb - 0.5));
+            } else if (b === 2) {
+              i0 = Math.max(0, Math.floor((((wb.z0 - c[2]) / hs[2] + 1) * 0.5) * nb - 0.5));
+              i1 = Math.min(nb - 1, Math.ceil((((wb.z1 - c[2]) / hs[2] + 1) * 0.5) * nb - 0.5));
+            }
+            if (c2 === 0) {
+              j0 = Math.max(0, Math.floor((((wb.x0 - c[0]) / hs[0] + 1) * 0.5) * nc - 0.5));
+              j1 = Math.min(nc - 1, Math.ceil((((wb.x1 - c[0]) / hs[0] + 1) * 0.5) * nc - 0.5));
+            } else if (c2 === 2) {
+              j0 = Math.max(0, Math.floor((((wb.z0 - c[2]) / hs[2] + 1) * 0.5) * nc - 0.5));
+              j1 = Math.min(nc - 1, Math.ceil((((wb.z1 - c[2]) / hs[2] + 1) * 0.5) * nc - 0.5));
+            }
+          }
+          const q = [0, 0, 0];
+          for (let i = i0; i <= i1; i++) {
+            q[b] = (((i + 0.5) / nb) * 2 - 1) * hs[b];
+            for (let j = j0; j <= j1; j++) {
+              q[c2] = (((j + 0.5) / nc) * 2 - 1) * hs[c2];
+              for (let sg = sg0; sg <= sg1; sg += 2) {
                 q[a] = sg * hs[a];
-                q[b] = (((i + 0.5) / nb) * 2 - 1) * hs[b];
-                q[c2] = (((j + 0.5) / nc) * 2 - 1) * hs[c2];
                 f(q[0], q[1], q[2]);
               }
+            }
+          }
         }
       },
       mat,
       o
     );
     if (measureBounds) localBounds(solid, c, h, o?.ax);
+    if (hasAx) {
+      const U = o.ax[0];
+      const V = o.ax[1];
+      const W = o.ax[2];
+      const ex = Math.abs(U[0]) * hx + Math.abs(V[0]) * hy + Math.abs(W[0]) * hz;
+      const ey = Math.abs(U[1]) * hx + Math.abs(V[1]) * hy + Math.abs(W[1]) * hz;
+      const ez = Math.abs(U[2]) * hx + Math.abs(V[2]) * hy + Math.abs(W[2]) * hz;
+      const pad = solid.bump ? solid.bump[0] : 0;
+      solid.aabb = [c[0] - ex - pad, c[1] - ey - pad, c[2] - ez - pad, c[0] + ex + pad, c[1] + ey + pad, c[2] + ez + pad];
+    } else {
+      const pad = solid.bump ? solid.bump[0] : 0;
+      solid.aabb = [c[0] - hx - pad, c[1] - hy - pad, c[2] - hz - pad, c[0] + hx + pad, c[1] + hy + pad, c[2] + hz + pad];
+    }
     return solid;
   };
   // turned solid: c is the centre of the base, h the height, rf the radius (a number, [bottom, top], or a function of 0..1)
@@ -577,9 +684,14 @@ function makeSculpt(B, rest) {
       cc,
       Math.hypot(rm, h / 2),
       (x, y, z) => {
-        const dr = (Math.hypot(x, z) - fn(clamp(y / h + 0.5, 0, 1))) * 0.8,
-          dy = Math.abs(y) - h / 2;
-        return Math.min(Math.max(dr, dy), 0) + Math.hypot(Math.max(dr, 0), Math.max(dy, 0));
+        const t = y / h + 0.5;
+        const tc = t < 0 ? 0 : t > 1 ? 1 : t;
+        const dr = (Math.sqrt(x * x + z * z) - fn(tc)) * 0.8;
+        const dy = Math.abs(y) - h * 0.5;
+        const mx = dr > 0 ? dr : 0;
+        const my = dy > 0 ? dy : 0;
+        const inner = dr > dy ? dr : dy;
+        return (inner < 0 ? inner : 0) + Math.sqrt(mx * mx + my * my);
       },
       (res, f) => {
         const rows = Math.ceil((h / res) * 1.25);
@@ -612,7 +724,10 @@ function makeSculpt(B, rest) {
     const solid = local(
       c,
       R + r,
-      (x, y, z) => Math.hypot(Math.hypot(x, z) - R, y) - r,
+      (x, y, z) => {
+        const q = Math.sqrt(x * x + z * z) - R;
+        return Math.sqrt(q * q + y * y) - r;
+      },
       (res, f) => {
         const nu = Math.ceil((TAU * (R + r)) / res),
           nv = Math.max(4, Math.ceil((TAU * r) / res));
@@ -659,7 +774,11 @@ function makeSculpt(B, rest) {
         by = b[1] - a[1],
         bz = b[2] - a[2],
         l2 = bx * bx + by * by + bz * bz;
-      if (l2 > 1e-10) segs.push([a[0], a[1], a[2], bx, by, bz, l2, rf(cum[i] / tot), rf(cum[i + 1] / tot)]);
+      if (l2 > 1e-10) {
+        const rStart = rf(cum[i] / tot);
+        const rEnd = rf(cum[i + 1] / tot);
+        segs.push([a[0], a[1], a[2], bx, by, bz, l2, rStart, rEnd, 1 / l2, rEnd - rStart]);
+      }
     }
     // Each group only needs the part of space its swept segments can occupy.
     // Keep the original segment order and use the bounds only to rule out a better distance.
@@ -687,9 +806,13 @@ function makeSculpt(B, rest) {
           px = x - s[0],
           py = y - s[1],
           pz = z - s[2];
-        let t = (px * s[3] + py * s[4] + pz * s[5]) / s[6];
-        t = t < 0 ? 0 : t > 1 ? 1 : t;
-        const q = Math.hypot(px - s[3] * t, py - s[4] * t, pz - s[5] * t) - (s[7] + (s[8] - s[7]) * t);
+        let t = (px * s[3] + py * s[4] + pz * s[5]) * s[9];
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const dx = px - s[3] * t;
+        const dy = py - s[4] * t;
+        const dz = pz - s[5] * t;
+        const q = Math.sqrt(dx * dx + dy * dy + dz * dz) - (s[7] + s[10] * t);
         if (q < d) d = q;
       }
       return d;
@@ -862,128 +985,425 @@ function makeSculpt(B, rest) {
   // A coarse grid lists, for each cell, only the solids that can come within MARG of it; beyond that the
   // field just reports MARG, which is all the shadow and occlusion marches need.
   const MARG = 1.0;
+  const NEG_MARG = 0.5;
+  const WINDOW_GRID_PAD = 2.0;
+  const INFINITE_SOLID_RADIUS = 1e8;
+  const GRAD_ISOLATION_MARGIN = 0.06;
+  const GRAD_FAST_MAX_STEP = 0.015;
+  let isolatedOwn = null;
   let grid = null,
     always = [],
-    gmin = [0, 0, 0],
-    gdim = [1, 1, 1],
-    CS = 1.25;
+    separateAlways = false,
+    negOffsets = null,
+    negIndices = null,
+    negAlways = [],
+    gminX = 0,
+    gminY = 0,
+    gminZ = 0,
+    gdimX = 1,
+    gdimY = 1,
+    gdimZ = 1,
+    gdimYZ = 1,
+    CS = 1.25,
+    invCS = 1 / 1.25;
   function buildGrid() {
     pos.sort((a, b) => a.g - b.g);
-    let lo = [1e9, 1e9, 1e9],
-      hi = [-1e9, -1e9, -1e9];
+    let loX = 1e9;
+    let loY = 1e9;
+    let loZ = 1e9;
+    let hiX = -1e9;
+    let hiY = -1e9;
+    let hiZ = -1e9;
     always = [];
-    for (const p of pos) {
-      if (p.br > 1e8) {
+    for (let i = 0; i < pos.length; i++) {
+      const p = pos[i];
+      if (p.br > INFINITE_SOLID_RADIUS) {
         always.push(p);
         continue;
       }
       const e = p.br + p.k + MARG;
-      for (let k = 0; k < 3; k++) {
-        lo[k] = Math.min(lo[k], p.bc[k] - e);
-        hi[k] = Math.max(hi[k], p.bc[k] + e);
+      const bc = p.bc;
+      if (bc[0] - e < loX) loX = bc[0] - e;
+      if (bc[1] - e < loY) loY = bc[1] - e;
+      if (bc[2] - e < loZ) loZ = bc[2] - e;
+      if (bc[0] + e > hiX) hiX = bc[0] + e;
+      if (bc[1] + e > hiY) hiY = bc[1] + e;
+      if (bc[2] + e > hiZ) hiZ = bc[2] + e;
+    }
+    const wb = S.windowBounds;
+    if (wb && loX <= hiX) {
+      const wx0 = wb.x0 - WINDOW_GRID_PAD;
+      const wx1 = wb.x1 + WINDOW_GRID_PAD;
+      const wz0 = wb.z0 - WINDOW_GRID_PAD;
+      const wz1 = wb.z1 + WINDOW_GRID_PAD;
+      if (wx0 > loX) loX = wx0;
+      if (wx1 < hiX) hiX = wx1;
+      if (wz0 > loZ) loZ = wz0;
+      if (wz1 < hiZ) hiZ = wz1;
+    }
+    if (loX > hiX || loZ > hiZ) {
+      loX = 0;
+      loY = 0;
+      loZ = 0;
+      hiX = 1;
+      hiY = 1;
+      hiZ = 1;
+    }
+    separateAlways = always.length > 0;
+    if (separateAlways) {
+      for (let i = 0; i < always.length; i++) {
+        const ag = always[i].g;
+        for (let j = 0; j < pos.length; j++) {
+          if (pos[j].br <= INFINITE_SOLID_RADIUS && pos[j].g === ag) {
+            separateAlways = false;
+            break;
+          }
+        }
+        if (!separateAlways) break;
       }
     }
-    if (lo[0] > hi[0]) {
-      lo = [0, 0, 0];
-      hi = [1, 1, 1];
-    }
-    CS = Math.max(0.9, Math.cbrt(((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])) / 50000));
-    gmin = lo;
-    gdim = [0, 1, 2].map(k => Math.max(1, Math.ceil((hi[k] - lo[k]) / CS)));
-    grid = new Array(gdim[0] * gdim[1] * gdim[2]);
-    for (const p of pos) {
-      const inf = p.br > 1e8,
-        e = p.br + p.k + MARG,
-        a = [0, 1, 2].map(k => (inf ? 0 : Math.max(0, Math.floor((p.bc[k] - e - lo[k]) / CS)))),
-        b = [0, 1, 2].map(k => (inf ? gdim[k] - 1 : Math.min(gdim[k] - 1, Math.floor((p.bc[k] + e - lo[k]) / CS))));
-      for (let ix = a[0]; ix <= b[0]; ix++)
-        for (let iy = a[1]; iy <= b[1]; iy++)
-          for (let iz = a[2]; iz <= b[2]; iz++) {
-            const c = (ix * gdim[1] + iy) * gdim[2] + iz;
-            (grid[c] || (grid[c] = [])).push(p);
+    CS = Math.max(0.9, Math.cbrt(((hiX - loX) * (hiY - loY) * (hiZ - loZ)) / 50000));
+    invCS = 1 / CS;
+    gminX = loX;
+    gminY = loY;
+    gminZ = loZ;
+    gdimX = Math.max(1, Math.ceil((hiX - loX) * invCS));
+    gdimY = Math.max(1, Math.ceil((hiY - loY) * invCS));
+    gdimZ = Math.max(1, Math.ceil((hiZ - loZ) * invCS));
+    gdimYZ = gdimY * gdimZ;
+    const cellCount = gdimX * gdimYZ;
+    grid = new Array(cellCount);
+    for (let pi = 0; pi < pos.length; pi++) {
+      const p = pos[pi];
+      const inf = p.br > INFINITE_SOLID_RADIUS;
+      if (inf && separateAlways) continue;
+      const e = p.k + MARG;
+      const aabb = p.aabb;
+      const bc = p.bc;
+      const ax = inf ? 0 : Math.max(0, Math.floor(((aabb ? aabb[0] : bc[0] - p.br) - e - loX) * invCS));
+      const ay = inf ? 0 : Math.max(0, Math.floor(((aabb ? aabb[1] : bc[1] - p.br) - e - loY) * invCS));
+      const az = inf ? 0 : Math.max(0, Math.floor(((aabb ? aabb[2] : bc[2] - p.br) - e - loZ) * invCS));
+      const bx = inf ? gdimX - 1 : Math.min(gdimX - 1, Math.floor(((aabb ? aabb[3] : bc[0] + p.br) + e - loX) * invCS));
+      const by = inf ? gdimY - 1 : Math.min(gdimY - 1, Math.floor(((aabb ? aabb[4] : bc[1] + p.br) + e - loY) * invCS));
+      const bz = inf ? gdimZ - 1 : Math.min(gdimZ - 1, Math.floor(((aabb ? aabb[5] : bc[2] + p.br) + e - loZ) * invCS));
+      for (let ix = ax; ix <= bx; ix++) {
+        const ixOff = ix * gdimYZ;
+        for (let iy = ay; iy <= by; iy++) {
+          const ixyOff = ixOff + iy * gdimZ;
+          for (let iz = az; iz <= bz; iz++) {
+            const c = ixyOff + iz;
+            const cell = grid[c];
+            if (cell) cell.push(p);
+            else grid[c] = [p];
           }
+        }
+      }
+    }
+    negAlways = [];
+    negOffsets = null;
+    negIndices = null;
+    if (neg.length > 0) {
+      const ranges = [];
+      for (let ni = 0; ni < neg.length; ni++) {
+        const p = neg[ni];
+        const bc = p.bc;
+        if (!bc || !Number.isFinite(p.br) || p.br > INFINITE_SOLID_RADIUS) {
+          negAlways.push(p);
+          continue;
+        }
+        const e = NEG_MARG + (p.k > 0 ? p.k : 0);
+        const aabb = p.aabb;
+        const x0 = Math.floor(((aabb ? aabb[0] : bc[0] - p.br) - e - loX) * invCS);
+        const y0 = Math.floor(((aabb ? aabb[1] : bc[1] - p.br) - e - loY) * invCS);
+        const z0 = Math.floor(((aabb ? aabb[2] : bc[2] - p.br) - e - loZ) * invCS);
+        const x1 = Math.floor(((aabb ? aabb[3] : bc[0] + p.br) + e - loX) * invCS);
+        const y1 = Math.floor(((aabb ? aabb[4] : bc[1] + p.br) + e - loY) * invCS);
+        const z1 = Math.floor(((aabb ? aabb[5] : bc[2] + p.br) + e - loZ) * invCS);
+        if (x1 < 0 || x0 >= gdimX || y1 < 0 || y0 >= gdimY || z1 < 0 || z0 >= gdimZ) continue;
+        const ax = x0 < 0 ? 0 : x0;
+        const ay = y0 < 0 ? 0 : y0;
+        const az = z0 < 0 ? 0 : z0;
+        const bx = x1 >= gdimX ? gdimX - 1 : x1;
+        const by = y1 >= gdimY ? gdimY - 1 : y1;
+        const bz = z1 >= gdimZ ? gdimZ - 1 : z1;
+        ranges.push(ni, ax, ay, az, bx, by, bz);
+      }
+      if (ranges.length > 0) {
+        const counts = new Int32Array(cellCount + 1);
+        for (let r = 0; r < ranges.length; r += 7) {
+          const ax = ranges[r + 1];
+          const ay = ranges[r + 2];
+          const az = ranges[r + 3];
+          const bx = ranges[r + 4];
+          const by = ranges[r + 5];
+          const bz = ranges[r + 6];
+          for (let ix = ax; ix <= bx; ix++) {
+            const ixOff = ix * gdimYZ;
+            for (let iy = ay; iy <= by; iy++) {
+              const ixyOff = ixOff + iy * gdimZ;
+              for (let iz = az; iz <= bz; iz++) counts[ixyOff + iz + 1]++;
+            }
+          }
+        }
+        const cursor = new Int32Array(cellCount);
+        for (let c = 0; c < cellCount; c++) {
+          counts[c + 1] += counts[c];
+          cursor[c] = counts[c];
+        }
+        const total = counts[cellCount];
+        if (total > 0) {
+          negOffsets = counts;
+          negIndices = new Int32Array(total);
+          for (let r = 0; r < ranges.length; r += 7) {
+            const ni = ranges[r];
+            const ax = ranges[r + 1];
+            const ay = ranges[r + 2];
+            const az = ranges[r + 3];
+            const bx = ranges[r + 4];
+            const by = ranges[r + 5];
+            const bz = ranges[r + 6];
+            for (let ix = ax; ix <= bx; ix++) {
+              const ixOff = ix * gdimYZ;
+              for (let iy = ay; iy <= by; iy++) {
+                const ixyOff = ixOff + iy * gdimZ;
+                for (let iz = az; iz <= bz; iz++) {
+                  const c = ixyOff + iz;
+                  negIndices[cursor[c]++] = ni;
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
   function field(x, y, z, exclude, proxyOnly, castOnly) {
-    let d = 1e9,
-      gd = 1e9,
-      cur = -1,
-      gk = 0,
-      o = null,
-      go = null,
-      list = always;
-    const ix = Math.floor((x - gmin[0]) / CS),
-      iy = Math.floor((y - gmin[1]) / CS),
-      iz = Math.floor((z - gmin[2]) / CS);
-    if (ix >= 0 && iy >= 0 && iz >= 0 && ix < gdim[0] && iy < gdim[1] && iz < gdim[2])
-      list = grid[(ix * gdim[1] + iy) * gdim[2] + iz] || always;
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i];
-      if (p === exclude || proxyOnly && p.mat.omitFromProxy || castOnly && p.shadowCaster === false) continue;
-      if (p.g !== cur) {
-        if (gd < d) {
-          d = gd;
-          o = go;
+    let d = 1e9;
+    let secondD = 1e9;
+    let gd = 1e9;
+    let cur = -1;
+    let gk = 0;
+    let o = null;
+    let go = null;
+    let list = null;
+    const ix = Math.floor((x - gminX) * invCS);
+    const iy = Math.floor((y - gminY) * invCS);
+    const iz = Math.floor((z - gminZ) * invCS);
+    const inGrid = ix >= 0 && iy >= 0 && iz >= 0 && ix < gdimX && iy < gdimY && iz < gdimZ;
+    const cellIndex = inGrid ? ix * gdimYZ + iy * gdimZ + iz : -1;
+    if (inGrid) {
+      list = grid[cellIndex] || null;
+    }
+    if (list) {
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        if (p === exclude || (proxyOnly && p.mat.omitFromProxy) || (castOnly && p.shadowCaster === false)) continue;
+        if (p.g !== cur) {
+          if (gd < d) {
+            secondD = d;
+            d = gd;
+            o = go;
+          } else if (gd < secondD) {
+            secondD = gd;
+          }
+          cur = p.g;
+          gd = 1e9;
+          go = null;
+          gk = p.k;
         }
-        cur = p.g;
-        gd = 1e9;
-        go = null;
-        gk = p.k;
+        if (p.aabb) {
+          const best = gd < d ? gd : d;
+          const m = best + gk;
+          const a = p.aabb;
+          const dx = x < a[0] ? a[0] - x : x > a[3] ? x - a[3] : 0;
+          const dy = y < a[1] ? a[1] - y : y > a[4] ? y - a[4] : 0;
+          const dz = z < a[2] ? a[2] - z : z > a[5] ? z - a[5] : 0;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 > 0 && (m <= 0 || d2 > m * m)) {
+            const mg = m + GRAD_ISOLATION_MARGIN;
+            if (mg > 0 && d2 <= mg * mg) secondD = d;
+            continue;
+          }
+        } else if (p.br < INFINITE_SOLID_RADIUS) {
+          const best = gd < d ? gd : d;
+          const m = best + gk + p.br;
+          if (m <= 0) continue;
+          const bc = p.bc;
+          const dx = x - bc[0];
+          const dy = y - bc[1];
+          const dz = z - bc[2];
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 > m * m) {
+            const mg = m + GRAD_ISOLATION_MARGIN;
+            if (d2 <= mg * mg) secondD = d;
+            continue;
+          }
+        }
+        if (p.lowerBound) {
+          const limit = (gd < d ? gd : d) + gk + (p.bump ? p.bump[0] : 0) + 1e-9;
+          const lb = p.lowerBound(x, y, z, limit);
+          if (lb > limit) {
+            if (lb <= limit + GRAD_ISOLATION_MARGIN) secondD = d;
+            continue;
+          }
+        }
+        const pd = p.bump ? psd(p, x, y, z) : p.sd(x, y, z);
+        if (pd !== pd) continue;
+        if (gk > 0 && gd < INFINITE_SOLID_RADIUS) {
+          const h = Math.max(gk - Math.abs(gd - pd), 0) / gk;
+          if (pd < gd) go = p;
+          gd = (pd < gd ? pd : gd) - h * h * gk * 0.25;
+          secondD = d;
+        } else if (pd < gd) {
+          if (gd < secondD) secondD = gd;
+          gd = pd;
+          go = p;
+        } else if (pd < secondD) {
+          secondD = pd;
+        }
       }
-      if (p.br < 1e8) {
-        const m = (gd < d ? gd : d) + gk + p.br,
-          dx = x - p.bc[0],
-          dy = y - p.bc[1],
-          dz = z - p.bc[2];
-        if (m <= 0 || dx * dx + dy * dy + dz * dz > m * m) continue;
-      }
-      if (p.lowerBound) {
-        const limit = Math.min(d,gd) + gk + (p.bump ? p.bump[0] : 0) + 1e-9;
-        if (p.lowerBound(x,y,z,limit) > limit) continue;
-      }
-      const pd = psd(p, x, y, z);
-      // A distance function may be undefined outside its solid. Keep that sample out of the smooth union.
-      if (Number.isNaN(pd)) continue;
-      if (gk > 0 && gd < 1e8) {
-        const h = Math.max(gk - Math.abs(gd - pd), 0) / gk;
-        if (pd < gd) go = p;
-        gd = Math.min(gd, pd) - h * h * gk * 0.25;
-      } else if (pd < gd) {
-        gd = pd;
-        go = p;
+      if (gd < d) {
+        secondD = d;
+        d = gd;
+        o = go;
+      } else if (gd < secondD) {
+        secondD = gd;
       }
     }
-    if (gd < d) {
-      d = gd;
-      o = go;
+    if (always.length > 0 && (separateAlways || !list)) {
+      gd = 1e9;
+      cur = -1;
+      gk = 0;
+      go = null;
+      for (let i = 0; i < always.length; i++) {
+        const p = always[i];
+        if (p === exclude || (proxyOnly && p.mat.omitFromProxy) || (castOnly && p.shadowCaster === false)) continue;
+        if (p.g !== cur) {
+          if (gd < d) {
+            secondD = d;
+            d = gd;
+            o = go;
+          } else if (gd < secondD) {
+            secondD = gd;
+          }
+          cur = p.g;
+          gd = 1e9;
+          go = null;
+          gk = p.k;
+        }
+        const pd = p.bump ? psd(p, x, y, z) : p.sd(x, y, z);
+        if (pd !== pd) continue;
+        if (gk > 0 && gd < INFINITE_SOLID_RADIUS) {
+          const h = Math.max(gk - Math.abs(gd - pd), 0) / gk;
+          if (pd < gd) go = p;
+          gd = (pd < gd ? pd : gd) - h * h * gk * 0.25;
+          secondD = d;
+        } else if (pd < gd) {
+          if (gd < secondD) secondD = gd;
+          gd = pd;
+          go = p;
+        } else if (pd < secondD) {
+          secondD = pd;
+        }
+      }
+      if (gd < d) {
+        secondD = d;
+        d = gd;
+        o = go;
+      } else if (gd < secondD) {
+        secondD = gd;
+      }
     }
     if (d > MARG) d = MARG;
     own = o;
     ownNeg = null;
-    for (let i = 0; i < neg.length; i++) {
-      const p = neg[i],
-        dx = x - p.bc[0],
-        dy = y - p.bc[1],
-        dz = z - p.bc[2],
-        m = p.br + 0.5;
-      if (dx * dx + dy * dy + dz * dz > m * m) continue;
-      const nd = -psd(p, x, y, z);
-      if (nd > d) {
-        d = nd;
-        ownNeg = p;
+    let nearNeg = false;
+    if (neg.length > 0) {
+      if (inGrid) {
+        if (negOffsets) {
+          const end = negOffsets[cellIndex + 1];
+          for (let i = negOffsets[cellIndex]; i < end; i++) {
+            const p = neg[negIndices[i]];
+            const bc = p.bc;
+            const dx = x - bc[0];
+            const dy = y - bc[1];
+            const dz = z - bc[2];
+            const m = p.br + NEG_MARG;
+            if (dx * dx + dy * dy + dz * dz > m * m) continue;
+            const nd = -(p.bump ? psd(p, x, y, z) : p.sd(x, y, z));
+            if (nd > d) {
+              d = nd;
+              ownNeg = p;
+              nearNeg = true;
+            } else if (d - nd <= GRAD_ISOLATION_MARGIN) {
+              nearNeg = true;
+            }
+          }
+        }
+        for (let i = 0; i < negAlways.length; i++) {
+          const p = negAlways[i];
+          const nd = -(p.bump ? psd(p, x, y, z) : p.sd(x, y, z));
+          if (nd > d) {
+            d = nd;
+            ownNeg = p;
+            nearNeg = true;
+          } else if (d - nd <= GRAD_ISOLATION_MARGIN) {
+            nearNeg = true;
+          }
+        }
+      } else {
+        for (let i = 0; i < neg.length; i++) {
+          const p = neg[i];
+          const bc = p.bc;
+          if (bc && Number.isFinite(p.br)) {
+            const dx = x - bc[0];
+            const dy = y - bc[1];
+            const dz = z - bc[2];
+            const m = p.br + NEG_MARG;
+            if (dx * dx + dy * dy + dz * dz > m * m) continue;
+          }
+          const nd = -(p.bump ? psd(p, x, y, z) : p.sd(x, y, z));
+          if (nd > d) {
+            d = nd;
+            ownNeg = p;
+            nearNeg = true;
+          } else if (d - nd <= GRAD_ISOLATION_MARGIN) {
+            nearNeg = true;
+          }
+        }
       }
     }
+    isolatedOwn =
+      !nearNeg && o && o.k === 0 && !o.bump && secondD > d + GRAD_ISOLATION_MARGIN && d < MARG - GRAD_ISOLATION_MARGIN
+        ? o
+        : null;
     return d;
   }
   let gm = 1; // how steep the field is at the last point: roughness makes it steeper than a true distance
   function grad(x, y, z, d, e = 0.012) {
-    g3[0] = field(x + e, y, z) - d;
-    g3[1] = field(x, y + e, z) - d;
-    g3[2] = field(x, y, z + e) - d;
-    const l = Math.hypot(g3[0], g3[1], g3[2]) || 1;
-    g3[0] /= l;
-    g3[1] /= l;
-    g3[2] /= l;
+    let gx;
+    let gy;
+    let gz;
+    if (isolatedOwn && e <= GRAD_FAST_MAX_STEP) {
+      const sd = isolatedOwn.sd;
+      gx = sd(x + e, y, z) - d;
+      gy = sd(x, y + e, z) - d;
+      gz = sd(x, y, z + e) - d;
+    } else {
+      const savedOwn = own;
+      const savedOwnNeg = ownNeg;
+      const savedIsolated = isolatedOwn;
+      gx = field(x + e, y, z) - d;
+      gy = field(x, y + e, z) - d;
+      gz = field(x, y, z + e) - d;
+      own = savedOwn;
+      ownNeg = savedOwnNeg;
+      isolatedOwn = savedIsolated;
+    }
+    const l = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
+    g3[0] = gx / l;
+    g3[1] = gy / l;
+    g3[2] = gz / l;
     gm = Math.max(0.6, l / e);
   }
 
@@ -1655,8 +2075,9 @@ function makeSculpt(B, rest) {
       return;
     }
     const geometry = m0.paintedNormal ? [gx,gy,gz] : [nx,ny,nz];
+    const thickness = curP?.maxThickness !== undefined ? Math.min(res * 0.3, curP.maxThickness) : res * 0.3;
     if (S.follow && !m.glass) {
-      formDab(res, x, y, z, ...geometry, P[ci], opacity, fl);
+      formDab(res, x, y, z, ...geometry, P[ci], opacity, fl, thickness);
       return;
     }
     disc(
@@ -1665,7 +2086,7 @@ function makeSculpt(B, rest) {
       z,
       geometry,
       res * (m.fat || S.fat), // (a material may ask for bigger dabs: m.fat, against the sculpt's 0.46: stone with steps in it)
-      res * 0.3,
+      thickness,
       P[ci],
       opacity,
       m.glass ? (m.em ? GLASSEM : GLASS) : fl
@@ -1674,7 +2095,7 @@ function makeSculpt(B, rest) {
   /* A dab laid along the form (S.follow). How the normal turns a little way off in two directions across the surface says how the
      surface bends: the two bends, and the way each runs. The dab is drawn out along the straighter way, and made bigger where neither
      bends. Round a corner (the normal jumps) nothing is concluded. */
-  function formDab(res, x, y, z, nx, ny, nz, col, a, fl) {
+  function formDab(res, x, y, z, nx, ny, nz, col, a, fl, thickness = res * 0.3) {
     const F = S.follow,
       stretch = F.stretch === undefined ? 1.1 : F.stretch,
       broad = F.broad === undefined ? 1.35 : F.broad,
@@ -1723,7 +2144,7 @@ function makeSculpt(B, rest) {
     ownNeg = son;
     const st = res * S.fat;
     if (!sure) {
-      disc(x, y, z, [nx, ny, nz], st, res * 0.3, col, a, fl);
+      disc(x, y, z, [nx, ny, nz], st, thickness, col, a, fl);
       return;
     }
     const b = (a12 + a21) / 2,
@@ -1746,7 +2167,7 @@ function makeSculpt(B, rest) {
       [ux * cs + vx * sn, vy * sn, uz * cs + vz * sn],
       st * big * (1 + stretch * aniso),
       st * big,
-      res * 0.3,
+      thickness,
       col,
       a,
       fl
@@ -2311,10 +2732,11 @@ function makeSculpt(B, rest) {
       const nx = g3[0],
         ny = g3[1],
         nz = g3[2];
-      field(x, y, z);
       if (!own) return;
       const m = ownNeg && ownNeg.mat.r ? cutMaterial(ownNeg.mat, own) : own.mat;
       if (!m.r || m.skip) return;
+      // S.keep(x, y, z, nx, ny, nz, d, sampler, owner): false drops a surface point; d is the field there, sampler the solid whose candidates found it, owner the solid (or cut) that makes the surface there
+      if (S.keep && !S.keep(x, y, z, nx, ny, nz, d, p, ownNeg || own)) return;
       if (S.capture) {
         const pr = ownNeg && ownNeg.mat.r ? ownNeg : own;
         let occ = 0,
@@ -2500,11 +2922,16 @@ function makeSculpt(B, rest) {
     buildGrid();
     const topPaint = new Map();
     L = S.sun;
+    const wb = S.windowBounds;
     for (const p of pos.concat(neg)) {
       if (p.mat.skip) continue;
       if (p.paintLayer) {
         p.paintAbove = topPaint.get(p.tag);
         topPaint.set(p.tag, p);
+      }
+      if (wb && p.br < INFINITE_SOLID_RADIUS) {
+        const bc = p.bc;
+        if (bc[0] + p.br < wb.x0 || bc[0] - p.br > wb.x1 || bc[2] + p.br < wb.z0 || bc[2] - p.br > wb.z1) continue;
       }
       const adaptive = sampling && SculptSampling.surface(p.mat) ? sampling : null;
       const res0 = p.res * (p.detailBudget?.spacing ?? 1),
