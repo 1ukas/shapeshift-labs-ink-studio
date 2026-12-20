@@ -7,8 +7,9 @@ const name = value => typeof value === 'string' && /^[\w][\w.-]{0,95}$/.test(val
 const vector = (value, n) => Array.isArray(value) && value.length === n &&
   Array.from(value).every(x => Number.isFinite(x) && Math.abs(x) <= 1e6);
 const color = /^#[\da-f]{6}$/i;
-const fields = new Set(['id', 'prototype', 'position', 'rotation', 'scale', 'palette', 'damage', 'opacity', 'visible']);
+const fields = new Set(['id', 'prototype', 'position', 'rotation', 'scale', 'palette', 'damage', 'opacity', 'visible', 'front']);
 const hex = text => parseInt(text.slice(5) + text.slice(3, 5) + text.slice(1, 3), 16);
+const opacityOrderChanged = (a, b) => Boolean(a) !== Boolean(b) || (a >= 1) !== (b >= 1);
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 function bounds(data, count) {
@@ -38,13 +39,49 @@ function bounds(data, count) {
     spread: 3 * Math.sqrt(reach), empty, sortLo, sortHi };
 }
 
+function parsePalette(palette) {
+  if (!palette || typeof palette !== 'object' || Array.isArray(palette))
+    throw new TypeError('Instance palette needs up to 16 distinct #RRGGBB replacements');
+  const entries = Object.entries(palette);
+  if (entries.length > 16 || entries.some(([a, b]) => !color.test(a) || typeof b !== 'string' || !color.test(b)) ||
+      new Set(entries.map(([a]) => hex(a))).size !== entries.length)
+    throw new TypeError('Instance palette needs up to 16 distinct #RRGGBB replacements');
+  return entries.map(([a, b]) => [hex(a), hex(b)]);
+}
+
+function parseDamage(damage) {
+  if (damage === null) return null;
+  if (!vector(damage?.center, 3) || !Number.isFinite(damage.radius) ||
+      damage.radius <= 0 || damage.radius > 1e6)
+    throw new TypeError('Instance damage needs a local XYZ center and positive radius');
+  return Float32Array.from([damage.center[0], damage.center[1], damage.center[2], damage.radius ** 2]);
+}
+
+function snapshot(authored) {
+  return Object.freeze({
+    id: authored.id,
+    prototype: authored.prototype,
+    position: Object.freeze(authored.position.slice()),
+    rotation: Object.freeze(authored.rotation.slice()),
+    scale: authored.scale,
+    palette: Object.freeze({ ...authored.palette }),
+    opacity: authored.opacity,
+    visible: authored.visible,
+    front: authored.front,
+    damage: authored.damage && Object.freeze({
+      center: Object.freeze(authored.damage.center.slice()),
+      radius: authored.damage.radius
+    })
+  });
+}
+
 function placement(raw, prototypes, old) {
   const row = { ...old?.authored, ...raw };
   const { id, prototype, position = zero, rotation = identity, scale = 1, palette = {},
-    damage = null, opacity = 1, visible = true } = row;
+    damage = null, opacity = 1, visible = true, front = false } = row;
   if (!name(id) || !prototypes.has(prototype) || Object.keys(row).some(key => !fields.has(key)) ||
       !vector(position, 3) || !vector(rotation, 9) || !Number.isFinite(scale) || scale < 1e-4 || scale > 1e4 ||
-      !Number.isFinite(opacity) || opacity < 0 || opacity > 1 || typeof visible !== 'boolean' ||
+      !Number.isFinite(opacity) || opacity < 0 || opacity > 1 || typeof visible !== 'boolean' || typeof front !== 'boolean' ||
       !palette || typeof palette !== 'object' || Array.isArray(palette))
     throw new TypeError('Invalid splat instance ' + id);
   const axes = [rotation.slice(0, 3), rotation.slice(3, 6), rotation.slice(6, 9)];
@@ -53,17 +90,12 @@ function placement(raw, prototypes, old) {
       Math.max(Math.abs(dot(a,b)),Math.abs(dot(a,c)),Math.abs(dot(b,c))) > 1e-5 ||
       dot([a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]], c) < .99999)
     throw new RangeError('Instance rotation must be a right-handed row-major orthonormal matrix');
-  const swatches = Object.entries(palette);
-  if (swatches.length > 16 || swatches.some(([a,b]) => !color.test(a) || typeof b !== 'string' || !color.test(b)) ||
-      new Set(swatches.map(([a])=>hex(a))).size !== swatches.length)
-    throw new TypeError('Instance palette needs up to 16 distinct #RRGGBB replacements');
-  if (damage !== null && (!vector(damage?.center, 3) || !Number.isFinite(damage.radius) ||
-      damage.radius <= 0 || damage.radius > 1e6))
-    throw new TypeError('Instance damage needs a local XYZ center and positive radius');
+  const swatches = parsePalette(palette);
+  const mask = parseDamage(damage);
   const asset = prototypes.get(prototype);
-  const authored = Object.freeze({ id, prototype, position:Object.freeze(position.slice()),
-    rotation:Object.freeze(rotation.slice()), scale, palette:Object.freeze({ ...palette }), opacity, visible,
-    damage:damage && Object.freeze({ center:Object.freeze(damage.center.slice()), radius:damage.radius }) });
+  const authored = { id, prototype, position: position.slice(), rotation: rotation.slice(),
+    scale, palette: { ...palette }, opacity, visible, front,
+    damage: damage && { center: damage.center.slice(), radius: damage.radius } };
   const at = Float32Array.from(position), matrix = Float32Array.from(rotation, n => n * scale);
   const diagonal = rotation.every((n,i) => n === identity[i]);
   const center = [
@@ -73,7 +105,7 @@ function placement(raw, prototypes, old) {
   ];
   return { authored, asset, at, matrix, center, diagonal,
     extent:asset.extent * scale * 1.00002, spread:asset.spread * scale * 1.00002,
-    swatches:swatches.map(([a,b])=>[hex(a),hex(b)]), mask:damage&&Float32Array.from([...damage.center,damage.radius ** 2]) };
+    swatches, mask };
 }
 
 function joinFootprints(parts){
@@ -146,19 +178,25 @@ export function createSplatInstances(prototypes, instances) {
     hasOpticalSplats: rows.some(row => row.asset.opticalSplats),
     hasSplatFootprints: rows.some(row=>row.asset.splatFootprints),
     hasMaterialPixelStyles: rows.some(row => row.asset.materialPixelStyles) };
+  const seen = new Uint32Array(rows.length);
+  let stamp = 0;
   function commit(i, next) {
     const old = rows[i];
     next.start = old.start;
     next.index = old.index;
     next.version = ++plan.revision;
-    if (next.authored.visible !== old.authored.visible || !!next.authored.opacity !== !!old.authored.opacity ||
+    if (next.authored.visible !== old.authored.visible || next.authored.front !== old.authored.front ||
+        opacityOrderChanged(next.authored.opacity, old.authored.opacity) ||
         next.at.some((n,j)=>n!==old.at[j]) || next.matrix.some((n,j)=>n!==old.matrix[j])) plan.orderRevision++;
     rows[i] = next;
-    return next.authored;
+    return (next.snapshot = snapshot(next.authored));
   }
   const api = Object.freeze({
     count:instances.length, splats:count, sharedSplats:sharedCount,
-    get(id) { return rows[ids.get(id)]?.authored; },
+    get(id) {
+      const row = rows[ids.get(id)];
+      return row ? (row.snapshot ??= snapshot(row.authored)) : undefined;
+    },
     update(id, patch) {
       const i = ids.get(id), old = rows[i];
       if (!old || !patch || typeof patch !== 'object' || Array.isArray(patch) ||
@@ -169,23 +207,124 @@ export function createSplatInstances(prototypes, instances) {
     updateTransforms(poses) {
       if (!Array.isArray(poses) || poses.length > rows.length)
         throw new TypeError('Expected a bounded list of instance transforms');
-      const selected = new Set(), changed = [];
-      for (const pose of poses) {
+      if (++stamp === 0xffffffff) { seen.fill(0); stamp = 1; }
+      let appearanceEdits;
+      for (let p = 0; p < poses.length; p++) {
+        const pose = poses[p];
         const i = ids.get(pose?.id);
-        if (i === undefined || selected.has(i)) throw new TypeError('Instance transforms need distinct existing IDs');
-        selected.add(i);
-        const old = rows[i], patch = {};
-        for (const key of ['position', 'rotation', 'scale']) {
-          if (!Object.hasOwn(pose, key) || pose[key] === undefined || pose[key] === old.authored[key]) continue;
-          const value = pose[key], previous = old.authored[key];
-          if (Array.isArray(previous) && Array.isArray(value) && value.length === previous.length &&
-              previous.every((n,j) => n === value[j])) continue;
-          patch[key] = value;
+        if (i === undefined || seen[i] === stamp) throw new TypeError('Instance transforms need distinct existing IDs');
+        seen[i] = stamp;
+        const { position, scale, appearance } = pose;
+        if (position !== undefined && (!Number.isFinite(position?.[0]) || !Number.isFinite(position?.[1]) || !Number.isFinite(position?.[2])) ||
+            scale !== undefined && (!Number.isFinite(scale) || scale < 1e-4 || scale > 1e4))
+          throw new TypeError('Invalid splat instance ' + pose.id);
+        const authored = rows[i].authored;
+        const palette = appearance?.palette, damage = appearance?.damage;
+        const paletteChanged = palette !== undefined && palette !== authored.palette;
+        const damageChanged = damage !== undefined && damage !== authored.damage;
+        if (paletteChanged || damageChanged) {
+          const edit = {};
+          if (paletteChanged) {
+            edit.swatches = parsePalette(palette);
+            edit.palette = { ...palette };
+          }
+          if (damageChanged) {
+            edit.mask = parseDamage(damage);
+            edit.damage = damage && { center: damage.center.slice(), radius: damage.radius };
+          }
+          (appearanceEdits ??= [])[p] = edit;
         }
-        if (Object.keys(patch).length) changed.push([i, placement(patch, assets, old)]);
       }
-      for (const [i, row] of changed) commit(i, row);
-      return changed.length;
+      let changedCount = 0;
+      for (let p = 0; p < poses.length; p++) {
+        const pose = poses[p];
+        const row = rows[ids.get(pose.id)];
+        const authored = row.authored;
+        let changed = false, orderChanged = false, matrixDirty = false;
+        const pos = pose.position;
+        if (pos !== undefined) {
+          const prev = authored.position;
+          if (pos[0] !== prev[0] || pos[1] !== prev[1] || pos[2] !== prev[2]) {
+            prev[0] = pos[0]; prev[1] = pos[1]; prev[2] = pos[2];
+            const at = row.at;
+            at[0] = pos[0]; at[1] = pos[1]; at[2] = pos[2];
+            changed = true;
+            orderChanged = true;
+          }
+        }
+        const rot = pose.rotation;
+        if (rot !== undefined) {
+          const prev = authored.rotation;
+          let diff = false;
+          for (let k = 0; k < 9; k++) {
+            if (rot[k] !== prev[k]) { diff = true; break; }
+          }
+          if (diff) {
+            for (let k = 0; k < 9; k++) prev[k] = rot[k];
+            row.diagonal = rot[0] === 1 && rot[1] === 0 && rot[2] === 0 &&
+              rot[3] === 0 && rot[4] === 1 && rot[5] === 0 &&
+              rot[6] === 0 && rot[7] === 0 && rot[8] === 1;
+            matrixDirty = true;
+            changed = true;
+            orderChanged = true;
+          }
+        }
+        const scale = pose.scale;
+        if (scale !== undefined && scale !== authored.scale) {
+          authored.scale = scale;
+          row.extent = row.asset.extent * scale * 1.00002;
+          row.spread = row.asset.spread * scale * 1.00002;
+          matrixDirty = true;
+          changed = true;
+          orderChanged = true;
+        }
+        if (matrixDirty) {
+          const r = authored.rotation, s = authored.scale, m = row.matrix;
+          for (let k = 0; k < 9; k++) m[k] = r[k] * s;
+        }
+        if (changed) {
+          const m = row.matrix, ac = row.asset.center, at = row.at, c = row.center;
+          c[0] = m[0] * ac[0] + m[1] * ac[1] + m[2] * ac[2] + at[0];
+          c[1] = m[3] * ac[0] + m[4] * ac[1] + m[5] * ac[2] + at[1];
+          c[2] = m[6] * ac[0] + m[7] * ac[1] + m[8] * ac[2] + at[2];
+        }
+        const app = pose.appearance;
+        if (app) {
+          if (app.visible !== undefined && app.visible !== authored.visible) {
+            authored.visible = app.visible;
+            changed = true;
+            orderChanged = true;
+          }
+          if (app.opacity !== undefined && app.opacity !== authored.opacity) {
+            if (opacityOrderChanged(app.opacity, authored.opacity)) orderChanged = true;
+            authored.opacity = app.opacity;
+            changed = true;
+          }
+          if (app.front !== undefined && app.front !== authored.front) {
+            authored.front = app.front;
+            changed = true;
+            orderChanged = true;
+          }
+        }
+        const edit = appearanceEdits?.[p];
+        if (edit?.palette !== undefined) {
+          row.swatches = edit.swatches;
+          authored.palette = edit.palette;
+          changed = true;
+        }
+        if (edit?.damage !== undefined) {
+          row.mask = edit.mask;
+          authored.damage = edit.damage;
+          changed = true;
+        }
+        if (changed) {
+          row.snapshot = null;
+          row.version = ++plan.revision;
+          if (orderChanged) plan.orderRevision++;
+          changedCount++;
+        }
+      }
+      return changedCount;
     },
     owner(logicalIndex, baseCount = 0) {
       const local = logicalIndex - baseCount;

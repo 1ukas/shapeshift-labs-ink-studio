@@ -16,6 +16,7 @@ const buses=['dialogue','foley','effects','ambience','music'];
 const bands=['low','mid','high'];
 const bandLevels=value=>bands.every(band=>finite(value?.[band],0,16384));
 const position=value=>Array.isArray(value)&&value.length===3&&value.every(Number.isFinite);
+const EMPTY_INSPECTION=Object.freeze({selected:[],rejected:[]});
 
 export function createSpatialAudioPlayer(context, {
   resolveAsset, destination=context?.destination, destinations={}, panning='HRTF', maxVoices, smoothing=.025, captions
@@ -38,7 +39,7 @@ export function createSpatialAudioPlayer(context, {
   const monoAssets=new WeakMap(), pulseAssets=new Map();
   const fallback=voiceBudget.compile({maxVoices:maxVoices??32,reservedVoices:0});
   let disposed=false, previousTime=-Infinity, policy=fallback, configured=false, listener, profile, profileKey, binaural;
-  let inspection=Object.freeze({selected:[],rejected:[]});
+  let inspection=EMPTY_INSPECTION, inspectionState=null;
   function remember(id){
     seen.add(id);
     if(seen.size>8192)seen.delete(seen.values().next().value);
@@ -177,7 +178,8 @@ export function createSpatialAudioPlayer(context, {
     listener=undefined;
     seen.clear();
     captionTrack?.reset();
-    inspection=Object.freeze({selected:[],rejected:[]});
+    inspection=EMPTY_INSPECTION;
+    inspectionState=null;
     previousTime=-Infinity;
   }
   function binauralBuffer(buffer){
@@ -399,20 +401,11 @@ export function createSpatialAudioPlayer(context, {
       const ranked=scoped.policy.aggregation&&listener?
         voiceBudget.selectWithTextures(scoped.candidates,scoped.policy,crowd.active(),stable):
         voiceBudget.select(scoped.candidates,scoped.policy,stable);
-      const promoted=new Set(priority?.sound.cues);
       const selected=new Map([...ranked.selected].map(id=>[id,desired.get(id)]));
-      const info=(id,decision)=>{
-        const {cue,priority=0,protected:critical=false,group}=desired.get(id);
-        const focused=promoted.has(cue);
-        return Object.freeze({id,cue,priority:focused?100:priority,protected:focused||critical,
-          ...(focused&&{promoted:true}),...(group!==undefined&&{group}),...decision});
-      };
-      inspection=Object.freeze({time:frame.time,limit:policy.maxVoices,reservedVoices:scoped.policy.reservedVoices,
-        ...(priority&&{priorityWindow:priority.id}),
-        selected:Object.freeze([...selected.keys()].map(id=>info(id,{}))),
-        ...(scoped.policy.aggregation&&{aggregation:Object.freeze({slots:ranked.seats??0,count:ranked.overflow?.size??0})}),
-        rejected:Object.freeze([...ranked.rejected].map(([id,reason])=>info(id,{reason,
-          action:ranked.overflow?.has(id)?'aggregated':voices.has(id)?'displaced':desired.get(id).mode==='cue'?'dropped':'virtual'})))});
+      const displaced=ranked.rejected.size?new Set([...ranked.rejected.keys()].filter(id=>voices.has(id))):null;
+      inspection=null;
+      inspectionState={time:frame.time,limit:policy.maxVoices,reservedVoices:scoped.policy.reservedVoices,
+        priority,scoped,ranked,desired,selected,displaced};
       while(retiring.size>policy.maxVoices)stop(retiring.values().next().value);
       for(const row of voices.values())if(!selected.has(row.voice.id))stop(row,true);
       const preparations=[roomReady,binaural?.ready].filter(Boolean);
@@ -448,7 +441,25 @@ export function createSpatialAudioPlayer(context, {
       return Promise.all(pending).then(()=>undefined);
     },
     reset,
-    inspectVoices:()=>inspection,
+    inspectVoices(){
+      if(inspection)return inspection;
+      const {time,limit,reservedVoices,priority,scoped,ranked,desired,selected,displaced}=inspectionState;
+      const promoted=new Set(priority?.sound.cues);
+      const info=(id,decision)=>{
+        const {cue,priority=0,protected:critical=false,group}=desired.get(id);
+        const focused=promoted.has(cue);
+        return Object.freeze({id,cue,priority:focused?100:priority,protected:focused||critical,
+          ...(focused&&{promoted:true}),...(group!==undefined&&{group}),...decision});
+      };
+      inspection=Object.freeze({time,limit,reservedVoices,
+        ...(priority&&{priorityWindow:priority.id}),
+        selected:Object.freeze([...selected.keys()].map(id=>info(id,{}))),
+        ...(scoped.policy.aggregation&&{aggregation:Object.freeze({slots:ranked.seats??0,count:ranked.overflow?.size??0})}),
+        rejected:Object.freeze([...ranked.rejected].map(([id,reason])=>info(id,{reason,
+          action:ranked.overflow?.has(id)?'aggregated':displaced?.has(id)?'displaced':desired.get(id).mode==='cue'?'dropped':'virtual'})))});
+      inspectionState=null;
+      return inspection;
+    },
     ...(captionTrack&&{readCaptions:()=>captionTrack.read(captionTrack.stamp(context.currentTime),listener)}),
     dispose(){if(!disposed){disposed=true;reset();binaural=profile=profileKey=undefined;assets.clear();pulseAssets.clear();}}
   });

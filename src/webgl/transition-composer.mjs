@@ -104,10 +104,10 @@ export function createTransitionComposer(canvasOrGl, { contextAttributes } = {})
     gl.bindTexture(gl.TEXTURE_2D, texture);
   }
 
-  function upload(source) {
+  function upload(source, existing, sameSize = false) {
     const { input } = source;
     activated(gl);
-    const texture = gl.createTexture();
+    const texture = existing ?? gl.createTexture();
     if (!texture) throw new Error('Could not allocate a WebGL transition source');
     gl.bindTexture(gl.TEXTURE_2D, texture);
     const nearest = source.filter === 'nearest' ? gl.NEAREST : gl.LINEAR;
@@ -125,12 +125,16 @@ export function createTransitionComposer(canvasOrGl, { contextAttributes } = {})
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
     try {
       for (const [kind, value] of unpack) gl.pixelStorei(kind, value);
-      if (source.raw)
+      if (sameSize && existing) {
+        if (source.raw)
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, input.width, input.height, gl.RGBA, gl.UNSIGNED_BYTE, input.data);
+        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, input);
+      } else if (source.raw)
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, input.width, input.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, input.data);
       else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, input);
       return texture;
     } catch (error) {
-      gl.deleteTexture(texture);
+      if (!existing) gl.deleteTexture(texture);
       throw error;
     } finally {
       for (let i = 0; i < unpack.length; i++) gl.pixelStorei(unpack[i][0], previous[i]);
@@ -153,6 +157,7 @@ export function createTransitionComposer(canvasOrGl, { contextAttributes } = {})
       throw new RangeError('A transition source origin is top-left or bottom-left');
     if (filter !== 'nearest' && filter !== 'linear')
       throw new RangeError('A transition source filter is nearest or linear');
+    const old = sources.get(name);
     let source;
     if (targets.has(input)) {
       source = { target: input, flip: +(origin === 'top-left') };
@@ -167,10 +172,10 @@ export function createTransitionComposer(canvasOrGl, { contextAttributes } = {})
       if (raw && (!(input.data instanceof Uint8Array || input.data instanceof Uint8ClampedArray) ||
           input.data.length !== width * height * 4))
         throw new TypeError('Raw transition sources require width × height × 4 RGBA bytes');
-      source = { input, upload: true, raw, filter, flip: +(origin !== 'bottom-left') };
-      source.texture = upload(source);
+      source = { input, upload: true, raw, width, height, filter, flip: +(origin !== 'bottom-left') };
+      source.texture = upload(source, old?.upload ? old.texture : undefined, old?.upload && old.width === width && old.height === height);
     }
-    removeSource(name);
+    if (old?.texture !== source.texture) removeSource(name);
     sources.set(name, source);
   }
 
@@ -284,8 +289,14 @@ export function createTransitionComposer(canvasOrGl, { contextAttributes } = {})
     activated(gl);
   }
 
+  function prepare(frame) {
+    alive();
+    if (typeof frame?.shader !== 'string') throw new TypeError('Prepare expects a sampled transition frame');
+    programFor(frame.shader);
+  }
+
   return {
-    setSource, removeSource, createTarget: makeTarget, draw,
+    setSource, removeSource, createTarget: makeTarget, draw, prepare,
     registerShader(name, spec) {
       alive();
       if (typeof name !== 'string' || !name || builtinTransitionFragment(name))

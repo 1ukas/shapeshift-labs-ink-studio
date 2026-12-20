@@ -98,14 +98,16 @@ export function createExpandedInstances() {
 
 export function createInstanceDraw(table, geometry, maxSize) {
   const instances = table(instanceWidth, 15, maxSize);
-  let previousGroup, atlas, settings, revision;
-  let previousBase, previousData, previousCount;
+  let previousGroup, atlas, sharedRows, settings, revision;
+  let previousBase, previousData, previousCount, previousSharedCount, previousAssets, previousReservedRows;
   return {
     bind(group, world, dirtyRows, reload, data = world.data) {
       const plan = instancePlan(group);
-      const fresh = previousGroup !== group || previousBase !== world || previousData !== world.data ||
-        previousCount !== world.count;
-      if (fresh) {
+      const groupChanged = previousGroup !== group;
+      const baseFresh = previousData !== world.data || previousCount !== world.count;
+      const fresh = groupChanged || previousBase !== world || baseFresh;
+      const sparse = Boolean(world.livePages);
+      if (fresh && !sparse) {
         const count = (world.count + plan.sharedCount) * 16;
         if (Math.ceil(count / (rowSamples * 16)) > maxSize)
           throw new RangeError('Shared splat geometry exceeds the WebGL texture size limit');
@@ -113,14 +115,44 @@ export function createInstanceDraw(table, geometry, maxSize) {
         atlas.set(data.subarray(0, world.count * 16));
         for (const asset of plan.assets) atlas.set(asset.data, (world.count + asset.offset) * 16);
       }
-      const dirty = baseDirtyRows(world,dirtyRows);
-      if (!fresh) {
+      const dirty = sparse ? dirtyRows ?? [...Array.from({ length: Math.ceil((world.front ?? 0) / rowSamples) }, (_, row) => row), ...world.livePages] : baseDirtyRows(world,dirtyRows);
+      if (!fresh && !sparse) {
         for (const row of dirty) {
           const from = row * rowSamples * 16;
           atlas.set(data.subarray(from, Math.min(from + rowSamples * 16, world.count * 16)), from);
         }
       }
-      geometry.upload(atlas, atlas.length, fresh || reload ? undefined : dirty);
+      if (sparse) {
+        const baseRows = Math.ceil(world.count / rowSamples);
+        const neededSharedRows = Math.ceil(plan.sharedCount / rowSamples);
+        const reservedRows = Math.max(
+          baseRows + neededSharedRows,
+          Math.min(maxSize, Math.max(previousReservedRows ?? 0, baseRows + 256))
+        );
+        const resized = reservedRows !== previousReservedRows;
+        const sharedChanged = baseFresh || resized || !sharedRows || previousSharedCount !== plan.sharedCount ||
+          previousAssets?.length !== plan.assets.length || plan.assets.some((asset, i) => asset !== previousAssets[i]);
+        if (sharedChanged) {
+          const shared = new Float32Array(neededSharedRows * rowSamples * 16);
+          for (const asset of plan.assets) shared.set(asset.data, asset.offset * 16);
+          const firstRow = Math.floor(world.count / rowSamples);
+          sharedRows = Array.from({ length: neededSharedRows }, (_, index) => {
+            const offset = index * rowSamples * 16;
+            return { row: firstRow + index, values: shared, offset, length: rowSamples * 16 };
+          });
+          previousSharedCount = plan.sharedCount;
+          previousAssets = plan.assets.slice();
+        }
+        const rows = new Set(baseFresh || resized || reload
+          ? [...Array.from({ length: Math.ceil((world.front ?? 0) / rowSamples) }, (_, row) => row), ...world.livePages, ...(dirty ?? [])]
+          : dirty);
+        const chunks = [...rows].map(row => ({ row, values: data, offset: row * rowSamples * 16 }));
+        if (sharedChanged || reload) chunks.push(...sharedRows);
+        geometry.uploadRows(reservedRows * rowSamples * 16, chunks);
+        previousReservedRows = reservedRows;
+      } else {
+        geometry.upload(atlas, atlas.length, fresh || reload ? undefined : dirty);
+      }
       if (previousGroup !== group) {
         settings = new Float32Array((plan.rows.length + 1) * instanceStride);
         for (const row of plan.rows) record(settings,row);

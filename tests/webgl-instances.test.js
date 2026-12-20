@@ -93,6 +93,73 @@ test('dirty base rows and placement edits stay separate even across renderer pat
   assert.equal(calls[0].rows,undefined);
 });
 
+test('sparse instance uploads keep fixed-capacity worlds out of a full CPU atlas', async () => {
+  const { createSplatInstances } = await import('../webgl.mjs');
+  const { createInstanceDraw } = await import('../src/webgl/instance-draw.mjs');
+  const uploads = [];
+  const table = (_, unit) => unit === 15
+    ? { upload() {}, bind() {} }
+    : { upload() { throw new Error('dense upload'); }, uploadRows: (count, rows) => uploads.push({ count, rows }), bind() {} };
+  const base = { ...world([1, 0, 0]), count: 1024, data: new Float32Array(1024 * 16), livePages: [1], front: 512 };
+  base.data[0] = 4;
+  base.data[512 * 16] = 7;
+  const asset = world([2, 0, 0]);
+  const group = createSplatInstances({ asset }, [{ id: 'one', prototype: 'asset' }]);
+  createInstanceDraw(table, table(), 4096).bind(group, base, [1], true);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].count, (2 + 256) * 512 * 16);
+  assert.deepEqual(uploads[0].rows.map(row => row.row), [0, 1, 2]);
+  assert.equal(uploads[0].rows[0].values[0], 4);
+  assert.equal(uploads[0].rows[1].values[512 * 16], 7);
+  assert.equal(uploads[0].rows[2].values[0], asset.data[0]);
+});
+
+test('pose-only revision changes on sparse worlds do not re-upload shared prototype rows', async () => {
+  const { createSplatInstances } = await import('../webgl.mjs');
+  const { createInstanceDraw } = await import('../src/webgl/instance-draw.mjs');
+  const uploads = [];
+  const settingsUploads = [];
+  const table = (_, unit) => unit === 15
+    ? { upload: (x, _, rows) => settingsUploads.push({ copy: x.slice(), rows }), bind() {} }
+    : { upload() { throw new Error('dense upload'); }, uploadRows: (count, rows) => uploads.push({ count, rows }), bind() {} };
+  const base = { ...world([1, 0, 0]), count: 1024, data: new Float32Array(1024 * 16), livePages: [1], front: 512 };
+  const asset = world([2, 0, 0]);
+  const group = createSplatInstances({ asset }, [{ id: 'one', prototype: 'asset' }]);
+  const draw = createInstanceDraw(table, table(), 4096);
+  draw.bind(group, base, [1], true);
+  assert.deepEqual(uploads[0].rows.map(row => row.row), [0, 1, 2]);
+  uploads.length = 0;
+  settingsUploads.length = 0;
+  group.update('one', { position: [9, 0, 0] });
+  draw.bind(group, base, [], false);
+  assert.equal(uploads.length, 1);
+  assert.deepEqual(uploads[0].rows, []);
+  assert.equal(settingsUploads.length, 1);
+  assert.equal(settingsUploads[0].copy[67], 9);
+});
+
+test('pooled sparse world switch keeps reserved texture height and uploads only dirty and shared rows', async () => {
+  const { createSplatInstances } = await import('../webgl.mjs');
+  const { createInstanceDraw } = await import('../src/webgl/instance-draw.mjs');
+  const uploads = [];
+  const table = (_, unit) => unit === 15
+    ? { upload() {}, bind() {} }
+    : { upload() { throw new Error('dense upload'); }, uploadRows: (count, rows) => uploads.push({ count, rows }), bind() {} };
+  const sharedData = new Float32Array(2048 * 16);
+  const worldA = { ...world([1, 0, 0]), count: 2048, data: sharedData, livePages: [1, 2], front: 512 };
+  const worldB = { ...world([1, 0, 0]), count: 2048, data: sharedData, livePages: [1, 2, 3], front: 512 };
+  const groupA = createSplatInstances({ a: world([2, 0, 0]) }, [{ id: 'a', prototype: 'a' }]);
+  const groupB = createSplatInstances({ b: world([3, 0, 0]), c: world([4, 0, 0]) }, [{ id: 'b', prototype: 'b' }, { id: 'c', prototype: 'c' }]);
+  const draw = createInstanceDraw(table, table(), 4096);
+  draw.bind(groupA, worldA, [0], false);
+  const initialCount = uploads[0].count;
+  uploads.length = 0;
+  draw.bind(groupB, worldB, [0], false);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].count, initialCount);
+  assert.deepEqual(uploads[0].rows.map(row => row.row), [0, 4]);
+});
+
 test('prototype validation keeps unsupported baked animation and per-pixel surfaces explicit', async () => {
   const { createSplatInstances } = await import('../webgl.mjs');
   const asset=world([0,0,0]), row={id:'first',prototype:'asset'};
@@ -201,4 +268,52 @@ try {
   } finally {
     fs.rmSync(temp,{recursive:true,force:true});
   }
+});
+
+test('front instances draw after the world and keep their own back-to-front order', async () => {
+  const { createSplatInstances, instancePlan } = await import('../src/webgl/instances.mjs');
+  const { makeCamera, createDepthSorter } = await import('../src/webgl/view.mjs');
+  const { groupVisibility } = await import('../src/webgl/instance-draw.mjs');
+  const base = world([0, 0, -1], [0, 0, -9]);
+  const group = createSplatInstances({ hand: world([0, 0, -5], [0, 0, -7], [0, 0, -3]) }, [{ id: 'hand', prototype: 'hand', front: true }]);
+  const camera = makeCamera(base, {}, 200, 200);
+  const visible = groupVisibility(instancePlan(group), camera, 200, 200, 1);
+  const order = createDepthSorter()(base, camera.view, 0, visible);
+  const sources = Array.from({ length: order.length / 2 }, (_, k) => order[k * 2]);
+  assert.deepEqual(sources, [1, 0, 3, 2, 4]);
+});
+
+test('static gpuCull cache reuses spans across changing instances and fast-paths pure-opaque inside pages', async () => {
+  const { createSplatInstances, instancePlan } = await import('../src/webgl/instances.mjs');
+  const { makeCamera, createDepthSorter } = await import('../src/webgl/view.mjs');
+  const data = new Float32Array(1024 * 16);
+  for (let i = 512; i < 1024; i++) data.set(packed(0, 0, -5), i * 16);
+  const base = { data, count: 1024, pal: [0, 0x112233], livePages: [1], livePagesVersion: 1, front: 512 };
+  const opaqueAsset = world([0, 0, -4]);
+  const transAsset = { data: Float32Array.of(0, 0, -3, 0.5, .06, 0, 0, 0x332211, .02, 0, .04, 0, 0, 0, 0, 0), count: 1, pal: [0, 0x112233] };
+  const groupA = createSplatInstances({ a: opaqueAsset, t: transAsset }, [
+    { id: 'o1', prototype: 'a' },
+    { id: 't1', prototype: 't' },
+  ]);
+  const groupB = createSplatInstances({ a: opaqueAsset, t: transAsset }, [
+    { id: 'o1', prototype: 'a' },
+    { id: 'o2', prototype: 'a', position: [0, 0, -1] },
+    { id: 't1', prototype: 't', opacity: 0.4 },
+  ]);
+  const camera = makeCamera(base, { camera: { target: [0, 0, -5], dist: 5, yaw: 0, pitch: 0 } }, 200, 200);
+  let visibilityCalls = 0;
+  const chunkVisible = () => { visibilityCalls++; return true; };
+  const sort = createDepthSorter();
+  const orderA = sort(base, camera.view, 0, instancePlan(groupA).rows, undefined, undefined, undefined, undefined, camera.eye, undefined, camera.projection, 1, [], chunkVisible, false, true, 4, 2, true, []);
+  const spansA = [...sort.staticSpans];
+  assert.equal(visibilityCalls, 1);
+  assert.deepEqual(spansA, [0, 1024]);
+  assert.deepEqual([...orderA], [1024, 1]);
+  assert.deepEqual([...sort.transparentOrder], [1025, 2]);
+  visibilityCalls = 0;
+  const orderB = sort(base, camera.view, 0, instancePlan(groupB).rows, undefined, undefined, undefined, undefined, camera.eye, undefined, camera.projection, 1, [], chunkVisible, false, true, 4, 2, true, []);
+  assert.equal(visibilityCalls, 0);
+  assert.deepEqual([...sort.staticSpans], spansA);
+  assert.deepEqual([...orderB], [1024, 1, 1025, 2]);
+  assert.deepEqual([...sort.transparentOrder], [1026, 3]);
 });
