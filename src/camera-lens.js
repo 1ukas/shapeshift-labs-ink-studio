@@ -252,7 +252,7 @@ const CameraLens = (() => {
     const motion = !probe && impulse?.(world, { ...options, cameraTime }, listenerPose(pose, setback));
     if (motion && (motion.translation.some(Boolean) || motion.rotation.some(Boolean))) pose = applyMotion(pose, motion, { setback });
     return { base, lens, time, motion: motion || null, pose, view: matrix(pose), framed, yaw, pitch, dist, dist0, distance, radius,
-      setback, aspect, tangent, ortho, clipNear: Math.max(.4, .15 * dist), clipFar: 400 };
+      setback, aspect, tangent, ortho, clipNear: base.pose ? .25 : Math.max(.4, .15 * dist), clipFar: 400 };
   }
 
   // Native raster coordinates measured from pixel edges, with positive axial depth.

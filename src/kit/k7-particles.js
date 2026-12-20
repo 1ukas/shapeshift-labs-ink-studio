@@ -242,7 +242,7 @@
     const n = pool.n,
       P = [],
       fl = [0, 0, 0],
-      palP = st.W.pal.map(h => ((h >> 16) & 255) + (h & 0xff00) + ((h & 255) << 16));
+      palP = st.W.pal.map((h, k) => st.W.indexedColors ? k : ((h >> 16) & 255) + (h & 0xff00) + ((h & 255) << 16));
     for (let i = 0; i < n; i++) P.push({ life: 0 });
     let next = 0, generation = 0;
     const ps = {
@@ -268,6 +268,7 @@
         q.grow = e.grow || 0;
         q.bounce = e.bounce === undefined ? -1 : e.bounce;
         q.alpha = e.alpha || 3;
+        q.opacity = e.opacity;
         q.fixed = !!e.fixed;
         q.ax = e.ax || null;
         q.len = e.len || 0;
@@ -344,13 +345,13 @@
             axis = sp > 1e-3 ? V.mul(q.v, 1 / sp) : [0, 1, 0];
             length = size + sp * q.streak;
           }
-          if (!pending) pool.put(st, q.i, q.p[0], q.p[1], q.p[2], size, col, q.alpha, axis, length);
+          if (!pending) pool.put(st, q.i, q.p[0], q.p[1], q.p[2], size, col, q.alpha, axis, length, q.opacity);
           else {
             const axisLength = axis ? V.len(axis) : 0, along = axisLength ? V.mul(axis, 1 / axisLength) : [0, 1, 0];
             const across = V.perp(along);
             const pose = { id: q.id, position: q.p.slice(), rotation: M.cols(across, along, V.cross(across, along)),
               scale: Math.abs(size) || 1 };
-            pending.push({ pose, i: q.i, alpha: q.alpha, col, axis, axisLength, length, size, scale: pose.scale });
+            pending.push({ pose, i: q.i, alpha: q.alpha, opacity: q.opacity, col, axis, axisLength, length, size, scale: pose.scale });
           }
         }
         if (pending) {
@@ -363,7 +364,7 @@
             const { position, rotation, scale } = rows.get(particle.pose.id);
             const ratio = scale / particle.scale;
             const axis = particle.axis && V.mul([rotation[1], rotation[4], rotation[7]], particle.axisLength);
-            pool.put(st, particle.i, ...position, particle.size * ratio, particle.col, particle.alpha, axis, particle.length * ratio);
+            pool.put(st, particle.i, ...position, particle.size * ratio, particle.col, particle.alpha, axis, particle.length * ratio, particle.opacity);
           }
         }
         ps.live = live;
