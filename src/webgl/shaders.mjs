@@ -13,6 +13,10 @@ import { environmentMediaGLSL,environmentMediaSource } from './environment-shade
 import { coverageSource, policyUniforms, maskUniforms, maskVaryings, maskFragment, maskVertex, ownerMaskWrite } from './contribution-shaders.mjs';
 
 export const scenePaletteSize = 64;
+export const MAX_LAMPS = 64;
+export const LIGHT_GRID = [16, 8, 16];
+export const MAX_CELL_LIGHTS = 8;
+export const SHELL_VIS_VECTORS = 256;
 
 // Reconstruct the sample on its pixel ray from a camera-space axial distance.
 const axialPosition = `
@@ -38,7 +42,7 @@ vec4 relightAt(int row) { return texelFetch(u_relight, ivec2(row & 511, row >> 9
 export function splatShaderSources(ascii, sampleCoverage, {
   water = false, airPockets = false, layered = false, atlas = false, portal = false, instances = false,
   contributions = false, masked = false, textured = false, layeredGlass = false, coverageRules, materialStyles = false,
-  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false
+  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false, surfaceDepth = false, surfaceProject = false, surfaceQuad = false, rebirth = true, bones = true, fine = true, lamps = true
 } = {}) {
   if (footprints && typeof footprintGLSL !== 'string') throw new Error('Footprint shaders need SplatFootprints.glsl');
   const coverageStride = coverageRules?.coverageStride ?? 4;
@@ -46,19 +50,64 @@ export function splatShaderSources(ascii, sampleCoverage, {
   const nonSurface = coverageRules?.nonSurface ?? 2559;
   const variance = coverageRules?.continuousVariance ?? .25;
   const continuousLow = coverageRules?.continuousLow ?? .16, continuousHigh = coverageRules?.continuousHigh ?? .30;
+  const surfaceDepthReach = 1.2, surfaceDepthCore = 0.55, surfaceDepthGapFill = 0.25;
   const footprintPrepass = footprints ? `if(u_idx>3.5){
     if(!footprintPlane||v_coverage==${softMode}||v_color.a<1.0||g<0.5${optical?'||hasOptical':''})discard;
     o=vec4(0.0);od=vec4(0.0);oa=vec4(0.0);return;
   }` : '';
-  const hitColor = `
+  const hitColor = rebirth ? `
   if (stat) { for (int i = 0; i < 4; i++) { vec4 h4 = u_hitf[i]; if (h4.w > 0.0 && distance(pos, h4.xyz) < h4.w) color = vec3(1.0, 0.97, 0.88); } }
-  else { float ai = float(a_index); for (int i = 0; i < 8; i++) { vec3 f3 = u_fl[i]; if (f3.z > 0.0 && ai >= f3.x && ai < f3.y) color = vec3(1.0, 0.97, 0.88); } }`;
-  const textMask = `
+  else { float ai = float(splatIndex); for (int i = 0; i < 8; i++) { vec3 f3 = u_fl[i]; if (f3.z > 0.0 && ai >= f3.x && ai < f3.y) color = vec3(1.0, 0.97, 0.88); } }` : '';
+  const textMask = rebirth ? `
   v_as = (flags & 128) != 0 ? 1.0 : 0.0; v_ast = v_as > 0.5 ? float(((kraw >> 12) & 1) | (((kraw >> 14) & 1) << 1)) : 0.0;
-  for (int i = 0; i < 4; i++) { if (i >= u_azn) break; vec4 z4 = u_az[i]; float zm = clamp(0.5 + (z4.w - distance(pos, z4.xyz)) / (2.0 * u_asoft), 0.0, 1.0); if (zm > v_as) { v_as = zm; v_ast = u_azst; } }`;
+  for (int i = 0; i < 4; i++) { if (i >= u_azn) break; vec4 z4 = u_az[i]; float zm = clamp(0.5 + (z4.w - distance(pos, z4.xyz)) / (2.0 * u_asoft), 0.0, 1.0); if (zm > v_as) { v_as = zm; v_ast = u_azst; } }` : `
+  v_as = (flags & 128) != 0 ? 1.0 : 0.0; v_ast = v_as > 0.5 ? float(((kraw >> 12) & 1) | (((kraw >> 14) & 1) << 1)) : 0.0;`;
+  const SPLAT_QUAD_VS = surfaceQuad ? `#version 300 es
+precision highp float; precision highp int;
+uniform vec2 u_viewport;
+layout(location=0) in vec2 a_corner;
+layout(location=1) in vec4 a_sfBounds;
+layout(location=2) in vec4 a_sfConic;
+layout(location=3) in vec4 a_sfColor;
+layout(location=4) in vec4 a_sfPlane;
+layout(location=5) in vec4 a_sfAxial;
+layout(location=6) in vec4 a_sfMeta;
+out vec2 v_d; out vec3 v_conic; out vec4 v_color; out float v_depth;
+flat out int v_coverage; flat out float v_pageFade;
+flat out vec4 v_surfacePlane; flat out vec2 v_surfaceAxial;
+flat out float v_ownerDepth;
+out float v_gl; out float v_as; out float v_ast;
+flat out vec4 v_fm; flat out vec4 v_ft; flat out float v_fk; flat out float v_lit; flat out float v_ix;
+flat out int v_paint;
+${stableDetail ? 'flat out float v_detailGeometry, v_detailTexture;' : ''}
+void main() {
+  if (a_sfBounds.z <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  v_d = a_corner * a_sfBounds.zw;
+  v_conic = a_sfConic.xyz;
+  v_pageFade = a_sfConic.w;
+  v_color = a_sfColor;
+  v_surfacePlane = a_sfPlane;
+  v_surfaceAxial = a_sfAxial.xy;
+  v_depth = a_sfAxial.z;
+  v_lit = a_sfAxial.w;
+  v_gl = a_sfMeta.x;
+  v_coverage = int(a_sfMeta.y);
+  v_as = a_sfMeta.z;
+  v_ast = a_sfMeta.w;
+  v_ownerDepth = 0.0;
+  v_fm = vec4(0.0);
+  v_ft = vec4(0.0);
+  v_fk = -1.0;
+  v_ix = 0.0;
+  v_paint = 0;
+  ${stableDetail ? 'v_detailGeometry = 1.0; v_detailTexture = 1.0;' : ''}
+  gl_Position = vec4(a_sfBounds.xy + a_corner * (a_sfBounds.zw * 2.0 / u_viewport), 0.0, 1.0);
+}` : '';
   const SPLAT_VS = `#version 300 es
 precision highp float; precision highp int;
 uniform highp sampler2D u_data;
+uniform highp sampler2D u_pageFade; uniform float u_hasPageFade;
+flat out float v_pageFade;
 ${facingColors ? facingColors.splatVertexGLSL : ''}
 ${gaussianDegree !== undefined ? gaussianHarmonicGLSL(gaussianDegree) : ''}
 ${gaussianMaterials ? gaussianMaterialVertex : ''}
@@ -69,6 +118,9 @@ uniform mat4 u_view, u_proj;
 uniform bool u_geometryDepth;
 uniform vec2 u_viewport;
 uniform float u_focal, u_time, u_scale, u_snap, u_dilate, u_near, u_ortho, u_idx;
+uniform float u_gpuCull, u_cullBackfaces, u_backfaceBias;
+uniform int u_baseSplat;
+uniform vec3 u_camPos;
 uniform bool u_motionCadence, u_motionWind;
 uniform vec4 u_effectTimes, u_effectWind;
 uniform vec2 u_waterAndRainTime, u_rainWind; uniform float u_emissiveWind;
@@ -99,11 +151,15 @@ uniform float u_wl, u_slice; uniform vec2 u_lid; uniform vec4 u_pit; uniform vec
 uniform vec3 u_fog;
 uniform vec4 u_arrivalPlane;
 uniform vec4 u_fogp;   // haze start, haze max, depth range near, depth range far
-layout(location=0) in vec2 a_corner;
-${opaque ? '#define a_index gl_InstanceID' : 'layout(location=1) in int a_index;'}
+${surfaceProject ? 'layout(location=0) in ivec2 a_span;' : `layout(location=0) in vec2 a_corner;
+${opaque ? '#define a_index gl_InstanceID' : 'layout(location=1) in int a_index;'}`}
 ${instances ? 'layout(location=2) in int a_instance; uniform highp sampler2D u_instances;' : ''}
 ${footprints ? 'uniform highp sampler2D u_footprintRows,u_footprintParams; flat out vec4 v_footprintMap; flat out vec2 v_footprintStyle, v_footprintZ; flat out vec4 v_footprintPlane;' : ''}
 out vec2 v_d; out vec3 v_conic; out vec4 v_color; out float v_depth;
+uniform highp sampler2D u_surfaceNormals; uniform int u_surfaceNormalCount;
+layout(std140) uniform ShellVis { uvec4 u_shellVis[${SHELL_VIS_VECTORS}]; };
+uniform float u_hasShellVis;
+${surfaceDepth ? 'flat out vec4 v_surfacePlane; flat out vec2 v_surfaceAxial;' : ''}
 ${pbr ? 'uniform highp sampler2D u_pbrRows;uniform int u_pbrRowCount;flat out vec4 v_pbrRow,v_pbrPigment;flat out vec3 v_pbrCenter;flat out int v_pbrIndex;' : ''}
 ${gaussianFilter ? `uniform vec4 u_gaussianFilter;
 flat out vec4 v_gaussianX,v_gaussianY,v_gaussianZ;
@@ -120,7 +176,28 @@ ${ascii ? ascii.vsDecl : ''}// Inked detail (an option, off unless asked for): a
 uniform highp sampler2D u_fine; uniform float u_fineOn;
 // Carried lights (the game's lantern, things on fire): where each is and how far it reaches, how strong, the palette, and for each palette
 // colour the next lighter one of its own family. What is near a light steps up its own colours; nothing is tinted.
-uniform vec4 u_lamp[8]; uniform float u_lamps[8]; uniform int u_lampN; uniform float u_lampGain; uniform vec3 u_lpal[${scenePaletteSize}]; uniform int u_lup[${scenePaletteSize}];
+uniform vec4 u_lamp[${MAX_LAMPS}]; uniform float u_lamps[${MAX_LAMPS}]; uniform float u_lampBody[${MAX_LAMPS}]; uniform float u_lampFalloff[${MAX_LAMPS}]; uniform int u_lampN; uniform float u_lampGain; uniform float u_lampSource; uniform vec3 u_lpal[${scenePaletteSize}]; uniform int u_lup[${scenePaletteSize}];
+${lamps ? `layout(std140) uniform LightGrid { uvec4 u_lightCells[${LIGHT_GRID[0] * LIGHT_GRID[1] * LIGHT_GRID[2] / 2}]; }; uniform vec4 u_lightGrid;
+int lightSlot(int c, int k) { uint w = u_lightCells[c >> 1][((c & 1) << 1) | (k >> 2)]; return int((w >> uint((k & 3) << 3)) & 255u); }
+int lightCell(vec3 p) {
+  if (u_lightGrid.w <= 0.0) return -1;
+  vec3 g = floor((p - u_lightGrid.xyz) / u_lightGrid.w);
+  if (!all(greaterThanEqual(g, vec3(0.0))) || !all(lessThan(g, vec3(${LIGHT_GRID.join('.0, ')}.0)))) return -1;
+  int c = (int(g.z) * ${LIGHT_GRID[1]} + int(g.y)) * ${LIGHT_GRID[0]} + int(g.x);
+  return lightSlot(c, 0) == 254 ? -1 : c;
+}` : ''}
+uniform float u_indexed;
+vec3 flatSplatNormal(mat3 cov, vec3 toEye) {
+  float tr = cov[0][0] + cov[1][1] + cov[2][2], f2 = dot(cov[0], cov[0]) + dot(cov[1], cov[1]) + dot(cov[2], cov[2]);
+  float wide = (4.0 * tr + sqrt(max(24.0 * f2 - 8.0 * tr * tr, 0.0))) / 12.0;
+  mat3 axis = wide * mat3(1.0) - cov;
+  int k = axis[0][0] >= axis[1][1] && axis[0][0] >= axis[2][2] ? 0 : axis[1][1] >= axis[2][2] ? 1 : 2;
+  if (axis[k][k] < 0.1 * wide) return toEye;
+  vec3 n = axis[k];
+  if (dot(n, n) <= 1e-12) return vec3(0.0, 1.0, 0.0);
+  n = normalize(n);
+  return dot(n, toEye) < 0.0 ? -n : n;
+}
 flat out vec4 v_fm; flat out vec4 v_ft; flat out float v_fk; flat out float v_lit; flat out float v_ix;
 ${contributions || masked ? `${policyUniforms}flat out int v_policySlot;` : ''}
 ${masked ? maskUniforms + maskVaryings(textured).replaceAll('LOOK_IO','out') + maskVertex(textured) : ''}
@@ -153,7 +230,8 @@ void projectGrid(vec2 ndc, vec3 screenCov, bool continuous, bool snap, vec2 view
   conic = vec4(vec3(C, -B, A) / det, 1.0);
 }
 ` : ''}
-void main(){
+${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMeta;\n' : ''}void main(){
+  ${surfaceProject ? 'sfBounds = sfConic = sfColor = sfPlane = sfAxial = sfMeta = vec4(0.0);' : ''}
   ${sharedContours ? `
   if (u_contourStage >= 2) {
     vec4 bounds = u_contourStage == 2 ? a_highBounds : a_nativeBounds;
@@ -173,36 +251,88 @@ void main(){
     v_ownerDepth = 0.0;
     v_fm = v_ft = vec4(0.0);
     v_fk = -1.0;
+    v_pageFade = 0.0;
     ${stableDetail ? 'v_detailGeometry = v_detailTexture = 1.0;' : ''}
     gl_Position = vec4(bounds.xy + a_corner * (bounds.zw * 2.0 / u_viewport), 0.0, 1.0);
     return;
   }
   highConic = nativeConic = vec4(0.0);
   ` : ''}
-  int record = a_index;
-  ${instances ? `ivec2 inst = ivec2((a_instance & 15) * 16, a_instance >> 4);
+  int splatIndex = ${surfaceProject ? 'a_span.x + gl_VertexID' : 'u_gpuCull > 0.5 ? gl_InstanceID + u_baseSplat : a_index'};
+  ${surfaceProject ? 'if (splatIndex >= a_span.y) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }' : ''}
+  ${instances ? 'int instId = u_gpuCull > 0.5 ? 0 : a_instance;' : ''}
+  int record = splatIndex;
+  ${instances ? `ivec2 inst = ivec2((instId & 15) * 16, instId >> 4);
   vec4 meta;
-  if (a_instance != 0) {
+  if (instId != 0) {
     meta = texelFetch(u_instances, inst + ivec2(3, 0), 0);
     record += int(meta.x);
   }` : ''}
-  int row = record >> 9, col = (record & 511) << 2; v_ix = float(a_index);
-  ${spriteReconstruction ? `v_spriteLod=a_index<u_spriteLodCount
-    ? int(texelFetch(u_spriteLod,ivec2((a_index&511)>>2,a_index>>9),0)[a_index&3]) : 0;` : ''}
+  int row = record >> 9, col = (record & 511) << 2; v_ix = float(splatIndex);
+  vec4 t0 = texelFetch(u_data, ivec2(col, row), 0);
+  vec3 pos = t0.xyz; float alpha = t0.w;
+  if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0) || (u_gpuCull > 0.5 && alpha < 1.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  ${surfaceDepth ? 'vec4 cachedSurfaceNormal = vec4(0.0); bool hasCachedSurfaceNormal = false;' : ''}
+  if (u_hasShellVis > 0.5 && ${instances ? 'instId == 0 && ' : ''}splatIndex < u_surfaceNormalCount) {
+    vec4 normalRecord = texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0);
+    ${surfaceDepth ? 'cachedSurfaceNormal = normalRecord; hasCachedSurfaceNormal = true;' : ''}
+    int shellSlot = int(normalRecord.w + 0.5);
+    if (shellSlot > 0) {
+      int shellIdx = shellSlot - 1;
+      uint shellWord = u_shellVis[shellIdx >> 7][(shellIdx >> 5) & 3];
+      if (((shellWord >> uint(shellIdx & 31)) & 1u) == 0u) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+    }
+  }
+  vec4 t1 = texelFetch(u_data, ivec2(col + 1, row), 0);
+  vec4 t2 = texelFetch(u_data, ivec2(col + 2, row), 0);
+  int kraw = int(t2.w), flags = kraw / 16, kind = kraw - flags * 16;
+  float authoredOpacity = 1.0 - 4.0 * fract(t2.w);
+  if (authoredOpacity <= 0.0 || (u_gpuCull > 0.5 && authoredOpacity < 1.0)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  if (u_gpuCull > 0.5) {
+    if (kind == 1 || kind == 2 || kind == 3 || kind == 7 || kind == 15) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+    float trace = t1.x + t2.x + t2.z;
+    float baseRadius = trace > 0.0 ? sqrt(trace) : 0.0;
+    if (kind == 0) {
+      vec3 viewPos = (u_view * vec4(pos, 1.0)).xyz;
+      if (viewPos.z > -u_near) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+      if (u_ortho < 0.5) {
+        float radius = 3.0 * u_scale * baseRadius;
+        float edge = -viewPos.z * 1.15;
+        if (abs(viewPos.x * u_proj[0][0]) > edge + radius * u_proj[0][0] ||
+            abs(viewPos.y * u_proj[1][1]) > edge + radius * u_proj[1][1]) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
+      }
+    }
+    ${surfaceDepth ? `if (u_cullBackfaces > 0.5 && splatIndex < u_surfaceNormalCount) {
+      if (!hasCachedSurfaceNormal) {
+        cachedSurfaceNormal = texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0);
+        hasCachedSurfaceNormal = true;
+      }
+      if (dot(cachedSurfaceNormal.xyz, pos - u_camPos) > u_scale * baseRadius + u_backfaceBias) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+    }` : ''}
+  }
+  v_pageFade = u_hasPageFade > 0.5 ${instances ? '&& instId == 0 ' : ''}? texelFetch(u_pageFade, ivec2((row >> 2) & 511, row >> 11), 0)[row & 3] : 0.0;
+  ${spriteReconstruction ? `v_spriteLod=splatIndex<u_spriteLodCount
+    ? int(texelFetch(u_spriteLod,ivec2((splatIndex&511)>>2,splatIndex>>9),0)[splatIndex&3]) : 0;` : ''}
   ${gaussianProxy ? `
-  int proxyIndex=a_index;
+  int proxyIndex=splatIndex;
   v_gaussianProxy=proxyIndex<u_gaussianProxyCount
     ? int(texelFetch(u_gaussianProxyRows,ivec2((proxyIndex>>2)&511,proxyIndex>>11),0)[proxyIndex&3]) : 0;
   if (v_gaussianProxy<0) { gl_Position=vec4(2,2,2,1); return; }
   ` : ''}
-  vec4 t0 = texelFetch(u_data, ivec2(col, row), 0);
-  vec4 t1 = texelFetch(u_data, ivec2(col + 1, row), 0);
-  vec4 t2 = texelFetch(u_data, ivec2(col + 2, row), 0);
-  vec4 t3 = ${instances ? 'a_instance != 0 ? vec4(0.0) : ' : ''}texelFetch(u_data, ivec2(col + 3, row), 0);
+  vec4 t3 = ${instances ? 'instId != 0 ? vec4(0.0) : ' : ''}texelFetch(u_data, ivec2(col + 3, row), 0);
   v_paint = (u_paintMarker != 0.0 && t3.z == u_paintMarker ||
-    u_afterimageStart > 0 && a_index >= u_afterimageStart) ? 1 : 0;
+    u_afterimageStart > 0 && splatIndex >= u_afterimageStart) ? 1 : 0;
   ${splatPaint ? `if (u_splatPaintPass) {
-    int index = a_index;
+    int index = splatIndex;
     v_paint = index < u_splatPaintCount ?
       int(texelFetch(u_splatPaintRows, ivec2((index >> 2) & 511, index >> 11), 0)[index & 3]) : 0;
   }` : ''}
@@ -218,10 +348,8 @@ void main(){
   vec4 footprintSettings=hasFootprint?texelFetch(u_footprintParams,ivec2(int(footprintId)-1,1),0):vec4(0.0);
   v_footprintStyle=vec2(footprintId,footprintSettings.x);
   ` : ''}
-  vec3 pos = t0.xyz; float alpha = t0.w;
-  if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }   // (what is put away is put far below: it is not drawn from there)
   mat3 cov = mat3(t1.x, t1.y, t1.z,  t1.y, t2.x, t2.y,  t1.z, t2.y, t2.z);
-  ${instances ? `if (a_instance != 0) {
+  ${instances ? `if (instId != 0) {
     int options = int(meta.w);
     if ((options & 2) != 0) {
       vec4 cut = texelFetch(u_instances, inst + ivec2(4, 0), 0);
@@ -255,9 +383,10 @@ void main(){
     }
   }` : ''}
   vec3 color = vec3(mod(t1.w, 256.0), mod(floor(t1.w / 256.0), 256.0), floor(t1.w / 65536.0)) / 255.0;
+  if (u_indexed > 0.5) color = u_lpal[clamp(int(t1.w + 0.5), 0, u_lpal.length() - 1)];
   ${pbr ? `
-  v_pbrIndex=a_index;
-  v_pbrRow=a_index>=0&&a_index<u_pbrRowCount?texelFetch(u_pbrRows,ivec2(a_index&511,a_index>>9),0):vec4(0);
+  v_pbrIndex=splatIndex;
+  v_pbrRow=splatIndex>=0&&splatIndex<u_pbrRowCount?texelFetch(u_pbrRows,ivec2(splatIndex&511,splatIndex>>9),0):vec4(0);
   v_pbrPigment=vec4(color,0);
   if(v_pbrRow.z>0.0){
     int albedo=int(v_pbrRow.z)-1;
@@ -265,23 +394,22 @@ void main(){
   }
   ` : ''}
   vec3 color0 = color; mat3 FM = mat3(1.0); v_fk = -1.0; v_lit = 0.0; v_fm = vec4(0.0); v_ft = vec4(0.0);
-  int kraw = int(t2.w), flags = kraw / 16, kind = kraw - flags * 16;
   ${sampleCoverage ? 'if (!sampleCoverageVisible(kraw, u_sampleWithdrawal)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }' : ''}
   float ph = t3.x, sp = t3.y, rg = t3.z, ex = t3.w, sc = u_scale;
-  bool snap = false, stat = a_index < u_dyn.x || a_index >= u_dyn.y, pv = (flags & 8) != 0, green = (flags & 2) == 0 && color.g - max(color.r, color.b) > 0.06, veg = green || (flags & 6) == 0 && color.b - color.g > 0.15 && color.r - color.g > 0.08, fire = false;   // what grows: green things, and the purple grass
-  if (u_ecoOn > 0.5 && stat && !pv && abs(t0.x) < 80.0 && t0.z > -208.0 && t0.z < 80.0) {
+  bool snap = false, stat = splatIndex < u_dyn.x || splatIndex >= u_dyn.y, pv = (flags & 8) != 0, green = (flags & 2) == 0 && color.g - max(color.r, color.b) > 0.06, veg = green || (flags & 6) == 0 && color.b - color.g > 0.15 && color.r - color.g > 0.08, fire = false;   // what grows: green things, and the purple grass
+  ${rebirth ? `if (u_ecoOn > 0.5 && stat && !pv && abs(t0.x) < 80.0 && t0.z > -208.0 && t0.z < 80.0) {
     vec4 eco = texelFetch(u_eco, ivec2(clamp(floor(t0.xz) + vec2(80.0, 208.0), vec2(0.0), vec2(159.0, 287.0))), 0);
     float hb = fract(sin(dot(floor(t0.xyz / 0.4), vec3(27.1, 61.7, 13.3))) * 4375.85), up = t0.y - (eco.a * 25.5 - 8.0);
-    if ((flags & 4) != 0) { if (eco.b > hb * 0.8 + 0.1) { float h2 = fract(hb * 17.3), lm = dot(color, vec3(0.3, 0.59, 0.11)); kind = 0;   // water under frost: ice, still, with pale cracks in it
+    if ((flags & 4) != 0) { if (eco.b > hb * 0.8 + 0.1) { float h2 = fract(hb * 17.3), lm = dot(color, vec3(0.3, 0.59, 0.11)); kind = 0;
         color = h2 < 0.1 ? vec3(0.54, 0.52, 0.58) : lm < 0.34 || h2 < 0.7 ? vec3(0.56, 0.77, 0.96) : vec3(0.96, 0.95, 0.92); } }
-    else if (eco.g > 0.9 && veg) { float fl = fract(hb * 7.0 + u_time * (2.0 + hb * 3.0)); fire = true; flags = flags | 2;   // alight
+    else if (eco.g > 0.9 && veg) { float fl = fract(hb * 7.0 + u_time * (2.0 + hb * 3.0)); fire = true; flags = flags | 2;
       color = fl < 0.33 ? vec3(1.0, 0.82, 0.29) : fl < 0.7 ? vec3(0.94, 0.54, 0.14) : vec3(0.72, 0.31, 0.10); }
-    else if (eco.r > hb * 0.9 + 0.05 && (flags & 2) == 0) {   // burnt: leaves are gone, grass is black stubble, and everything else there is sooted
+    else if (eco.r > hb * 0.9 + 0.05 && (flags & 2) == 0) {
       if (veg) { if (up > 1.1) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; } veg = false; green = false; sc *= 0.72;
         color = eco.g > 0.1 && fract(hb * 13.0 + u_time * 0.7) < 0.12 ? vec3(0.94, 0.54, 0.14) : hb < 0.5 ? vec3(0.07, 0.06, 0.07) : vec3(0.17, 0.13, 0.12); }
       else color *= 0.5; }
-    else if (veg && eco.b > hb * 0.8 + 0.1 && up < 1.2) { float lm = dot(color, vec3(0.3, 0.59, 0.11)); veg = false; green = false; color = lm < 0.45 ? vec3(0.54, 0.52, 0.58) : lm < 0.62 ? vec3(0.56, 0.77, 0.96) : vec3(0.96, 0.95, 0.92); }   // rime on the grass
-  }
+    else if (veg && eco.b > hb * 0.8 + 0.1 && up < 1.2) { float lm = dot(color, vec3(0.3, 0.59, 0.11)); veg = false; green = false; color = lm < 0.45 ? vec3(0.54, 0.52, 0.58) : lm < 0.62 ? vec3(0.56, 0.77, 0.96) : vec3(0.96, 0.95, 0.92); }
+  }` : ''}
   bool fabric = (kraw & 6144) == 4096;
   float foliageTime = u_motionCadence ? u_effectTimes.x : u_time;
   float bendTime = fabric && u_motionCadence ? u_effectTimes.y : foliageTime;
@@ -306,12 +434,12 @@ void main(){
     ${airflow ? 'if (u_motionWind && (kraw & 8192) != 0) pos.xz += (fabric ? u_effectWind.zw : u_effectWind.xy) * airflowBend(bendTime, ph, sp, rg); else' : ''}
     { pos.x += rg * sin(bendTime * sp + pos.y * 1.3 + pos.z * 0.9 + ph); pos.y += rg * 0.6 * sin(bendTime * sp * 1.3 + pos.x * 1.1 + ph); }
     vec2 dv = pos.xz - u_actor.xy; float q = length(dv); if (u_actor.z > 0.0 && q < u_actor.z && pos.y - u_actor.w < 2.3 && pos.y - u_actor.w > -0.4) { float pf = 1.0 - q / u_actor.z; pos.xz += dv / max(q, 0.05) * pf * pf * 0.5; pos.y -= pf * pf * 0.07; } }
-  else if (kind == 12 || kind == 13) { int bi = int(ph + 0.5) * 3; ivec2 bq = ivec2(bi % 768, bi / 768); vec4 b0 = texelFetch(u_bones, bq, 0), b1 = texelFetch(u_bones, bq + ivec2(1, 0), 0), b2 = texelFetch(u_bones, bq + ivec2(2, 0), 0);   // carried by a bone: the splat is kept as it was made, and turned and moved here
+  ${bones ? `else if (kind == 12 || kind == 13) { int bi = int(ph + 0.5) * 3; ivec2 bq = ivec2(bi % 768, bi / 768); vec4 b0 = texelFetch(u_bones, bq, 0), b1 = texelFetch(u_bones, bq + ivec2(1, 0), 0), b2 = texelFetch(u_bones, bq + ivec2(2, 0), 0);
                          mat3 A = mat3(b0.x, b1.x, b2.x, b0.y, b1.y, b2.y, b0.z, b1.z, b2.z); vec3 p1 = A * pos + vec3(b0.w, b1.w, b2.w); cov = A * cov * transpose(A); FM = A;
-                         if (rg > 0.0) { int ci = int(sp + 0.5) * 3; ivec2 cq = ivec2(ci % 768, ci / 768); vec4 c0 = texelFetch(u_bones, cq, 0), c1 = texelFetch(u_bones, cq + ivec2(1, 0), 0), c2 = texelFetch(u_bones, cq + ivec2(2, 0), 0);   // shared with a second bone: its place is blended
+                         if (rg > 0.0) { int ci = int(sp + 0.5) * 3; ivec2 cq = ivec2(ci % 768, ci / 768); vec4 c0 = texelFetch(u_bones, cq, 0), c1 = texelFetch(u_bones, cq + ivec2(1, 0), 0), c2 = texelFetch(u_bones, cq + ivec2(2, 0), 0);
                            p1 = mix(p1, vec3(dot(c0.xyz, pos) + c0.w, dot(c1.xyz, pos) + c1.w, dot(c2.xyz, pos) + c2.w), rg); }
                          pos = p1;
-                         if (kind == 13) { pos.x += 0.022 * sin(foliageTime * 1.9 + pos.y * 1.3 + pos.z * 0.9 + 1.0); pos.y += 0.0132 * sin(foliageTime * 2.47 + pos.x * 1.1 + 1.0); } }   /* carried, and then stirred by the wind as hair and grass are */
+                         if (kind == 13) { pos.x += 0.022 * sin(foliageTime * 1.9 + pos.y * 1.3 + pos.z * 0.9 + 1.0); pos.y += 0.0132 * sin(foliageTime * 2.47 + pos.x * 1.1 + 1.0); } }` : ''}
   else if (kind == 15) { float pr = fract(foliageTime * sp / rg + ph); pos.y -= pr * rg; pos.x += sin(pr * 11.0 + ph * 40.0) * ex; pos.z += cos(pr * 7.0 + ph * 23.0) * ex * 0.6;   // flutter down: a leaf or a flake, swinging as it falls
                          alpha *= smoothstep(0.0, 0.05, pr) * (1.0 - smoothstep(0.92, 1.0, pr)); }
   else if (kind == 14) { float hg = max(0.0, pos.y - ex); pos.x += rg * hg * sin(foliageTime * sp + ph); pos.z += rg * 0.6 * hg * sin(foliageTime * sp * 0.73 + ph * 1.7); }   // sways as a whole from its foot (a placed copy: ex is where its foot is)
@@ -319,53 +447,37 @@ void main(){
   if ((flags & 32) != 0) { float gt = (u_time - u_born.x) * u_born.y; if (u_born.w > 0.0) gt = mod(gt, u_born.w); float gs = clamp((gt - ex) / u_born.z, 0.0, 1.0);   // born: not there till its time, then it grows to its size
                            if (gs <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; } sc *= gs * (2.0 - gs); }
   else if ((flags & 64) != 0) { float wt = clamp(((u_time - u_born.x) * u_born.y - ex) / 2.0, 0.0, 1.0); color = mix(color, color * vec3(0.58, 0.62, 0.7), wt); }   // wet: from its time on it darkens, as rain soaks it
-  // The portal is not a picture. A piece of the other place really stands beyond the ring; of it, only what the eye sees through the
-  // ring is drawn, and of this place, whatever lies beyond the ring on that same line of sight is left out.
-  if (u_portal.w != 0.0) { bool thr = false; float sg = u_portal.w;
+  ${rebirth ? `if (u_portal.w != 0.0) { bool thr = false; float sg = u_portal.w;
     if ((pos.z - u_portal.z) * sg < -0.12 && (u_eye.z - u_portal.z) * sg > 0.05) { vec3 hp = u_eye + (pos - u_eye) * ((u_eye.z - u_portal.z) / (u_eye.z - pos.z)); thr = abs(hp.x - u_portal.x) < u_pdoor.x && hp.y > u_portal.y && hp.y < u_portal.y + u_pdoor.y; }
     if (pv ? !thr : (thr && stat)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; } }
-  else if (pv) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  else if (pv) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }` : 'if (pv) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }'}
   ${portal ? '' : 'if (dot(u_arrivalPlane, vec4(pos, 1.0)) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }'}
-  // under a roof, the storey over your head is not drawn at all: the cut comes down from above to just over head height, block by block
-  if (u_lid.y > 0.0 && !pv) { float hl = fract(sin(dot(floor(pos.xyz / 0.5), vec3(12.9898, 78.233, 37.719))) * 43758.5453); if (pos.y > u_lid.x + (stat ? 0.0 : 0.9) + (1.0 - u_lid.y) * (7.0 + 3.0 * hl)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; } }
-  // what moves (an enemy, a barrel, a saw, a rail's lights) is held to the same lit circle as the ground it stands on: nothing shows out in the black where there is no floor
+  ${rebirth ? `if (u_lid.y > 0.0 && !pv) { float hl = fract(sin(dot(floor(pos.xyz / 0.5), vec3(12.9898, 78.233, 37.719))) * 43758.5453); if (pos.y > u_lid.x + (stat ? 0.0 : 0.9) + (1.0 - u_lid.y) * (7.0 + 3.0 * hl)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; } }
   if (u_reveal > 0.0 && !stat && !pv && u_rbox.x > 0.5) { float hv2 = fract(sin(dot(floor(pos.xyz / 0.5), vec3(12.9898, 78.233, 37.719))) * 43758.5453); if (clamp((u_rbox.x - distance(pos.xz, u_rev.xy)) / 2.2, 0.0, 1.0) <= hv2 * 0.86 + 0.04) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; } }
   if (u_reveal > 0.0 && stat) {
-    // The world exists only around you. Scenery stays exactly where it stands and comes up out of black, patch by patch:
-    // when its cell arrives, and again at the edge of the lit ground, which trails a little behind as you run.
-    // It forms in solid half-unit blocks, not as loose specks: every splat in a block appears at the same moment, low blocks before
-    // high ones, so a tree arrives trunk first and its crown in clumps.
-    float hv = fract(sin(dot(floor(t0.xyz / 0.5), vec3(12.9898, 78.233, 37.719))) * 43758.5453), hs = fract(float(a_index) * 0.6180339), yr = clamp(t0.y - u_actor.w, 0.0, 9.0);
-    float de = pv ? 9.0 : u_rbox.x - distance(pos.xz, u_rev.xy) - (1.0 - u_fade) * 50.0;   // how far inside the circle of world round you this is
-    bool own = kind == 2 || kind == 3 || kind == 8 || kind == 9 || kind == 10 || kind == 14 || kind == 15;   // these use the last number for their own motion, so they carry no arrival time
+    float hv = fract(sin(dot(floor(t0.xyz / 0.5), vec3(12.9898, 78.233, 37.719))) * 43758.5453), hs = fract(float(splatIndex) * 0.6180339), yr = clamp(t0.y - u_actor.w, 0.0, 9.0);
+    float de = pv ? 9.0 : u_rbox.x - distance(pos.xz, u_rev.xy) - (1.0 - u_fade) * 50.0;
+    bool own = kind == 2 || kind == 3 || kind == 8 || kind == 9 || kind == 10 || kind == 14 || kind == 15;
     float te = min(clamp((de - yr * 0.1) / 2.2, 0.0, 1.0), own ? 1.0 : clamp((u_time - ex) / 0.7 - yr * 0.06, 0.0, 1.0));
-    if (te <= hv * 0.86 + 0.04) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }   // not formed yet: nothing is drawn, so what shows is plain black
-    // seasons: everything green turns, a patch at a time: to amber and rust in autumn, to snow in winter
+    if (te <= hv * 0.86 + 0.04) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
     if (green && !fire && u_season.x + u_season.y > 0.0) {
       float lm = dot(color, vec3(0.3, 0.59, 0.11)), hp = fract(sin(dot(floor(pos.xz / 0.7), vec2(41.3, 17.7))) * 9731.1) * 0.999;
       if (hp < u_season.y) color = lm < 0.3 ? vec3(0.34, 0.31, 0.42) : lm < 0.45 ? vec3(0.54, 0.52, 0.58) : lm < 0.62 ? vec3(0.56, 0.77, 0.96) : vec3(0.96, 0.95, 0.92);
       else if (hp < u_season.x) color = lm < 0.3 ? vec3(0.42, 0.27, 0.15) : lm < 0.45 ? vec3(0.72, 0.31, 0.10) : lm < 0.62 ? vec3(0.94, 0.54, 0.14) : vec3(1.0, 0.82, 0.29);
     }
-    // round shadows under whoever is standing on this
-    if ((flags & 6) == 0) for (int i = 0; i < 16; i++) { if (i >= u_shn) break; vec4 s4 = u_sh[i]; if (distance(pos.xz, s4.xy) < s4.w && pos.y > s4.z - 0.35 && pos.y < s4.z + 0.55) {   // the shadow is a darker colour of the same family, never a tint that lands on some other hue
+    if ((flags & 6) == 0) for (int i = 0; i < 16; i++) { if (i >= u_shn) break; vec4 s4 = u_sh[i]; if (distance(pos.xz, s4.xy) < s4.w && pos.y > s4.z - 0.35 && pos.y < s4.z + 0.55) {
       float lm = dot(color, vec3(0.3, 0.59, 0.11)); color = color.g - max(color.r, color.b) > 0.06 ? (lm > 0.62 ? vec3(0.227, 0.478, 0.235) : vec3(0.118, 0.29, 0.204)) : color * 0.45; break; } }
     for (int i = 0; i < 4; i++) { vec4 wc = u_wc[i], wd = u_wd[i]; if (wc.w > 0.0 && abs(pos.y - wc.y - 0.35) < 1.2) { vec2 ab = wd.zw - wc.xz; float tt = wd.y < 0.5 ? 0.0 : clamp(dot(pos.xz - wc.xz, ab) / max(dot(ab, ab), 0.001), 0.0, 1.0), dd = distance(pos.xz, wc.xz + ab * tt);
       if (dd < wc.w) { bool rim = dd > wc.w - 0.2 || (wd.y > 0.5 && (tt < 0.02 || tt > 0.98)), fill = wd.y < 0.5 ? dd < wc.w * wd.x : tt < wd.x; color = rim ? vec3(1.0, 0.64, 0.3) : mix(color, vec3(0.84, 0.17, 0.15), fill ? 0.62 : 0.26); } } }
-    // whatever stands between you and the eye is simply not drawn
     vec3 rel = pos - vec3(u_actor.x, u_actor.w + 0.9, u_actor.y); float al = dot(rel, u_camdir), pr2 = length(rel - al * u_camdir);
-    vec2 hc = normalize(u_camdir.xz + vec2(0.0, 1e-5));   // (only what is on the eye's side of you: a wall you have your back to is behind you however tall it is, and stays whole)
+    vec2 hc = normalize(u_camdir.xz + vec2(0.0, 1e-5));
     if (al > 0.4 && dot(rel.xz, hc) > 0.2 + 0.25 * hs && pos.y > u_actor.w + u_cut.y && pr2 < u_cut.x - 0.4 * hs) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-    // and, underground, whatever stands well to the eye's side of you is cut down to knee height right across: the back of the next
-    // room's wall, its railings and its statues would otherwise fill the bottom of the picture
     if (u_slice > 0.0 && dot(rel.xz, hc) > u_slice + 0.8 * hv && pos.y > u_actor.w + u_cut.y) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-    // What lies under the water (a reflection, the bed) is seen only through water: the line from the eye to it has to cross the
-    // surface where there is water, inside the lit circle. Otherwise it would hang in the dark under the edge of the world.
-    // And a reflection goes when the thing it is the reflection of has been cut away.
     if (!pv && pos.y < u_wl - 0.02 && u_eye.y > u_wl + 0.1 && !(pos.x > u_pit.x && pos.x < u_pit.y && pos.z > u_pit.z && pos.z < u_pit.w)) { vec3 dd = pos - u_eye; vec2 q = u_eye.xz + dd.xz * ((u_wl - u_eye.y) / dd.y);
       if (distance(q, u_rev.xy) > u_rbox.x - 0.3 || (u_ecoOn > 0.5 && texelFetch(u_eco, ivec2(clamp(floor(q) + vec2(80.0, 208.0), vec2(0.0), vec2(159.0, 287.0))), 0).a * 25.5 - 8.0 > u_wl - 0.03)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
       vec3 rs = vec3(pos.x, 2.0 * u_wl - pos.y, pos.z) - vec3(u_actor.x, u_actor.w + 0.9, u_actor.y); float as2 = dot(rs, u_camdir);
       if ((flags & 1) != 0 && rs.y + 0.9 > u_cut.y && (as2 > 0.4 && length(rs - as2 * u_camdir) < u_cut.x || u_slice > 0.0 && dot(rs.xz, hc) > u_slice)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; } }
-  }
+  }` : ''}
   cov *= sc * sc;
 
   vec4 cam = u_view * vec4(pos, 1.0);
@@ -377,36 +489,38 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   ${layeredGlass ? `
   vec4 nearGlass = u_proj * vec4(cam.xy, min(cam.z + u_glassTolerance, -u_near), cam.w);
   v_glassNearDepth = nearGlass.z / nearGlass.w * 0.5 + 0.5;` : ''}
-  ${contributions || masked ? 'v_policySlot = contributionSlot(a_index);' : ''}
-  ${masked ? 'if (u_idx < 2.5) placeMask(a_index, v_policySlot, pos, cam.xyz, abs(determinant(FM)) > 1e-8 ? inverse(FM) : mat3(1.0), mat3(u_view));' : ''}
+  ${contributions || masked ? 'v_policySlot = contributionSlot(splatIndex);' : ''}
+  ${masked ? 'if (u_idx < 2.5) placeMask(splatIndex, v_policySlot, pos, cam.xyz, abs(determinant(FM)) > 1e-8 ? inverse(FM) : mat3(1.0), mat3(u_view));' : ''}
   ${!portal || layeredGlass || depthMeshProxy ? `v_ownerDepth = ${layeredGlass || depthMeshProxy ? '' : 'u_idx > 1.5 ? '}clip.z / clip.w * 0.5 + 0.5${layeredGlass || depthMeshProxy ? '' : ' : 0.0'};` : ''}
   ${gaussianMaterials ? 'v_gaussianMaterial = 0;' : ''}
   ${gaussianDegree !== undefined ? `
-  if (u_idx < 0.5 && record < u_gaussianCount${instances ? ' && a_instance == 0' : ''}) {
+  if (u_idx < 0.5 && record < u_gaussianCount${instances ? ' && instId == 0' : ''}) {
     vec3 ray = u_ortho > 0.5 ? -vec3(u_view[0].z, u_view[1].z, u_view[2].z) : pos - u_eye;
     color = gaussianRgb(record, ray);
     ${gaussianMaterials ? 'color = shadeGaussianMaterial(record, ray, color);' : ''}
     color0 = color;
   }` : ''}
   float dn = clamp((-cam.z - u_fogp.z) / (u_fogp.w - u_fogp.z), 0.0, 1.0);
-  if (u_lampN > 0 && (flags & 22) == 0 && alpha >= 1.0) {
-    float tr = cov[0][0] + cov[1][1] + cov[2][2], pp = tr / 2.4253, add = 0.0;   // (a dab is a disc, thin the way it faces: from its shape, how squarely it faces a light)
-    for (int i = 0; i < 8; i++) { if (i >= u_lampN) break; vec4 Lq = u_lamp[i]; vec3 dl = Lq.xyz - pos; float d2 = dot(dl, dl);
-      if (d2 < Lq.w * Lq.w) { float fa = 1.0 - sqrt(d2) / Lq.w, nd = sqrt(clamp(dot(dl, (cov - mat3(pp)) * dl) / (-0.5747 * pp * max(d2, 1e-4)), 0.0, 1.0)); add += fa * fa * u_lamps[i] * (0.3 + 0.7 * nd); } }
-    if (add > 0.0) { float hb = fract(sin(dot(floor(pos.xyz / 0.22), vec3(12.9898, 78.233, 37.719))) * 43758.5453); int steps = int(floor(add * u_lampGain + (hb - 0.5) * 0.5)); v_lit = clamp(add * 1.8, 0.0, 1.0);   // (how lit it is also goes to the last pass, which shows lit things in the colours they have by day)
+  ${lamps ? `if (u_lampN > 0 && (flags & 22) == 0 && alpha >= 1.0) {
+    float add = 0.0, body = -1.0; vec3 sn = flatSplatNormal(cov, normalize(-(transpose(mat3(u_view)) * u_view[3].xyz) - pos));
+    int lc = lightCell(pos), ln = lc < 0 ? u_lampN : ${MAX_CELL_LIGHTS};
+    for (int j = 0; j < ${MAX_LAMPS}; j++) { if (j >= ln) break; int i = lc < 0 ? j : lightSlot(lc, j); if (i == 255) break; vec4 Lq = u_lamp[i]; vec3 dl = Lq.xyz - pos; float d2 = dot(dl, dl);
+      if (d2 < Lq.w * Lq.w) { float dd = sqrt(d2), fa = 1.0 - dd / Lq.w, spread = ${instances ? 'instId == 0 && ' : ''}stat ? min(Lq.w * u_lampSource / max(dd, 1e-4), 1.0) : 0.0, facing = clamp((dot(sn, dl / max(dd, 1e-4)) + spread) / (1.0 + spread), 0.0, 1.0); add += pow(max(fa, 0.0), u_lampFalloff[i]) * facing * u_lamps[i];
+        if (dd < u_lampBody[i]) body = clamp(dot(-dl / max(dd, 1e-4), normalize(-(transpose(mat3(u_view)) * u_view[3].xyz) - pos)), 0.0, 1.0); } }
+    if (add > 0.0) { float hb = fract(sin(dot(floor(pos.xyz / 0.22), vec3(12.9898, 78.233, 37.719))) * 43758.5453); float lit = add * u_lampGain; float eff = 3.3 * lit / (lit + 1.5); int steps = body >= 0.0 ? min(int(floor(body * 3.0)), 2) : int(floor(eff + (hb - 0.5) * 0.5)); v_lit = clamp(add * 1.8, 0.0, 1.0);
       if (steps > 0) { int ci = -1; for (int k = 0; k < u_lpal.length(); k++) { vec3 dc = abs(color - u_lpal[k]); if (max(dc.r, max(dc.g, dc.b)) < 0.5 / 255.0) { ci = k; break; } }
-        if (ci >= 0) { if (!stat) steps = min(steps, 1);   /* (whoever carries the light is not washed out by it) */
-          for (int k = 0; k < 3; k++) { if (k >= steps) break; ci = clamp(u_lup[ci], 0, u_lpal.length() - 1); } color = u_lpal[ci]; color0 = color; } } } }
+        if (ci >= 0) { if (!stat && body < 0.0) steps = min(steps, 3);
+          for (int k = 0; k < 5; k++) { if (k >= steps) break; ci = clamp(u_lup[ci], 0, u_lpal.length() - 1); } color = u_lpal[ci]; color0 = color; } } } }` : ''}
   bool plain = color == color0 && (kraw & 32768) == 0; float fogk = (flags & 2) == 0 && u_fogp.y > 0.0 && u_fogp.x < 1.0 ? smoothstep(u_fogp.x, 1.0, dn) * u_fogp.y : 0.0;   // (smoothstep from 1 to 1 is undefined: some cards give NaN, a black pixel)
   ${pbr ? 'v_pbrCenter=pos;v_pbrPigment.a=fogk;' : ''}
   ${optical ? `
-  ivec2 opticalUV = ivec2((a_index & 511) * 3, a_index >> 9);
+  ivec2 opticalUV = ivec2((splatIndex & 511) * 3, splatIndex >> 9);
   v_optical = texelFetch(u_optical, opticalUV, 0);
   v_scatterTint = texelFetch(u_optical, opticalUV + ivec2(1,0), 0).xyz;
   v_reflectTint = texelFetch(u_optical, opticalUV + ivec2(2,0), 0).xyz;
   v_opticalFog = v_optical.w > 0.5 ? fogk : 0.0;
   fogk -= v_opticalFog;` : ''}
-  ${relighting ? 'v_relight = relightAt(a_index); if (v_relight.w > 0.0) { v_relight.w += fogk; fogk = 0.0; }' : ''}
+  ${relighting ? 'v_relight = relightAt(splatIndex); if (v_relight.w > 0.0) { v_relight.w += fogk; fogk = 0.0; }' : ''}
   if (fogk > 0.0) color = mix(color, u_fog, fogk);   // distance haze
   vec3 colorF = color;
   int coverage = u_splatCoverage;
@@ -415,6 +529,7 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   if (encodedCoverage > 0) coverage = encodedCoverage - 1;
   v_pixelStyle.x = mod(v_pixelStyle.x, ${coverageStride}.0);
   if (!u_materialStylesOn) v_pixelStyle.xy = vec2(0.0);` : ''}
+  if (authoredOpacity < 1.0) alpha = min(alpha, 1.0) * authoredOpacity;
   bool continuous = coverage == ${continuousMode} && alpha >= 1.0 && (kraw & ${nonSurface}) == 0 && v_paint == 0
     ${optical ? '&& v_optical.w < 0.5' : ''}${footprints ? ' && !hasFootprint' : ''};
   v_coverage = continuous ? ${continuousMode} : (coverage == ${softMode} ? ${softMode} : 0);
@@ -479,6 +594,13 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   float det = A * C - B * B;
   if (det <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   v_conic = vec3(C, -B, A) / det;
+  ${surfaceDepth ? `
+  vec3 viewAxis = vec3(u_view[0].z, u_view[1].z, u_view[2].z);
+  vec3 surfaceNormal = ${instances ? 'instId != 0 || ' : ''}splatIndex >= u_surfaceNormalCount ? vec3(0.0)
+    : (hasCachedSurfaceNormal ? cachedSurfaceNormal.xyz : texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0).xyz);
+  if (dot(surfaceNormal, surfaceNormal) > 0.0) surfaceNormal = normalize(mat3(u_view) * transpose(inverse(FM)) * surfaceNormal);
+  v_surfacePlane = vec4(surfaceNormal, dot(surfaceNormal, cam.xyz));
+  v_surfaceAxial = vec2(-cam.z, ${surfaceDepthReach.toFixed(1)} * sqrt(max(dot(viewAxis, cov * viewAxis), 0.0)));` : ''}
   ${footprints ? `
   v_footprintZ=vec2(cam.z,0.0);v_footprintPlane=vec4(0.0);
   if(hasFootprint){
@@ -570,15 +692,15 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   if (snap${gaussianFilter ? ' && !filtered' : ''}) { vec2 px = floor((ndc * 0.5 + 0.5) * u_viewport) + 0.5; ndc = px / u_viewport * 2.0 - 1.0; }
   vec2 extN = ext * 2.0 / u_viewport;
   if (any(greaterThan(abs(ndc) - extN, vec2(1.0)))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-  v_d = a_corner * ext;
+  ${surfaceProject ? '' : 'v_d = a_corner * ext;'}
   ${hitColor}
-  if (${instances ? 'a_instance == 0 && ' : ''}u_fineOn > 0.5 && plain && color == colorF) {   // (a dab that has been recoloured since it was baked, by anything, is drawn plain)
-    ivec2 fq = ivec2((a_index & 511) * 3, row); vec4 f1 = texelFetch(u_fine, fq + ivec2(1, 0), 0), f2 = texelFetch(u_fine, fq + ivec2(2, 0), 0);
+  ${fine ? `if (${instances ? 'instId == 0 && ' : ''}u_fineOn > 0.5 && plain && color == colorF) {
+    ivec2 fq = ivec2((splatIndex & 511) * 3, row); vec4 f1 = texelFetch(u_fine, fq + ivec2(1, 0), 0), f2 = texelFetch(u_fine, fq + ivec2(2, 0), 0);
     if (f2.w > 0.5 && f1.w == t1.w) { vec3 pu = T * (FM * f1.xyz) * sc, pw = T * (FM * f2.xyz) * sc; float dt = pu.x * pw.y - pw.x * pu.y;
       if (abs(dt) > 1e-4 * (abs(pu.x * pw.y) + abs(pw.x * pu.y) + 1e-9)) {
         ${stableDetail ? `if (u_detailTexture.y > u_detailTexture.x) v_detailTexture =
           detailWeight(u_detailTexture,detailTexturePixels(pu.xy,pw.xy,u_materialGridScale));` : ''}
-        v_fm = vec4(pw.y, -pw.x, -pu.y, pu.x) / dt; v_ft = texelFetch(u_fine, fq, 0); v_fk = fogk; } } }
+        v_fm = vec4(pw.y, -pw.x, -pu.y, pu.x) / dt; v_ft = texelFetch(u_fine, fq, 0); v_fk = fogk; } } }` : ''}
   ${materialStyles ? `
   int styleCode = int(v_pixelStyle.y);
   if (!plain || color != colorF || v_lit > 0.0 ||
@@ -588,15 +710,21 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   ${facingColors ? `facingVertex(color == colorF ? record : -1, FM, u_view,
     alpha >= 1.0 && v_depth >= 0.0, fogk);` : ''}
   v_color = vec4(min(color, 1.0), alpha);
-  v_gl = (flags & 16) != 0 ? 1.0 : 0.0;   // glass
+  v_gl = (flags & 16) != 0 ? 1.0 : 0.0;
   ${textMask}
-
+${surfaceProject ? `
+  sfBounds = vec4(ndc, ext);
+  sfConic = vec4(v_conic, v_pageFade);
+  sfColor = v_color;
+  sfPlane = v_surfacePlane;
+  sfAxial = vec4(v_surfaceAxial, v_depth, v_lit);
+  sfMeta = vec4(v_gl, float(v_coverage), v_as, v_ast);
+  gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+}` : `
 ${ascii ? ascii.vsMain : ''}  gl_Position = vec4(ndc + a_corner * extN, ${opaque ?
-    // Map all positive view distances monotonically into the depth buffer.
-    // Reserve the far plane for backdrop rows, regardless of their position.
     '((flags & 4) != 0 ? 1.0 : 2.0 * (-cam.z / (max(1.0, u_fogp.w) - cam.z)) - 1.0)' :
     'u_geometryDepth ? clip.z/clip.w : 0.0'}, 1.0);
-}`;
+}`}`;
   const SPLAT_FS = `#version 300 es
 precision highp float; precision highp int;
 ${gaussianProxy ? gaussianProxyFragment : ''}
@@ -605,15 +733,16 @@ ${surfaceOrder ? surfaceOrderFragment : ''}
 ${spriteReconstruction ? `flat in int v_spriteLod; uniform vec2 u_spriteLodGrid;
 ${spriteReconstruction}` : ''}
 ${footprints ? 'uniform highp sampler2D u_footprintAtlas; uniform float u_footprintColumns; flat in vec4 v_footprintMap; flat in vec2 v_footprintStyle, v_footprintZ; flat in vec4 v_footprintPlane;' : ''}
-in vec2 v_d; in vec3 v_conic; in vec4 v_color; in float v_depth; flat in int v_coverage;
+in vec2 v_d; in vec3 v_conic; in vec4 v_color; in float v_depth; flat in int v_coverage; flat in float v_pageFade;
+${surfaceDepth ? 'flat in vec4 v_surfacePlane; flat in vec2 v_surfaceAxial; uniform int u_surfaceDepthPass; uniform float u_surfaceDepthFar, u_surfaceAccum;' : ''}
 ${gaussianFilter ? 'uniform vec4 u_gaussianFilter; flat in vec4 v_gaussianX,v_gaussianY,v_gaussianZ; flat in float v_gaussianGain;' : ''}
 ${stableDetail ? 'flat in float v_detailGeometry, v_detailTexture;' : ''}
 ${portal ? 'flat in vec3 v_portalDepth; uniform vec4 u_splatPlane, u_portalCoverPlane;' : ''}
 ${!portal || layeredGlass || depthMeshProxy ? 'flat in float v_ownerDepth;' : ''}
 ${portal || cutaway || footprints ? 'uniform mat4 u_proj;' : ''}
-${portal || cutaway || footprints || facingColors || pbr ? 'uniform float u_ortho;' : ''}
+${portal || cutaway || footprints || facingColors || pbr || surfaceDepth ? 'uniform float u_ortho;' : ''}
 ${facingColors ? facingColors.splatFragmentGLSL : ''}
-${footprints || facingColors || gaussianFilter || pbr ? 'uniform float u_focal;' : ''}
+${footprints || facingColors || gaussianFilter || pbr || surfaceDepth ? 'uniform float u_focal;' : ''}
 ${gaussianFilter && !cutaway ? 'uniform float u_near;' : ''}
 ${footprints && !cutaway ? 'uniform bool u_geometryDepth;' : ''}
 ${cutaway ? cutaway + `
@@ -645,7 +774,7 @@ flat in float v_glassNearDepth;
 float glassDepth(vec4 sampleDepth) {
   return dot(floor(sampleDepth.rgb*255.0+0.5),vec3(1.0,256.0,65536.0)) / 16777215.0;
 }` : ''}
-${water || portal || environment || cutaway || footprints || facingColors || gaussianFilter || pbr ? 'uniform vec2 u_viewport;' : ''}
+${water || portal || environment || cutaway || footprints || facingColors || gaussianFilter || pbr || surfaceDepth ? 'uniform vec2 u_viewport;' : ''}
 ${pbr ? `
 flat in vec4 v_pbrRow,v_pbrPigment;
 flat in vec3 v_pbrCenter;
@@ -685,6 +814,12 @@ ${masked ? maskUniforms + maskVaryings(textured).replaceAll('LOOK_IO','in') + ma
 ${water ? waterGLSL(airPockets, layered, atlas) + (portal ? '' : 'flat in float v_waterAxial;') : ''}
 ${gaussianFilter ? gaussianMath.glslArea : ''}
 void main(){
+  if (v_pageFade != 0.0) {
+    const float bayer[16] = float[16](0.0,8.0,2.0,10.0,12.0,4.0,14.0,6.0,3.0,11.0,1.0,9.0,15.0,7.0,13.0,5.0);
+    ivec2 bp = ivec2(gl_FragCoord.xy) & 3;
+    float b = (bayer[bp.x + (bp.y << 2)] + 0.5) / 16.0;
+    if (v_pageFade > 0.0 ? b >= v_pageFade : b < -v_pageFade) discard;
+  }
   ${surfaceOrder ? 'gl_FragDepth = gl_FragCoord.z;' : ''}
   ${spriteReconstruction ? 'if(!spriteGeometry(v_spriteLod,gl_FragCoord.xy*u_spriteLodGrid))discard;' : ''}
 ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + v_conic.z * v_d.y * v_d.y) - v_conic.y * v_d.x * v_d.y;
@@ -734,6 +869,30 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
   ${gaussianFilter ? 'if(v_gaussianGain>=0.0)g*=v_gaussianGain;' : ''}
   bool continuous = v_coverage == ${continuousMode};
   float surfaceAlpha = continuous ? smoothstep(${continuousLow}, ${continuousHigh.toFixed(2)}, g) : 0.0;
+  ${surfaceDepth ? `
+  if (u_surfaceDepthPass > 0) {
+    float axial = v_surfaceAxial.x;
+    if (dot(v_surfacePlane.xyz, v_surfacePlane.xyz) > 0.0) {
+      vec2 pixel = (gl_FragCoord.xy - u_viewport * 0.5) / u_focal;
+      vec3 origin = u_ortho > 0.5 ? vec3(pixel, 0.0) : vec3(0.0), direction = u_ortho > 0.5 ? vec3(0.0, 0.0, -1.0) : vec3(pixel, -1.0);
+      float facing = dot(v_surfacePlane.xyz, direction);
+      if (abs(facing) > 1e-6) axial = clamp((v_surfacePlane.w - dot(v_surfacePlane.xyz, origin)) / facing, axial - v_surfaceAxial.y, axial + v_surfaceAxial.y);
+    }
+    if (u_surfaceDepthPass == 1) {
+      if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.5 : g < v_color.a * ${surfaceDepthCore}) || (u_surfaceAccum < 0.5 && v_depth < 0.0)) discard;
+      gl_FragDepth = clamp(axial / u_surfaceDepthFar, 0.0, 1.0);
+      if (u_surfaceAccum < 0.5) return;
+    } else if (u_surfaceDepthPass == 2 && u_surfaceAccum > 0.5) {
+      if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.05 : g < v_color.a * ${surfaceDepthGapFill})) discard;
+      float pixelDepth = (u_ortho > 0.5 ? 1.0 : axial) / u_focal;
+      gl_FragDepth = clamp((axial + pixelDepth * 0.5) / u_surfaceDepthFar, 0.0, 1.0);
+    } else if (u_surfaceDepthPass == 3) {
+      gl_FragDepth = clamp(axial / u_surfaceDepthFar, 0.0, 1.0);
+    } else {
+      float pixelDepth = (u_ortho > 0.5 ? 1.0 : axial) / u_focal;
+      gl_FragDepth = clamp((axial - pixelDepth) / u_surfaceDepthFar, 0.0, 1.0);
+    }
+  }` : ''}
   ${optical ? 'bool hasOptical = v_optical.w > 0.5; if (hasOptical && v_optical.x == 0.0) discard;' : ''}
   ${cutaway ? `
   float sectionAxial = ${footprints ? 'footprintPlane?footprintAxial:' : ''}v_sectionSample.x + clamp(dot(v_sectionSample.yz, v_d), -v_sectionSample.w, v_sectionSample.w);
@@ -834,6 +993,7 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
     a = 0.99 * (width > 0.0 ? smoothstep(0.5 - width, 0.5 + width, g) : step(0.5, g));
   }` : ''}
   ${footprints ? 'if(shaped) a=min(.99,g);' : ''}
+  ${surfaceDepth ? 'if (u_surfaceAccum > 0.5 && (u_surfaceDepthPass == 1 || u_surfaceDepthPass == 2)) a = 1.0;' : ''}
   ${stableDetail ? 'a *= v_detailGeometry;' : ''}
   if (a < ${gaussianFilter ? '(v_gaussianGain>=0.0 && (mod(u_gaussianFilter.y,2.0)>0.5 || u_gaussianFilter.y==4.0) ? 0.0000152587890625 : 0.004)' : '0.004'}) discard;
   ${coverageFilter ? `if(u_filterMatte){
@@ -919,6 +1079,13 @@ ${gaussianMaterials ? gaussianMaterialCoverage : ''}
     od = vec4(overlay ? a : 0.0, 0.0, 0.0, a);
     return;
   }
+  ${surfaceDepth ? `
+  if ((u_surfaceDepthPass == 1 || u_surfaceDepthPass == 2) && u_surfaceAccum > 0.5) {
+    o = vec4(rgb, 1.0);
+    od = v_depth >= 0.0 ? vec4(${gaussianProxy ? '(proxyOwnsDepth ? proxyDepth : '+(cutaway ? 'sectionDepth' : 'v_depth')+')' : cutaway ? 'sectionDepth' : 'v_depth'}, v_gl * 0.5, v_lit, 1.0) : vec4(1.0, v_gl * 0.5, 0.0, 0.0);
+    oa = vec4(v_as, v_ast * 0.25, 0.0, 1.0);
+    return;
+  }` : ''}
   o = vec4(rgb * a, a);
   ${layeredGlass ? `vec4 pane = texelFetch(u_glassBoundary,ivec2(gl_FragCoord.xy),0);
   // Keep near-coplanar transparent contributions together through crossings.
@@ -937,7 +1104,8 @@ ${gaussianMaterials ? gaussianMaterialCoverage : ''}
   }` : ''}
   oa = ${water ? 'vec4(mark * a, a)' : 'vec4(v_as * a, v_ast * 0.25 * a, 0.0, a)'};
 }`;
-  return { vertex: SPLAT_VS, fragment: SPLAT_FS };
+  if (surfaceProject) return { vertex: SPLAT_VS, fragment: '#version 300 es\nvoid main(){}' };
+  return { vertex: surfaceQuad ? SPLAT_QUAD_VS : SPLAT_VS, fragment: SPLAT_FS };
 }
 
 const paletteRowGlsl = `
@@ -1170,7 +1338,26 @@ uniform vec3 u_pal[${scenePaletteSize}], u_out[${scenePaletteSize}], u_outl[${sc
 uniform int u_n;
 uniform float u_grade; uniform float u_bars; uniform int u_remapLine;
 uniform float u_dither, u_luma, u_bypass, u_colored, u_refract, u_ao, u_aor;
-uniform float u_lines, u_lineGap, u_lineK, u_lineLit;
+uniform float u_lines, u_lineGap, u_lineK, u_lineLit, u_surfaceAccum;
+vec4 fetchScene(ivec2 p) {
+  vec4 t0 = texelFetch(u_scene, p, 0);
+  if (u_surfaceAccum > 0.5) {
+    float cw = t0.a;
+    vec3 rgb = cw > 1e-4 ? t0.rgb / cw : vec3(0.0);
+    float alpha = clamp(cw, 0.0, 1.0);
+    return vec4(rgb * alpha, alpha);
+  }
+  return t0;
+}
+vec4 fetchDepth(ivec2 p) {
+  vec4 t1 = texelFetch(u_depth, p, 0);
+  if (u_surfaceAccum > 0.5) {
+    float cw = texelFetch(u_scene, p, 0).a;
+    float dw = t1.a;
+    return dw > 1e-4 ? vec4(t1.r / dw, clamp(t1.g / max(cw, 1e-4), 0.0, 1.0), t1.b / dw, clamp(dw, 0.0, 1.0)) : vec4(0.0);
+  }
+  return t1;
+}
 out vec4 o;
 ${water ? waterGLSL(airPockets, layered, atlas) + waterPixelGLSL : ''}
 const float BAYER[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
@@ -1426,7 +1613,7 @@ ${relighting ? `
   float fogAmount = 0.0;
   if (gain.w > 0.0) {
     if (u_relightFogRange.x < 1.0 && u_relightFogRange.y > 0.0)
-      fogAmount = smoothstep(u_relightFogRange.x, 1.0, texelFetch(u_depth, p, 0).r) * u_relightFogRange.y;
+      fogAmount = smoothstep(u_relightFogRange.x, 1.0, fetchDepth(p).r) * u_relightFogRange.y;
     baked = mix(min(vec3(1.0), baked * gain.rgb), u_relightFog, fogAmount);
   }` : ''}
 ${water || environment ? `
@@ -1437,7 +1624,7 @@ ${water ? `  vec3 mark;
   baked = waterPaint(baked, vec2(p) + 0.5, size, axial, mark);` : ''}
 ${environment ? '  baked = envMedia(baked, vec2(p) + 0.5, size, axial);' : ''}
   if (max(abs(baked.r - c.r), max(abs(baked.g - c.g), abs(baked.b - c.b))) > 0.03) return c;
-  int r = int(A.x + 0.5) - 1; float dc = texelFetch(u_depth, p, 0).r, sum = 0.0, cnt = 0.0;
+  int r = int(A.x + 0.5) - 1; float dc = fetchDepth(p).r, sum = 0.0, cnt = 0.0;
   vec4 Bq = pixB(i); vec3 n = vec3(A.w, Bq.x, Bq.y);
   /* the light, smoothed over the same surface round the pixel (the same ramp, near in depth): over three by three; with the light
      shaper (an option), over seven by seven and only where the surface faces much the same way, so the light and the shade fall in a
@@ -1447,7 +1634,7 @@ ${environment ? '  baked = envMedia(baked, vec2(p) + 0.5, size, axial);' : ''}
   bool shp = u_shape > 0.5; float s7 = 0.0, c7 = 0.0;
   for (int dy = -3; dy <= 3; dy++) for (int dx = -3; dx <= 3; dx++) { bool small = abs(dx) <= 1 && abs(dy) <= 1, wide = shp && ((dx + dy) & 1) == 0; if (!small && !wide) continue;
     ivec2 q = p + ivec2(dx, dy); int j = dabAt(q); if (j < 0) continue; vec4 Aj = pixA(j);
-    if (abs(Aj.x - A.x) > 0.5 || abs(texelFetch(u_depth, q, 0).r - dc) > 0.03) continue;
+    if (abs(Aj.x - A.x) > 0.5 || abs(fetchDepth(q).r - dc) > 0.03) continue;
     if (small) { sum += Aj.y; cnt += 1.0; }
     if (wide) { vec4 Bj = pixB(j); if (dot(n, vec3(Aj.w, Bj.x, Bj.y)) >= 0.8) { s7 += Aj.y; c7 += 1.0; } } }
   float t = cnt > 0.0 ? sum / cnt : A.y;
@@ -1462,14 +1649,14 @@ ${environment ? '  baked = envMedia(baked, vec2(p) + 0.5, size, axial);' : ''}
      the nearer pixel takes a darker step of its own ramp, so each thing is ringed in its own darker colour (a lit one more softly) */
   if (u_ol > 0.5 && !lineOff(r) && dc > -0.5) { bool edge = false, sky = false;
     ivec2 omx = textureSize(u_depth, 0) - 1;
-    for (int k = 0; k < 4; k++) { ivec2 q = p + N4o[k]; if (texelFetch(u_depth, q, 0).r < -0.5) continue; float dd = texelFetch(u_depth, q, 0).r - dc; if (dd <= u_olEps) continue;
+    for (int k = 0; k < 4; k++) { ivec2 q = p + N4o[k]; if (fetchDepth(q).r < -0.5) continue; float dd = fetchDepth(q).r - dc; if (dd <= u_olEps) continue;
       // (a break must carry on past the next pixel or two: a hole in a surface, where what lies under it shows through, is not an edge)
-      if (texelFetch(u_depth, clamp(p + 2 * N4o[k], ivec2(0), omx), 0).r - dc <= u_olEps || texelFetch(u_depth, clamp(p + 3 * N4o[k], ivec2(0), omx), 0).r - dc <= u_olEps) continue;
-      int j = dabAt(q); if (j < 0 || dd > u_olGap) { edge = true; sky = sky || texelFetch(u_depth, q, 0).r >= 0.995; break; } vec4 Aj = pixA(j); if (!sameStuff(int(Aj.x + 0.5) - 1, r)) { edge = true; break; } }
+      if (fetchDepth(clamp(p + 2 * N4o[k], ivec2(0), omx)).r - dc <= u_olEps || fetchDepth(clamp(p + 3 * N4o[k], ivec2(0), omx)).r - dc <= u_olEps) continue;
+      int j = dabAt(q); if (j < 0 || dd > u_olGap) { edge = true; sky = sky || fetchDepth(q).r >= 0.995; break; } vec4 Aj = pixA(j); if (!sameStuff(int(Aj.x + 0.5) - 1, r)) { edge = true; break; } }
     // (and a crease: where its own surface turns sharply, the lit side a step lighter, the other a step darker; not in leaves or grass)
     int ck = 0; bool soft = false; if (A.z > 0.5) { int kk = int(A.z + 0.5) - 1; int kd = int(u_patK4[kk >> 2][kk & 3] + 0.5); soft = kd == 5 || kd == 7; }
     if (!edge && !soft) for (int k = 0; k < 4; k++) { ivec2 q = p + N4o[k]; int j = dabAt(q); if (j < 0) continue; vec4 Aj = pixA(j);
-      if (abs(Aj.x - A.x) > 0.5 || abs(texelFetch(u_depth, q, 0).r - dc) > u_olGap) continue; vec4 Bj = pixB(j);
+      if (abs(Aj.x - A.x) > 0.5 || abs(fetchDepth(q).r - dc) > u_olGap) continue; vec4 Bj = pixB(j);
       if (dot(n, vec3(Aj.w, Bj.x, Bj.y)) > 0.7) continue; ck = A.y >= Aj.y ? 1 : -1; break; }
     if (edge || ck != 0) { int bb = -1; for (int k = 0; k < 8; k++) { if (k >= rlen(r)) break; if (rampAt(r, k) == ci) { bb = k; break; } }
       // (a rim in the light takes a softer line than one in shade, or none against another thing: so the outline does not darken a
@@ -1567,19 +1754,19 @@ vec3 refractContributions(ivec2 p, vec3 color) {
   vec4 front=texelFetch(u_glassBoundary,p,0);
   if (front.a==0.0) return color;
   float through=texelFetch(u_glassThrough,p,0).r;
-  if (through<=0.0 || texelFetch(u_depth,p,0).g==0.0) return color;
+  if (through<=0.0 || fetchDepth(p).g==0.0) return color;
   ivec2 mx=textureSize(u_depth,0)-1;
-  vec2 delta=vec2(texelFetch(u_depth,clamp(p+ivec2(1,0),ivec2(0),mx),0).g-texelFetch(u_depth,clamp(p-ivec2(1,0),ivec2(0),mx),0).g,
-    texelFetch(u_depth,clamp(p+ivec2(0,1),ivec2(0),mx),0).g-texelFetch(u_depth,clamp(p-ivec2(0,1),ivec2(0),mx),0).g);
+  vec2 delta=vec2(fetchDepth(clamp(p+ivec2(1,0),ivec2(0),mx)).g-fetchDepth(clamp(p-ivec2(1,0),ivec2(0),mx)).g,
+    fetchDepth(clamp(p+ivec2(0,1),ivec2(0),mx)).g-fetchDepth(clamp(p-ivec2(0,1),ivec2(0),mx)).g);
   ivec2 source=clamp(p+ivec2(round(delta*u_refract)),ivec2(0),mx);
   if (all(equal(source,p))) return color;
   bool rear=texelFetch(u_glassBoundary,source,0).a>0.0;
   if (!rear) {
-    float axial=mix(u_glassRange.x,u_glassRange.y,texelFetch(u_depth,source,0).r);
+    float axial=mix(u_glassRange.x,u_glassRange.y,fetchDepth(source).r);
     vec4 clip=u_glassProjection*vec4(0.0,0.0,-axial,1.0);
     if (clip.z/clip.w*0.5+0.5 < glassDepth(front)) return color;
   }
-  vec3 shifted=rear?texelFetch(u_glassBack,source,0).rgb:texelFetch(u_scene,source,0).rgb;
+  vec3 shifted=rear?texelFetch(u_glassBack,source,0).rgb:fetchScene(source).rgb;
   return clamp(color + (shifted-texelFetch(u_glassBack,p,0).rgb)*through,0.0,1.0);
 }` : ''}
 ${PixelLook.glsl}
@@ -1588,13 +1775,13 @@ ${paletteConstraints ? constraintGlsl(masked,marks) : ''}
 ${protectGaps ? detailFlagsGLSL : ''}
 // a hole a pixel across in a surface (its dabs, seen nearly edge on, leave gaps, and what lies under it or far behind shows through, as
 // dark broken lines across the ground): it is drawn as the nearer of the pixels either side of it, which lie on the surface
-ivec2 holeFill(ivec2 p) { ivec2 ms = textureSize(u_depth, 0) - 1; float d0 = texelFetch(u_depth, p, 0).r;
+ivec2 holeFill(ivec2 p) { ivec2 ms = textureSize(u_depth, 0) - 1; float d0 = fetchDepth(p).r;
   ${protectGaps ? 'if (protectedGap(u_idxTex, u_depth, p)) return p;' : ''}
   // (colour per pixel knows which dab is in front at each pixel: a pixel with none, between two that have one, is a hole whatever the
   // depths say: dabs left out of outlines write none)
   if (${patternedResolve ? 'u_pixOn > 0.5' : 'false'} && dabAt(p) < 0) for (int ax = 0; ax < 2; ax++) { ivec2 o = ax == 0 ? ivec2(0, 1) : ivec2(1, 0); if (dabAt(p + o) >= 0 && dabAt(p - o) >= 0) return p + o; }
   for (int ax = 0; ax < 2; ax++) { ivec2 o = ax == 0 ? ivec2(0, 1) : ivec2(1, 0), qa = clamp(p + o, ivec2(0), ms), qb = clamp(p - o, ivec2(0), ms);
-    float da = texelFetch(u_depth, qa, 0).r, db = texelFetch(u_depth, qb, 0).r, gap = d0 - max(da, db);
+    float da = fetchDepth(qa).r, db = fetchDepth(qb).r, gap = d0 - max(da, db);
     if (min(d0, min(da, db)) > -0.5 && gap > 0.004 && abs(da - db) < 0.6 * gap) return da < db ? qa : qb; }
   return p; }
 vec3 toneAt(vec3 c, ivec2 p) {
@@ -1610,7 +1797,7 @@ vec3 toneAt(vec3 c, ivec2 p) {
 vec3 plainAt(ivec2 p) {
   ivec2 artPixel = p;
   p = holeFill(p);
-  vec3 c = texelFetch(u_scene, p, 0).rgb;
+  vec3 c = fetchScene(p).rgb;
   ${layeredGlass ? 'c = refractContributions(p,c);' : ''}
   g_pixed = false;
   if (${patternedResolve ? 'u_pixOn > 0.5' : 'false'}) { if (u_sprOn > 0.5) {
@@ -1627,20 +1814,20 @@ ${water || environment || relighting ? '      vec4 sl = texelFetch(u_sprLayer, p
   }
   // outline: this pixel sits clearly behind a neighbour, so it is the edge of something nearer
   ivec2 mx = textureSize(u_depth, 0) - 1;
-  float dc = texelFetch(u_depth, p, 0).r;
-  float dl = texelFetch(u_depth, clamp(p - ivec2(1, 0), ivec2(0), mx), 0).r, dr = texelFetch(u_depth, clamp(p + ivec2(1, 0), ivec2(0), mx), 0).r;
-  float du = texelFetch(u_depth, clamp(p + ivec2(0, 1), ivec2(0), mx), 0).r, db = texelFetch(u_depth, clamp(p - ivec2(0, 1), ivec2(0), mx), 0).r;
+  float dc = fetchDepth(p).r;
+  float dl = fetchDepth(clamp(p - ivec2(1, 0), ivec2(0), mx)).r, dr = fetchDepth(clamp(p + ivec2(1, 0), ivec2(0), mx)).r;
+  float du = fetchDepth(clamp(p + ivec2(0, 1), ivec2(0), mx)).r, db = fetchDepth(clamp(p - ivec2(0, 1), ivec2(0), mx)).r;
   // glass bends what is behind it: the picture is looked up a little to one side, by how the thickness of glass changes across this pixel
-  ${contributions ? '' : `{ vec2 gg = vec2(texelFetch(u_depth, clamp(p + ivec2(1, 0), ivec2(0), mx), 0).g - texelFetch(u_depth, clamp(p - ivec2(1, 0), ivec2(0), mx), 0).g, texelFetch(u_depth, clamp(p + ivec2(0, 1), ivec2(0), mx), 0).g - texelFetch(u_depth, clamp(p - ivec2(0, 1), ivec2(0), mx), 0).g);
-    if (texelFetch(u_depth, p, 0).g + abs(gg.x) + abs(gg.y) > 0.0) c = texelFetch(u_scene, clamp(p + ivec2(round(gg * u_refract)), ivec2(0), mx), 0).rgb; }`}
+  ${contributions ? '' : `{ vec2 gg = vec2(fetchDepth(clamp(p + ivec2(1, 0), ivec2(0), mx)).g - fetchDepth(clamp(p - ivec2(1, 0), ivec2(0), mx)).g, fetchDepth(clamp(p + ivec2(0, 1), ivec2(0), mx)).g - fetchDepth(clamp(p - ivec2(0, 1), ivec2(0), mx)).g);
+    if (fetchDepth(p).g + abs(gg.x) + abs(gg.y) > 0.0) c = fetchScene(clamp(p + ivec2(round(gg * u_refract)), ivec2(0), mx)).rgb; }`}
   // where a diorama asks for it, a pixel with nearer things close round it is shaded: what moves still sits in its own shadow
   if (u_ao > 0.0) { float occ = 0.0;
-    for (int i = 0; i < 8; i++) { float dd = (dc - texelFetch(u_depth, clamp(p + AOT[i], ivec2(0), mx), 0).r) / u_aor; if (dd > 0.08 && dd < 3.0) occ += min(1.0, dd); } c *= 1.0 - u_ao * min(1.0, occ / 4.0); }
+    for (int i = 0; i < 8; i++) { float dd = (dc - fetchDepth(clamp(p + AOT[i], ivec2(0), mx)).r) / u_aor; if (dd > 0.08 && dd < 3.0) occ += min(1.0, dd); } c *= 1.0 - u_ao * min(1.0, occ / 4.0); }
   // part lines (a diorama's look.lines): the near side of a break in depth takes a darker shade of its own colour, or a lighter one
   // where the break is toward the light (up or to the left), as pixel art outlines a thing. (Second differences, so a floor that
   // only recedes is not a break)
-  float dl2 = texelFetch(u_depth, clamp(p - ivec2(2, 0), ivec2(0), mx), 0).r, dr2 = texelFetch(u_depth, clamp(p + ivec2(2, 0), ivec2(0), mx), 0).r;
-  float du2 = texelFetch(u_depth, clamp(p + ivec2(0, 2), ivec2(0), mx), 0).r, db2 = texelFetch(u_depth, clamp(p - ivec2(0, 2), ivec2(0), mx), 0).r;
+  float dl2 = fetchDepth(clamp(p - ivec2(2, 0), ivec2(0), mx)).r, dr2 = fetchDepth(clamp(p + ivec2(2, 0), ivec2(0), mx)).r;
+  float du2 = fetchDepth(clamp(p + ivec2(0, 2), ivec2(0), mx)).r, db2 = fetchDepth(clamp(p - ivec2(0, 2), ivec2(0), mx)).r;
   // (a dab left out of outlines writes no depth, -1: a neighbour like that is taken as level with this pixel, and such a pixel takes
   // no line, so where one ground that is left out meets one that is not, no line runs along the seam)
   if (dl < -0.5) dl = dc; if (dr < -0.5) dr = dc; if (du < -0.5) du = dc; if (db < -0.5) db = dc; if (dl2 < -0.5) dl2 = dc; if (dr2 < -0.5) dr2 = dc; if (du2 < -0.5) du2 = dc; if (db2 < -0.5) db2 = dc;
@@ -1669,7 +1856,7 @@ ${paletteConstraints ? '    vec3 constrained; if (constrainPalette(p, c, constra
     float d = u_luma > 0.5 ? abs(dot(df, vec3(0.299, 0.587, 0.114))) : dot(df * df, vec3(0.30, 0.55, 0.15));
     if (d < bd) { bd = d; best = u_pal[i]; bi = i; }
   }
-  bool lit = texelFetch(u_depth, p, 0).b > 0.3 + ((BAYER[(p.x & 3) + ((p.y & 3) << 2)] + 0.5) / 16.0 - 0.5) * 0.3;
+  bool lit = fetchDepth(p).b > 0.3 + ((BAYER[(p.x & 3) + ((p.y & 3) << 2)] + 0.5) / 16.0 - 0.5) * 0.3;
   return glassAir(u_grade > 0.5 ? (lit ? u_outl[bi] : u_out[bi]) : best, p, dc, vec2(textureSize(u_depth, 0)));
 }
 bool like(vec3 a, vec3 b) { vec3 d = abs(a - b); return max(d.r, max(d.g, d.b)) < 0.004; }
@@ -1681,12 +1868,12 @@ ${paletteConstraints ? '    vec3 constrained; if (constrainPalette(p, pixelNativ
     return glassAir(c, p, dq.r, vec2(textureSize(u_crispScene, 0))); }
   return plainAt(p);
 }
-float depthAt(ivec2 p) { return ${coloredResolve ? 'u_colored > 0.5' : 'false'} ? texelFetch(u_crispDepth, p, 0).r : texelFetch(u_depth, p, 0).r; }
+float depthAt(ivec2 p) { return ${coloredResolve ? 'u_colored > 0.5' : 'false'} ? texelFetch(u_crispDepth, p, 0).r : fetchDepth(p).r; }
 void main(){
   ivec2 p = ivec2(gl_FragCoord.xy);
   if (u_bars > 0.0 && abs(gl_FragCoord.y / float(textureSize(${coloredResolve ? 'u_crispScene' : 'u_scene'}, 0).y) - 0.5) > 0.5 - u_bars) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }   /* letterbox bars, when a diorama asks for them */
 ${water ? '  p = waterPixel(p);' : ''}
-  if (u_bypass > 0.5) { o = vec4(texelFetch(u_scene, p, 0).rgb, 1.0); return; }
+  if (u_bypass > 0.5) { o = vec4(fetchScene(p).rgb, 1.0); return; }
   vec3 c0 = lookAt(p);
   o = vec4(c0, (g_spr${paletteConstraints ? ' || g_constrained' : ''}) && u_markA > 0.5 ? 0.5 : 1.0);
 }`;

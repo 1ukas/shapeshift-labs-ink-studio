@@ -115,6 +115,19 @@ test('texture tables batch adjacent dirty rows and zero-pad the final row', asyn
   assert.deepEqual(calls, []);
 });
 
+test('texture tables keep sparse dirty rows when allocating paged storage', async () => {
+  const { createTargets } = await import('../src/webgl/targets.mjs');
+  const calls = [];
+  const gl = {
+    activeTexture() {}, bindTexture() {},
+    texImage2D(...args) { calls.push(['allocate', args[3], args[4]]); },
+    texSubImage2D(...args) { calls.push(['upload', args[3], args[5]]); }
+  };
+  const { table } = createTargets(gl, { texture: () => ({}) });
+  table(1, 0, 8).upload(Float32Array.from({ length: 24 }, (_, i) => i + 1), 22, [1, 3], true);
+  assert.deepEqual(calls, [['allocate', 1, 6], ['upload', 1, 1], ['upload', 3, 1]]);
+});
+
 test('zero-opacity splats do not change the depth buckets or draw order', async () => {
   const { createDepthSorter } = await import('../src/webgl/view.mjs');
   const sort = createDepthSorter();
@@ -131,4 +144,44 @@ test('zero-opacity splats do not change the depth buckets or draw order', async 
   assert.deepEqual([...compact], [0, 2]);
   data[3] = data[35] = 0;
   assert.equal(sort(world, view, 0, undefined, undefined, undefined, undefined, undefined, undefined, data).length, 0);
+});
+
+test('rows reported as changed bring moved splats back into the culled view', async () => {
+  const { createDepthSorter } = await import('../src/webgl/view.mjs');
+  const sort = createDepthSorter();
+  const view = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  const projection = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -1, 0]);
+  const data = new Float32Array(1024 * 16);
+  for (let i = 0; i < 1024; i++) data.set([0, 0, -5, 1], i * 16);
+  const world = { count: 1024, data };
+  const draw = changedRows => [...sort(world, view, 0, undefined, undefined, undefined, undefined, undefined, undefined, undefined, projection, 1, changedRows)];
+  data.set([1000, 0, -5], 300 * 16);
+  assert.equal(draw(undefined).includes(300), false);
+  data.set([0, 0, -5], 300 * 16);
+  assert.equal(draw([0]).includes(300), true);
+});
+
+test('opted-in back-face culling drops only splats facing away from the eye', async () => {
+  const { createDepthSorter } = await import('../src/webgl/view.mjs');
+  const sort = createDepthSorter();
+  const view = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  const projection = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -1, 0]);
+  const data = new Float32Array(2 * 16);
+  data.set([0, 0, -5, 1, 0.01, 0, 0, 0, 0.01, 0, 0.01], 0);
+  data.set([0, 0, -5.6, 1, 0.01, 0, 0, 0, 0.01, 0, 0.01], 16);
+  const world = { count: 2, data, renderMetadata: { normals: new Float32Array([0, 0, 1, 0, 0, -1]) } };
+  const draw = cull => [...sort(world, view, 0, undefined, undefined, undefined, undefined, undefined, [0, 0, 0], undefined, projection, 1, undefined, undefined, cull)];
+  assert.deepEqual(draw(false).sort(), [0, 1]);
+  assert.deepEqual(draw(true), [0]);
+});
+
+test('splat shaders expose page-fade uniforms and complementary Bayer discard', async () => {
+  const { splatShaderSources } = await import('../src/webgl/shaders.mjs');
+  const { vertex, fragment } = splatShaderSources(null, null, { instances: true });
+  assert.match(vertex, /uniform highp sampler2D u_pageFade;/);
+  assert.match(vertex, /uniform float u_hasPageFade;/);
+  assert.match(vertex, /flat out float v_pageFade;/);
+  assert.match(vertex, /u_hasPageFade > 0\.5 && a_instance == 0/);
+  assert.match(fragment, /flat in float v_pageFade;/);
+  assert.match(fragment, /v_pageFade > 0\.0 \? b >= v_pageFade : b < -v_pageFade/);
 });
