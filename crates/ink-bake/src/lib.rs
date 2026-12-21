@@ -55,10 +55,53 @@ impl Default for BakeScratch {
     }
 }
 
+struct PartitionScratch {
+    splat_dense: Vec<i32>,
+    tile_to_dense: Vec<i32>,
+    pop_tiles: Vec<u32>,
+    tile_counts: Vec<u32>,
+    tile_offsets: Vec<u32>,
+    tile_cursor: Vec<u32>,
+    part_data: Vec<f32>,
+    part_normals: Vec<f32>,
+    part_owners: Vec<u32>,
+    owner_map: Vec<i32>,
+    owner_touched: Vec<u32>,
+    owner_ids: Vec<u32>,
+    tile_meta: Vec<u32>,
+    lod_records: Vec<post::LevelRecord>,
+    tile_lod_counts: Vec<u32>,
+    tile_owner_spans: Vec<(u32, u32)>,
+}
+
+impl PartitionScratch {
+    const fn new() -> Self {
+        Self {
+            splat_dense: Vec::new(),
+            tile_to_dense: Vec::new(),
+            pop_tiles: Vec::new(),
+            tile_counts: Vec::new(),
+            tile_offsets: Vec::new(),
+            tile_cursor: Vec::new(),
+            part_data: Vec::new(),
+            part_normals: Vec::new(),
+            part_owners: Vec::new(),
+            owner_map: Vec::new(),
+            owner_touched: Vec::new(),
+            owner_ids: Vec::new(),
+            tile_meta: Vec::new(),
+            lod_records: Vec::new(),
+            tile_lod_counts: Vec::new(),
+            tile_owner_spans: Vec::new(),
+        }
+    }
+}
+
 struct EngineState {
     arena: Arena,
     bake: BakeScratch,
     scratch: PostScratch,
+    part: PartitionScratch,
     level_meta: Vec<u32>,
     scene: Option<Scene>,
     noise: Option<BuilderNoise>,
@@ -70,6 +113,7 @@ impl EngineState {
             arena: Arena::new(),
             bake: BakeScratch::new(),
             scratch: PostScratch::new(),
+            part: PartitionScratch::new(),
             level_meta: Vec::new(),
             scene: None,
             noise: None,
@@ -132,7 +176,6 @@ pub extern "C" fn load_scene(ptr: *const u8, len: usize) -> u32 {
         return 0;
     }
     with_state(|state| {
-        state.arena.set_scene(bytes);
         if let Some(parsed) = Scene::parse(bytes) {
             let seed = parsed.seed;
             let reuse_noise = state.scene.as_ref().is_some_and(|s| s.seed == seed) && state.noise.is_some();
@@ -281,13 +324,16 @@ pub fn bake_window(
                 }
             }
             let res = p.res;
-            let tout = res * 0.7;
-            let tin = res * 0.7 + p.k * 0.4;
+            let bump = p.bump_amp;
+            let reach = p.reach;
+            let is_whole = (p.flags & schema::FLAG_WHOLE) != 0;
+            let tout = res * 0.7 + bump + reach;
+            let tin = res * 0.7 + bump + p.k * 0.4 + reach;
             let half_res = res * 0.5;
-            let sample_res = res;
+            let sample_res = if bump > 0.0 { res * 0.8 } else { res };
 
             let pull_pad = res * 0.7 + 0.1;
-            scene.sample_prim(p, sample_res, box_window, &mut |mut x, mut y, mut z| {
+            scene.sample_prim(p, noise, sample_res, box_window, &mut |mut x, mut y, mut z| {
                 if !check_x(x, z) {
                     return;
                 }
@@ -298,7 +344,82 @@ pub fn bake_window(
                 {
                     return;
                 }
-                let mut hit = grid.field(scene, x, y, z);
+                if is_whole {
+                    let e = 0.012f32;
+                    let mut d = scene.eval_prim(p, noise, x, y, z);
+                    let mut nx = 0.0f32;
+                    let mut ny = 1.0f32;
+                    let mut nz = 0.0f32;
+                    for _ in 0..6 {
+                        nx = scene.eval_prim(p, noise, x + e, y, z) - d;
+                        ny = scene.eval_prim(p, noise, x, y + e, z) - d;
+                        nz = scene.eval_prim(p, noise, x, y, z + e) - d;
+                        let l = (nx * nx + ny * ny + nz * nz).sqrt();
+                        let inv = if l == 0.0 { 1.0 } else { 1.0 / l };
+                        nx *= inv;
+                        ny *= inv;
+                        nz *= inv;
+                        if d.abs() < 0.004 {
+                            break;
+                        }
+                        let st = d / (l / e).max(0.6);
+                        x -= nx * st;
+                        y -= ny * st;
+                        z -= nz * st;
+                        d = scene.eval_prim(p, noise, x, y, z);
+                    }
+                    if d.abs() > half_res {
+                        return;
+                    }
+                    let eff_mat_id = if p.opcode == schema::OP_CUT {
+                        scene.cut_material_at(p, noise, x, y, z)
+                    } else {
+                        p.mat_id
+                    };
+                    let Some(eff_mat) = scene.material(eff_mat_id) else {
+                        return;
+                    };
+                    if eff_mat.ramp_len == 0 || eff_mat.is_skip() {
+                        return;
+                    }
+                    let has_mt = (p.flags & schema::FLAG_HAS_MAX_THICKNESS) != 0;
+                    shade_and_pack(
+                        scene,
+                        grid,
+                        noise,
+                        eff_mat,
+                        res,
+                        p.max_thickness,
+                        has_mt,
+                        effective_sun_k,
+                        x, y, z, nx, ny, nz,
+                        p.owner_id,
+                        &mut state.out_data,
+                        &mut state.out_normals,
+                        &mut state.out_owners,
+                    );
+                    state.claims.dabs.add(x, y, z, nx, ny, nz, res);
+                    return;
+                }
+                if reach > 0.0 {
+                    let e = 0.006f32;
+                    for _ in 0..8 {
+                        let d0 = scene.eval_prim(p, noise, x, y, z);
+                        if d0.abs() < 0.002 {
+                            break;
+                        }
+                        let gx = scene.eval_prim(p, noise, x + e, y, z) - d0;
+                        let gy = scene.eval_prim(p, noise, x, y + e, z) - d0;
+                        let gz = scene.eval_prim(p, noise, x, y, z + e) - d0;
+                        let gl = (gx * gx + gy * gy + gz * gz).sqrt();
+                        let inv = if gl == 0.0 { 1.0 } else { 1.0 / gl };
+                        let st = d0 / (gl / e).max(0.6);
+                        x -= gx * inv * st;
+                        y -= gy * inv * st;
+                        z -= gz * inv * st;
+                    }
+                }
+                let mut hit = grid.field(scene, noise, x, y, z);
                 if hit.d > tout || hit.d < -tin {
                     return;
                 }
@@ -306,17 +427,17 @@ pub fn bake_window(
                     if hit.d.abs() <= 0.004 {
                         break;
                     }
-                    let (g, gm) = grid.grad(scene, x, y, z, &hit, 0.012);
+                    let (g, gm) = grid.grad(scene, noise, x, y, z, &hit, 0.012);
                     let st = hit.d / gm;
                     x -= g[0] * st;
                     y -= g[1] * st;
                     z -= g[2] * st;
-                    hit = grid.field(scene, x, y, z);
+                    hit = grid.field(scene, noise, x, y, z);
                 }
                 if hit.d.abs() > half_res || hit.d.abs() >= surface_eps {
                     return;
                 }
-                let (n, _) = grid.grad(scene, x, y, z, &hit, 0.012);
+                let (n, _) = grid.grad(scene, noise, x, y, z, &hit, 0.012);
                 let nx = n[0];
                 let ny = n[1];
                 let nz = n[2];
@@ -335,7 +456,7 @@ pub fn bake_window(
                 };
                 let source = &scene.prims[source_idx];
                 let eff_mat_id = if source.opcode == schema::OP_CUT {
-                    scene.cut_material_at(source, x, y, z)
+                    scene.cut_material_at(source, noise, x, y, z)
                 } else {
                     source.mat_id
                 };
@@ -359,16 +480,16 @@ pub fn bake_window(
                         let ci = cand_u32 as usize;
                         let cg = &state.layer_grids[ci];
                         if ci == current {
-                            if cg.field_dist(scene, px, py, pz) < -half_probe {
+                            if cg.field_dist(scene, noise, px, py, pz) < -half_probe {
                                 return;
                             }
                             continue;
                         }
-                        let other = cg.field_dist(scene, x, y, z);
+                        let other = cg.field_dist(scene, noise, x, y, z);
                         if other < -touch {
                             return;
                         }
-                        if other < half_probe && cg.field_dist(scene, px, py, pz) < -half_probe {
+                        if other < half_probe && cg.field_dist(scene, noise, px, py, pz) < -half_probe {
                             return;
                         }
                     }
@@ -401,7 +522,6 @@ pub fn bake_window(
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub extern "C" fn bake_tile(
-    _seed: u32,
     window_mode: u32,
     kx0: f32,
     kz0: f32,
@@ -471,6 +591,277 @@ pub extern "C" fn post_process(
 #[no_mangle]
 pub extern "C" fn post_level_meta_ptr() -> *const u32 {
     with_state(|state| state.level_meta.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn part_tile_meta_ptr() -> *const u32 {
+    with_state(|state| state.part.tile_meta.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn part_owner_ids_ptr() -> *const u32 {
+    with_state(|state| state.part.owner_ids.as_ptr())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn partition_baked_tiles(
+    lb_x0: f32,
+    lb_y0: f32,
+    lb_z0: f32,
+    lb_x1: f32,
+    lb_y1: f32,
+    lb_z1: f32,
+    gx0: f32,
+    gy0: f32,
+    gz0: f32,
+    cols: u32,
+    rows: u32,
+    layers: u32,
+    tile_size: f32,
+    height_band: f32,
+    sky_id: u32,
+    filter_mode: u32,
+    f_c0: u32,
+    f_c1: u32,
+    f_r0: u32,
+    f_r1: u32,
+    f_l0: u32,
+    f_l1: u32,
+    coarse_levels: u32,
+) -> u32 {
+    with_state(|state| {
+        let n = state.bake.out_owners.len();
+        state.part.tile_meta.clear();
+        state.part.owner_ids.clear();
+        state.arena.reset_out();
+        if n == 0 {
+            return 0;
+        }
+
+        let max_tile_slots = (sky_id as usize).saturating_add(1);
+        if state.part.tile_to_dense.len() < max_tile_slots {
+            state.part.tile_to_dense.resize(max_tile_slots, -1);
+        }
+        if state.part.splat_dense.len() < n {
+            state.part.splat_dense.resize(n, -1);
+        }
+        state.part.pop_tiles.clear();
+        state.part.tile_counts.clear();
+
+        let inv_tile = 1.0 / tile_size;
+        let inv_band = 1.0 / height_band;
+        let cols_i = cols as i32;
+        let rows_i = rows as i32;
+        let layers_i = layers as i32;
+        let src_data = &state.bake.out_data;
+        let src_normals = &state.bake.out_normals;
+        let src_owners = &state.bake.out_owners;
+        let stride = schema::SPLAT_STRIDE;
+        let n_stride = schema::NORMAL_STRIDE;
+
+        for i in 0..n {
+            let off = i * stride;
+            let x = src_data[off];
+            let y = src_data[off + 1];
+            let z = src_data[off + 2];
+            let t = if x < lb_x0 || x >= lb_x1 || z < lb_z0 || z >= lb_z1 || y < lb_y0 || y >= lb_y1 {
+                sky_id
+            } else {
+                let c = ((x - gx0) * inv_tile).floor() as i32;
+                let r = ((z - gz0) * inv_tile).floor() as i32;
+                let l = ((y - gy0) * inv_band).floor() as i32;
+                if c < 0 || c >= cols_i || r < 0 || r >= rows_i || l < 0 || l >= layers_i {
+                    sky_id
+                } else {
+                    ((l as u32) * rows + (r as u32)) * cols + (c as u32)
+                }
+            };
+
+            let accepted = match filter_mode {
+                0 => true,
+                1 => t == f_c0,
+                2 => {
+                    if t == sky_id {
+                        false
+                    } else {
+                        let c = t % cols;
+                        let r = (t / cols) % rows;
+                        let l = t / (cols * rows);
+                        c >= f_c0 && c <= f_c1 && r >= f_r0 && r <= f_r1 && l >= f_l0 && l <= f_l1
+                    }
+                }
+                _ => false,
+            };
+            if !accepted {
+                state.part.splat_dense[i] = -1;
+                continue;
+            }
+            let slot = t as usize;
+            let mut dense = state.part.tile_to_dense[slot];
+            if dense < 0 {
+                dense = state.part.pop_tiles.len() as i32;
+                state.part.tile_to_dense[slot] = dense;
+                state.part.pop_tiles.push(t);
+                state.part.tile_counts.push(0);
+            }
+            state.part.tile_counts[dense as usize] += 1;
+            state.part.splat_dense[i] = dense;
+        }
+
+        for &t in &state.part.pop_tiles {
+            state.part.tile_to_dense[t as usize] = -1;
+        }
+
+        let pop_count = state.part.pop_tiles.len();
+        if pop_count == 0 {
+            return 0;
+        }
+
+        if state.part.tile_offsets.len() < pop_count + 1 {
+            state.part.tile_offsets.resize(pop_count + 1, 0);
+        }
+        if state.part.tile_cursor.len() < pop_count {
+            state.part.tile_cursor.resize(pop_count, 0);
+        }
+        let mut total = 0u32;
+        for d in 0..pop_count {
+            state.part.tile_offsets[d] = total;
+            state.part.tile_cursor[d] = total;
+            total += state.part.tile_counts[d];
+        }
+        state.part.tile_offsets[pop_count] = total;
+        let total_usize = total as usize;
+
+        let need_data = total_usize * stride;
+        let need_normals = total_usize * n_stride;
+        if state.part.part_data.len() < need_data {
+            state.part.part_data.resize(need_data, 0.0);
+        }
+        if state.part.part_normals.len() < need_normals {
+            state.part.part_normals.resize(need_normals, 0.0);
+        }
+        if state.part.part_owners.len() < total_usize {
+            state.part.part_owners.resize(total_usize, 0);
+        }
+
+        for i in 0..n {
+            let dense = state.part.splat_dense[i];
+            if dense < 0 {
+                continue;
+            }
+            let d = dense as usize;
+            let to = state.part.tile_cursor[d] as usize;
+            state.part.tile_cursor[d] = (to + 1) as u32;
+            let src_d = i * stride;
+            let dst_d = to * stride;
+            state.part.part_data[dst_d..dst_d + stride].copy_from_slice(&src_data[src_d..src_d + stride]);
+            let src_n = i * n_stride;
+            let dst_n = to * n_stride;
+            state.part.part_normals[dst_n..dst_n + n_stride].copy_from_slice(&src_normals[src_n..src_n + n_stride]);
+            state.part.part_owners[to] = src_owners[i];
+        }
+
+        state.part.lod_records.clear();
+        state.part.tile_lod_counts.clear();
+        state.part.tile_owner_spans.clear();
+        let gen_lods = coarse_levels != 0;
+
+        for d in 0..pop_count {
+            let t = state.part.pop_tiles[d];
+            let start = state.part.tile_offsets[d] as usize;
+            let count = state.part.tile_counts[d] as usize;
+            let owners_slice = &mut state.part.part_owners[start..start + count];
+
+            let owner_off = state.part.owner_ids.len() as u32;
+            state.part.owner_ids.push(0);
+            state.part.owner_touched.clear();
+            for o in owners_slice.iter_mut() {
+                let g = *o;
+                if g == 0 {
+                    continue;
+                }
+                let gi = g as usize;
+                if gi >= state.part.owner_map.len() {
+                    state.part.owner_map.resize(gi + 1, -1);
+                }
+                let mut local = state.part.owner_map[gi];
+                if local < 0 {
+                    local = (state.part.owner_ids.len() as u32 - owner_off) as i32;
+                    state.part.owner_map[gi] = local;
+                    state.part.owner_touched.push(g);
+                    state.part.owner_ids.push(g);
+                }
+                *o = local as u32;
+            }
+            for &g in &state.part.owner_touched {
+                state.part.owner_map[g as usize] = -1;
+            }
+            let owner_len = state.part.owner_ids.len() as u32 - owner_off;
+            state.part.tile_owner_spans.push((owner_off, owner_len));
+
+            let data_slice = &mut state.part.part_data[start * stride..(start + count) * stride];
+            let normals_slice = &mut state.part.part_normals[start * n_stride..(start + count) * n_stride];
+            let owners_slice = &mut state.part.part_owners[start..start + count];
+
+            post::order_spatially(data_slice, normals_slice, owners_slice, count, &mut state.scratch);
+
+            let mut lod_count = 0u32;
+            if gen_lods && t != sky_id {
+                for (&voxel, &voxel_f64) in schema::LOD_VOXELS.iter().zip(schema::LOD_VOXELS_F64.iter()) {
+                    if let Some(rec) = post::coarsen(
+                        data_slice,
+                        normals_slice,
+                        owners_slice,
+                        count,
+                        voxel,
+                        voxel_f64,
+                        &mut state.arena,
+                        &mut state.scratch,
+                    ) {
+                        state.part.lod_records.push(rec);
+                        lod_count += 1;
+                    }
+                }
+            }
+            state.part.tile_lod_counts.push(lod_count);
+        }
+
+        let base_data_ptr = state.part.part_data.as_ptr();
+        let base_normals_ptr = state.part.part_normals.as_ptr();
+        let base_owners_ptr = state.part.part_owners.as_ptr();
+        let lod_base = state.arena.out_base_ptr();
+        let mut lod_cursor = 0usize;
+
+        for d in 0..pop_count {
+            let t = state.part.pop_tiles[d];
+            let start = state.part.tile_offsets[d] as usize;
+            let count = state.part.tile_counts[d];
+            let (owner_off, owner_len) = state.part.tile_owner_spans[d];
+            let lod_count = state.part.tile_lod_counts[d];
+            unsafe {
+                state.part.tile_meta.push(t);
+                state.part.tile_meta.push(count);
+                state.part.tile_meta.push(base_data_ptr.add(start * stride) as usize as u32);
+                state.part.tile_meta.push(base_normals_ptr.add(start * n_stride) as usize as u32);
+                state.part.tile_meta.push(base_owners_ptr.add(start) as usize as u32);
+                state.part.tile_meta.push(owner_off);
+                state.part.tile_meta.push(owner_len);
+                state.part.tile_meta.push(lod_count);
+                for _ in 0..lod_count {
+                    let rec = &state.part.lod_records[lod_cursor];
+                    lod_cursor += 1;
+                    state.part.tile_meta.push(rec.voxel_bits);
+                    state.part.tile_meta.push(rec.count as u32);
+                    state.part.tile_meta.push(lod_base.add(rec.data_off) as usize as u32);
+                    state.part.tile_meta.push(lod_base.add(rec.normals_off) as usize as u32);
+                    state.part.tile_meta.push(lod_base.add(rec.owners_off) as usize as u32);
+                }
+            }
+        }
+
+        pop_count as u32
+    })
 }
 
 #[no_mangle]

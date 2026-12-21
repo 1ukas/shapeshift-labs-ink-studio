@@ -48,6 +48,13 @@ const EXPORTS =
 const prebuiltNode = path.join(__dirname, 'dist', 'ink-studio.node.cjs');
 const playbackSource = path.join(__dirname, 'src', 'scene-replay.js');
 const playbackExports = 'mountSceneReplay, sampleReplayFrame, validateSceneReplay';
+const workerKit = new Set(['k0-math.js', 'k0-ownership.js', 'k1-stage.js', 'k3-shapes.js', 'k7-particles.js']);
+const workerFiles = () =>
+  files().filter(file =>
+    !['story-document.js', 'story-analysis.js', 'story-inventory.js'].includes(path.basename(file)) &&
+    (path.dirname(file) !== KIT_DIR || workerKit.has(path.basename(file)))
+  );
+const workerExports = 'makeBuilder, makeSculpt, KIT, BAKE_SCHEMA, BakeIR';
 
 function bundle({ format = 'script', profile = 'development' } = {}) {
   if (!['script', 'module', 'commonjs'].includes(format)) throw Error('Ink bundle format must be script, module or commonjs');
@@ -57,7 +64,13 @@ function bundle({ format = 'script', profile = 'development' } = {}) {
     if (format === 'commonjs') return source + '\nmodule.exports = { ' + playbackExports + ' };\n';
     return 'const InkScenePlayer = (() => {\n' + source + '\nreturn { ' + playbackExports + ' };\n})();\n';
   }
-  if (profile !== 'development' && profile !== 'bake') throw Error('Ink bundle profile must be development, bake or playback');
+  if (profile === 'worker') {
+    const sources = workerFiles().map(read).join('\n');
+    if (format === 'module') return sources + '\nexport { ' + workerExports + ' };\n';
+    if (format === 'commonjs') return sources + '\nmodule.exports = { ' + workerExports + ' };\n';
+    return sources;
+  }
+  if (profile !== 'development' && profile !== 'bake') throw Error('Ink bundle profile must be development, bake, worker or playback');
   const inputs = files();
   const sources = (profile === 'bake' ? inputs.filter(file => !['story-document.js', 'story-analysis.js', 'story-inventory.js'].includes(path.basename(file)) &&
     (path.dirname(file) !== KIT_DIR || bakeKit.has(path.basename(file)))) : inputs)

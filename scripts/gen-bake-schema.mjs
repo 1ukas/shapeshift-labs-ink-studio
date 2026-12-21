@@ -47,6 +47,7 @@ function renderRust(schema) {
     `pub const SPLAT_STRIDE: usize = ${schema.splatStride};`,
     `pub const NORMAL_STRIDE: usize = ${schema.normalStride};`,
     `pub const LOD_VOXELS: [f32; ${schema.lodVoxels.length}] = [${schema.lodVoxels.map(formatRsFloat).join(', ')}];`,
+    `pub const LOD_VOXELS_F64: [f64; ${schema.lodVoxels.length}] = [${schema.lodVoxels.map(formatRsFloat).join(', ')}];`,
     `pub const HEADER_STRIDE: usize = ${schema.headerStride};`,
     `pub const LAYER_STRIDE: usize = ${schema.layerStride};`,
     `pub const PRIM_META_STRIDE: usize = ${schema.primMetaStride};`,

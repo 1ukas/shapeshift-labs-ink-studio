@@ -41,15 +41,6 @@ const BakeIR = (() => {
     return Math.fround(r + step);
   }
 
-  function hashString(str) {
-    if (!str) return 0;
-    let h = 0x811c9dc5;
-    for (let i = 0; i < str.length; i++) {
-      h = Math.imul(h ^ str.charCodeAt(i), 0x01000193);
-    }
-    return h >>> 0;
-  }
-
   function align8(n) {
     return (n + 7) & ~7;
   }
@@ -459,7 +450,11 @@ const BakeIR = (() => {
           aabb ? aabb[2] : bc[2] - br,
           aabb ? aabb[3] : bc[0] + br,
           aabb ? aabb[4] : bc[1] + br,
-          aabb ? aabb[5] : bc[2] + br
+          aabb ? aabb[5] : bc[2] + br,
+          ch.bump ? ch.bump[0] : 0,
+          ch.bump ? ch.bump[1] : 0,
+          ch.bumpPhase !== undefined ? ch.bumpPhase : (ch.g || 0),
+          ch.reach || 0
         );
         const lenPos = extra.length;
         extra.push(0);
@@ -549,6 +544,11 @@ const BakeIR = (() => {
           patternKind = PAT.SAND;
           pushRamp(mir.shadow);
           pushRamp(mir.sand);
+        } else if (mir.kind === 'cracked') {
+          patternKind = PAT.CRACKED;
+          materialFloats.push(mir.scale, mir.width);
+          pushRamp(mir.crack);
+          pushRamp(mir.base);
         }
       }
       const patternLen = materialFloats.length - patternOffset;
@@ -628,8 +628,9 @@ const BakeIR = (() => {
         p.maxThickness !== undefined ? p.maxThickness : 0,
         p.bump ? p.bump[0] : 0,
         p.bump ? p.bump[1] : 0,
-        p.bumpPhase !== undefined ? p.bumpPhase : 0,
-        ax0, ay0, az0, ax1, ay1, az1
+        p.bumpPhase !== undefined ? p.bumpPhase : (p.g || 0),
+        ax0, ay0, az0, ax1, ay1, az1,
+        p.reach || 0
       );
       primCount++;
     }

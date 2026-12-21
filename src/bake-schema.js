@@ -7,7 +7,7 @@ const BAKE_SCHEMA = Object.freeze({
   headerStride: 20,
   layerStride: 4,
   primMetaStride: 8,
-  primFloatStride: 16,
+  primFloatStride: 17,
   maskPolyStride: 8,
   materialStride: 8,
   configHeaderStride: 12,
@@ -18,7 +18,6 @@ const BAKE_SCHEMA = Object.freeze({
     TUBE: 4,
     TORUS: 5,
     EXTRUDE: 6,
-    POINTED_ARCH: 7,
     VAULT: 8,
     HEIGHTFIELD: 9,
     VAULT_DOME: 10,
@@ -31,7 +30,8 @@ const BAKE_SCHEMA = Object.freeze({
     BRICK: 2,
     WALL: 3,
     MEADOW: 4,
-    SAND: 5
+    SAND: 5,
+    CRACKED: 6
   }),
   primFlags: Object.freeze({
     NEG: 1,

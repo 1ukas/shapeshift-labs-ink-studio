@@ -1,27 +1,27 @@
 // KIT: the lab's shared modules. Everything hangs off one name so nothing here can collide with the game's own code.
 // k0-math: vectors, 3x3 matrices, easing, keyed values, springs.
 const KIT = {};
-KIT.flowMap = FlowMap;
-KIT.pixelLighting = PixelLighting;
-KIT.material = MaterialControls;
-KIT.pbr = PbrMaterials;
-KIT.sceneMeshes = SceneMeshes;
-KIT.protectedLOD = ProtectedLOD;
-KIT.artStability = ArtStability;
-KIT.detailBudgets = DetailBudgets;
-KIT.passQuality = PassQuality;
-KIT.jointPriority = JointPriority;
-KIT.renderContract = RenderContract;
-KIT.colorClusters = ColorClusters;
-KIT.shotCorrections = ShotCorrections;
-KIT.boundaryCels = BoundaryCels;
-KIT.livePixelBoundaries = LivePixelBoundaries;
-KIT.shadowArt = ShadowArt;
-KIT.shotLighting = ShotLighting;
-KIT.splatFrames = SplatFrames;
-KIT.splatRelighting = SplatRelighting;
-KIT.areaLights = AreaLights;
-KIT.lightCookies = LightCookies;
+if (typeof FlowMap !== 'undefined') KIT.flowMap = FlowMap;
+if (typeof PixelLighting !== 'undefined') KIT.pixelLighting = PixelLighting;
+if (typeof MaterialControls !== 'undefined') KIT.material = MaterialControls;
+if (typeof PbrMaterials !== 'undefined') KIT.pbr = PbrMaterials;
+if (typeof SceneMeshes !== 'undefined') KIT.sceneMeshes = SceneMeshes;
+if (typeof ProtectedLOD !== 'undefined') KIT.protectedLOD = ProtectedLOD;
+if (typeof ArtStability !== 'undefined') KIT.artStability = ArtStability;
+if (typeof DetailBudgets !== 'undefined') KIT.detailBudgets = DetailBudgets;
+if (typeof PassQuality !== 'undefined') KIT.passQuality = PassQuality;
+if (typeof JointPriority !== 'undefined') KIT.jointPriority = JointPriority;
+if (typeof RenderContract !== 'undefined') KIT.renderContract = RenderContract;
+if (typeof ColorClusters !== 'undefined') KIT.colorClusters = ColorClusters;
+if (typeof ShotCorrections !== 'undefined') KIT.shotCorrections = ShotCorrections;
+if (typeof BoundaryCels !== 'undefined') KIT.boundaryCels = BoundaryCels;
+if (typeof LivePixelBoundaries !== 'undefined') KIT.livePixelBoundaries = LivePixelBoundaries;
+if (typeof ShadowArt !== 'undefined') KIT.shadowArt = ShadowArt;
+if (typeof ShotLighting !== 'undefined') KIT.shotLighting = ShotLighting;
+if (typeof SplatFrames !== 'undefined') KIT.splatFrames = SplatFrames;
+if (typeof SplatRelighting !== 'undefined') KIT.splatRelighting = SplatRelighting;
+if (typeof AreaLights !== 'undefined') KIT.areaLights = AreaLights;
+if (typeof LightCookies !== 'undefined') KIT.lightCookies = LightCookies;
 (function (K) {
   const V = (K.V = {
     add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],

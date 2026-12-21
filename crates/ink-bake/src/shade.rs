@@ -290,6 +290,19 @@ pub fn select_ramp(scene: &Scene, mat: &Material, x: f32, y: f32, z: f32) -> (us
                 }
             }
         }
+        schema::PAT_CRACKED if mat.pattern_len >= 4 => {
+            let scale = mf[p];
+            let width = mf[p + 1];
+            let crack_len = mf[p + 2] as usize;
+            let crack_off = p + 3;
+            let base_len = mf[crack_off + crack_len] as usize;
+            let base_off = crack_off + crack_len + 1;
+            if (kit_noise3(x * scale, y * scale, z * scale) - 0.5).abs() < width {
+                (crack_off, crack_len)
+            } else {
+                (base_off, base_len)
+            }
+        }
         _ => (mat.ramp_off, mat.ramp_len),
     }
 }
@@ -328,7 +341,7 @@ pub fn shade_and_pack(
         let mut w = 1.0f32;
         for j in 1..=3 {
             let h = AO_R * j as f32;
-            let d = grid.field_dist(scene, x + nx * h, y + ny * h, z + nz * h);
+            let d = grid.field_dist(scene, noise, x + nx * h, y + ny * h, z + nz * h);
             occ += (h - d).max(0.0) * w / h;
             w *= 0.6;
         }

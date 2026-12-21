@@ -11,7 +11,6 @@ const NORMAL_STRIDE: usize = schema::NORMAL_STRIDE;
 const OWNER_HASH_PRIME: u32 = 2_654_435_761;
 const MIN_FOOTPRINT: f64 = 1e-12;
 const MAX_ALPHA: f64 = 0.99;
-const LOD_VOXELS_F64: [f64; schema::LOD_VOXELS.len()] = [0.1, 0.2, 0.4, 0.8, 1.2];
 
 pub struct LevelRecord {
     pub voxel_bits: u32,
@@ -419,6 +418,32 @@ pub fn coarsen(
     })
 }
 
+pub fn post_process_records(
+    data: &mut [f32],
+    normals: &mut [f32],
+    owners: &mut [u32],
+    count: usize,
+    generate_lods: bool,
+    arena: &mut Arena,
+    scratch: &mut PostScratch,
+) -> Vec<LevelRecord> {
+    arena.reset_out();
+    let mut records = Vec::new();
+    if count == 0 {
+        return records;
+    }
+    order_spatially(data, normals, owners, count, scratch);
+    if !generate_lods {
+        return records;
+    }
+    for (&voxel, &voxel_f64) in schema::LOD_VOXELS.iter().zip(schema::LOD_VOXELS_F64.iter()) {
+        if let Some(rec) = coarsen(data, normals, owners, count, voxel, voxel_f64, arena, scratch) {
+            records.push(rec);
+        }
+    }
+    records
+}
+
 pub fn post_process(
     data: &mut [f32],
     normals: &mut [f32],
@@ -429,26 +454,12 @@ pub fn post_process(
     scratch: &mut PostScratch,
     out_meta: &mut Vec<u32>,
 ) -> u32 {
-    arena.reset_out();
     out_meta.clear();
-    if count == 0 {
-        return 0;
-    }
-    order_spatially(data, normals, owners, count, scratch);
-    if !generate_lods {
-        return 0;
-    }
-    let mut records = [const { None }; schema::LOD_VOXELS.len()];
-    let mut produced = 0u32;
-    for (i, (&voxel, &voxel_f64)) in schema::LOD_VOXELS.iter().zip(LOD_VOXELS_F64.iter()).enumerate() {
-        if let Some(rec) = coarsen(data, normals, owners, count, voxel, voxel_f64, arena, scratch) {
-            records[i] = Some(rec);
-            produced += 1;
-        }
-    }
+    let records = post_process_records(data, normals, owners, count, generate_lods, arena, scratch);
+    let produced = records.len() as u32;
     let base = arena.out_base_ptr();
-    out_meta.reserve(produced as usize * 5);
-    for rec in records.into_iter().flatten() {
+    out_meta.reserve(records.len() * 5);
+    for rec in records {
         unsafe {
             out_meta.push(rec.voxel_bits);
             out_meta.push(rec.count as u32);

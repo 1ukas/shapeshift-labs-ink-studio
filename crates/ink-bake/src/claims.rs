@@ -7,6 +7,7 @@ const DAB_STRIDE: usize = 7;
 const INITIAL_DAB_CAPACITY: usize = 1024;
 const MIN_HASH_BITS: u32 = 4;
 const MAX_HASH_BITS: u32 = 24;
+const MAX_GRID_CELLS: i64 = 262_144;
 
 #[inline]
 fn cell_hash(ix: i32, iy: i32, iz: i32) -> usize {
@@ -26,6 +27,7 @@ pub struct DabTable {
     data: Vec<f32>,
     next: Vec<i32>,
     count: usize,
+    max_reach: f32,
 }
 
 impl DabTable {
@@ -41,6 +43,7 @@ impl DabTable {
             data: Vec::new(),
             next: Vec::new(),
             count: 0,
+            max_reach: 0.0,
         }
     }
 
@@ -62,6 +65,7 @@ impl DabTable {
             self.next.resize(INITIAL_DAB_CAPACITY, -1);
         }
         self.count = 0;
+        self.max_reach = 0.0;
     }
 
     fn grow_pool(&mut self) {
@@ -164,6 +168,9 @@ impl DabTable {
         self.count += 1;
         let off = idx * DAB_STRIDE;
         let reach = schema::CLAIM_DAB_REACH_FACTOR * spacing;
+        if reach > self.max_reach {
+            self.max_reach = reach;
+        }
         self.data[off] = x;
         self.data[off + 1] = y;
         self.data[off + 2] = z;
@@ -204,20 +211,34 @@ impl DabTable {
         if self.count == 0 {
             return false;
         }
-        let ci = (x * INV_DAB_CELL).floor() as i32;
-        let cj = (y * INV_DAB_CELL).floor() as i32;
-        let ck = (z * INV_DAB_CELL).floor() as i32;
+        let fx_raw = x * INV_DAB_CELL;
+        let fy_raw = y * INV_DAB_CELL;
+        let fz_raw = z * INV_DAB_CELL;
+        let ci = fx_raw.floor() as i32;
+        let cj = fy_raw.floor() as i32;
+        let ck = fz_raw.floor() as i32;
 
         let center = self.find_head(ci, cj, ck);
         if center != -1 && self.check_bucket(center, x, y, z, nx, ny, nz) {
             return true;
         }
 
-        for a in -1..=1 {
+        let pad = ((self.max_reach + TWO_TOUCH) * INV_DAB_CELL).min(1.0);
+        let fx = fx_raw - ci as f32;
+        let fy = fy_raw - cj as f32;
+        let fz = fz_raw - ck as f32;
+        let a0 = if fx < pad { -1 } else { 0 };
+        let a1 = if fx > 1.0 - pad { 1 } else { 0 };
+        let b0 = if fy < pad { -1 } else { 0 };
+        let b1 = if fy > 1.0 - pad { 1 } else { 0 };
+        let c0 = if fz < pad { -1 } else { 0 };
+        let c1 = if fz > 1.0 - pad { 1 } else { 0 };
+
+        for a in a0..=a1 {
             let ix = ci + a;
-            for b in -1..=1 {
+            for b in b0..=b1 {
                 let iy = cj + b;
-                for c in -1..=1 {
+                for c in c0..=c1 {
                     if a == 0 && b == 0 && c == 0 {
                         continue;
                     }
@@ -414,7 +435,19 @@ impl LayerGrid {
         let sz_x = (max_x * INV_CELL).floor() as i32 - grid_lo_x + 1;
         let sz_y = (max_y * INV_CELL).floor() as i32 - grid_lo_y + 1;
         let sz_z = (max_z * INV_CELL).floor() as i32 - grid_lo_z + 1;
-        let total_cells = (sz_x as usize) * (sz_y as usize) * (sz_z as usize);
+        let total_cells_i64 = (sz_x as i64)
+            .saturating_mul(sz_y as i64)
+            .saturating_mul(sz_z as i64);
+        if sz_x <= 0 || sz_y <= 0 || sz_z <= 0 || total_cells_i64 > MAX_GRID_CELLS {
+            for i in 0..self.layer_count {
+                if self.is_finite_layer(i) && !self.is_oversized(i) {
+                    self.oversized.push(i as u32);
+                }
+            }
+            self.cell_count = 0;
+            return;
+        }
+        let total_cells = total_cells_i64 as usize;
 
         self.grid_lo_x = grid_lo_x;
         self.grid_lo_y = grid_lo_y;

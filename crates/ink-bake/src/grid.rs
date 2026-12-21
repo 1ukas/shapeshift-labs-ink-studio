@@ -1,4 +1,5 @@
 use crate::sdf::{Prim, Scene, INFINITE_SOLID_RADIUS};
+use crate::shade::BuilderNoise;
 
 pub const MARG: f32 = 1.0;
 const NEG_MARG: f32 = 0.5;
@@ -36,7 +37,6 @@ pub struct SpatialGrid {
     pub hi: [f32; 3],
     pub everywhere: bool,
     pub has_positive: bool,
-    pub last_isolated_own: usize,
     cursor: Vec<u32>,
 }
 
@@ -64,7 +64,6 @@ impl SpatialGrid {
             hi: [f32::NEG_INFINITY; 3],
             everywhere: false,
             has_positive: false,
-            last_isolated_own: usize::MAX,
             cursor: Vec::new(),
         }
     }
@@ -87,7 +86,6 @@ impl SpatialGrid {
         self.everywhere = false;
         self.lo = [f32::INFINITY; 3];
         self.hi = [f32::NEG_INFINITY; 3];
-        self.last_isolated_own = usize::MAX;
 
         if !self.has_positive {
             self.pos_offsets.clear();
@@ -164,7 +162,11 @@ impl SpatialGrid {
         }
 
         let vol = (hi_x - lo_x) * (hi_y - lo_y) * (hi_z - lo_z);
-        let cs = (vol / 50000.0).cbrt().max(0.9);
+        let cs = if vol < 64.0 {
+            (vol / 4096.0).cbrt().max(0.04)
+        } else {
+            (vol / 50000.0).cbrt().max(0.9)
+        };
         let inv_cs = 1.0 / cs;
         let gdim_x = ((hi_x - lo_x) * inv_cs).ceil().max(1.0) as i32;
         let gdim_y = ((hi_y - lo_y) * inv_cs).ceil().max(1.0) as i32;
@@ -366,7 +368,7 @@ impl SpatialGrid {
     }
 
     #[inline]
-    pub fn field(&self, scene: &Scene, x: f32, y: f32, z: f32) -> FieldHit {
+    pub fn field(&self, scene: &Scene, noise: &BuilderNoise, x: f32, y: f32, z: f32) -> FieldHit {
         let mut d = 1e9f32;
         let mut second_d = 1e9f32;
         let mut gd = 1e9f32;
@@ -407,7 +409,7 @@ impl SpatialGrid {
                     }
                     if p.has_aabb {
                         let best = gd.min(d);
-                        let m = best + gk;
+                        let m = best + gk + p.bump_amp;
                         let a = p.aabb;
                         let dx = if x < a[0] { a[0] - x } else if x > a[3] { x - a[3] } else { 0.0 };
                         let dy = if y < a[1] { a[1] - y } else if y > a[4] { y - a[4] } else { 0.0 };
@@ -422,7 +424,7 @@ impl SpatialGrid {
                         }
                     } else if p.br < INFINITE_SOLID_RADIUS {
                         let best = gd.min(d);
-                        let m = best + gk + p.br;
+                        let m = best + gk + p.br + p.bump_amp;
                         if m <= 0.0 {
                             continue;
                         }
@@ -438,7 +440,7 @@ impl SpatialGrid {
                             continue;
                         }
                     }
-                    let pd = scene.eval_prim(p, x, y, z);
+                    let pd = scene.eval_prim(p, noise, x, y, z);
                     if pd.is_nan() {
                         continue;
                     }
@@ -494,7 +496,7 @@ impl SpatialGrid {
                     go = usize::MAX;
                     gk = p.k;
                 }
-                let pd = scene.eval_prim(p, x, y, z);
+                let pd = scene.eval_prim(p, noise, x, y, z);
                 if pd.is_nan() {
                     continue;
                 }
@@ -544,7 +546,7 @@ impl SpatialGrid {
                         if dx * dx + dy * dy + dz * dz > m * m {
                             continue;
                         }
-                        let nd = -scene.eval_prim(p, x, y, z);
+                        let nd = -scene.eval_prim(p, noise, x, y, z);
                         if nd > d {
                             d = nd;
                             own_neg = ni;
@@ -556,7 +558,7 @@ impl SpatialGrid {
                 }
                 for &ni in &self.neg_always {
                     let p = unsafe { scene.prims.get_unchecked(ni) };
-                    let nd = -scene.eval_prim(p, x, y, z);
+                    let nd = -scene.eval_prim(p, noise, x, y, z);
                     if nd > d {
                         d = nd;
                         own_neg = ni;
@@ -577,7 +579,7 @@ impl SpatialGrid {
                             continue;
                         }
                     }
-                    let nd = -scene.eval_prim(p, x, y, z);
+                    let nd = -scene.eval_prim(p, noise, x, y, z);
                     if nd > d {
                         d = nd;
                         own_neg = ni;
@@ -600,26 +602,27 @@ impl SpatialGrid {
     }
 
     #[inline]
-    pub fn field_dist(&self, scene: &Scene, x: f32, y: f32, z: f32) -> f32 {
-        self.field(scene, x, y, z).d
+    pub fn field_dist(&self, scene: &Scene, noise: &BuilderNoise, x: f32, y: f32, z: f32) -> f32 {
+        self.field(scene, noise, x, y, z).d
     }
 
     #[inline]
-    pub fn grad(&self, scene: &Scene, x: f32, y: f32, z: f32, hit: &FieldHit, e: f32) -> ([f32; 3], f32) {
-        let (gx, gy, gz) = if hit.isolated && e <= GRAD_FAST_MAX_STEP {
+    pub fn grad(&self, scene: &Scene, noise: &BuilderNoise, x: f32, y: f32, z: f32, hit: &FieldHit, e: f32) -> ([f32; 3], f32) {
+        if hit.isolated && e <= GRAD_FAST_MAX_STEP {
             let p = unsafe { scene.prims.get_unchecked(hit.own) };
-            (
-                scene.eval_prim(p, x + e, y, z) - hit.d,
-                scene.eval_prim(p, x, y + e, z) - hit.d,
-                scene.eval_prim(p, x, y, z + e) - hit.d,
-            )
-        } else {
-            (
-                self.field_dist(scene, x + e, y, z) - hit.d,
-                self.field_dist(scene, x, y + e, z) - hit.d,
-                self.field_dist(scene, x, y, z + e) - hit.d,
-            )
-        };
+            if let Some(res) = scene.eval_prim_grad(p, x, y, z) {
+                return res;
+            }
+            let gx = scene.eval_prim(p, noise, x + e, y, z) - hit.d;
+            let gy = scene.eval_prim(p, noise, x, y + e, z) - hit.d;
+            let gz = scene.eval_prim(p, noise, x, y, z + e) - hit.d;
+            let l = (gx * gx + gy * gy + gz * gz).sqrt();
+            let inv = if l == 0.0 { 1.0 } else { 1.0 / l };
+            return ([gx * inv, gy * inv, gz * inv], (l / e).max(0.6));
+        }
+        let gx = self.field_dist(scene, noise, x + e, y, z) - hit.d;
+        let gy = self.field_dist(scene, noise, x, y + e, z) - hit.d;
+        let gz = self.field_dist(scene, noise, x, y, z + e) - hit.d;
         let l = (gx * gx + gy * gy + gz * gz).sqrt();
         let inv = if l == 0.0 { 1.0 } else { 1.0 / l };
         ([gx * inv, gy * inv, gz * inv], (l / e).max(0.6))

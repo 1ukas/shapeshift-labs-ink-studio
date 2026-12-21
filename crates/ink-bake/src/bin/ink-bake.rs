@@ -293,8 +293,7 @@ fn run_once(
     let count = owners.len();
     let mut arena = Arena::new();
     let mut post_scratch = PostScratch::new();
-    let mut level_meta = Vec::new();
-    let lod_levels = post::post_process(
+    let records = post::post_process_records(
         &mut data,
         &mut normals,
         &mut owners,
@@ -302,9 +301,8 @@ fn run_once(
         true,
         &mut arena,
         &mut post_scratch,
-        &mut level_meta,
     );
-    (count, lod_levels)
+    (count, records.len() as u32)
 }
 
 fn main() {

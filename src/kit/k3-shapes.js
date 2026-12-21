@@ -153,10 +153,10 @@
           } else sample(A.concat(Bl));
         }
       };
-      if (typeof BAKE_SCHEMA !== 'undefined' && kind === 'cut' && A.length === 1 && A[0].ir && Bl.every(t => t.ir)) {
+      if (typeof BAKE_SCHEMA !== 'undefined' && (kind === 'cut' || kind === 'cutRound') && A.length === 1 && A[0].ir && Bl.every(t => t.ir)) {
         p.ir = {
           opcode: BAKE_SCHEMA.opcodes.CUT,
-          r: 0,
+          r: kind === 'cutRound' ? r : 0,
           mask: !!o.mask,
           base: A[0],
           tools: Bl

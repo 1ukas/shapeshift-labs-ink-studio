@@ -1,4 +1,5 @@
 use crate::schema;
+use crate::shade::BuilderNoise;
 
 #[inline]
 pub fn floor_f32(x: f32) -> f32 {
@@ -51,6 +52,15 @@ impl Axes {
             cz + self.u[2] * a + self.v[2] * b + self.w[2] * d,
         )
     }
+
+    #[inline]
+    pub fn to_world_dir(&self, a: f32, b: f32, d: f32) -> [f32; 3] {
+        [
+            self.u[0] * a + self.v[0] * b + self.w[0] * d,
+            self.u[1] * a + self.v[1] * b + self.w[1] * d,
+            self.u[2] * a + self.v[2] * b + self.w[2] * d,
+        ]
+    }
 }
 
 #[derive(Clone)]
@@ -68,6 +78,7 @@ pub struct Prim {
     pub bump_amp: f32,
     pub bump_freq: f32,
     pub bump_phase: f32,
+    pub reach: f32,
     pub aabb: [f32; 6],
     pub has_aabb: bool,
     pub extra_off: usize,
@@ -112,6 +123,8 @@ pub enum PrimPayload {
         skip_caps: bool,
         loops_off: usize,
         loops_len: usize,
+        edges_off: usize,
+        edges_len: usize,
         lo: [f32; 2],
         hi: [f32; 2],
     },
@@ -168,6 +181,7 @@ pub enum PrimPayload {
         tools_start: usize,
         tools_len: usize,
         mask: bool,
+        r: f32,
     },
 }
 
@@ -250,9 +264,95 @@ pub struct ExtrudeLoop {
     pub count: usize,
 }
 
-#[derive(Clone, Copy)]
-pub struct TubeSeg {
-    pub s: [f32; 11],
+pub struct TubeSegs {
+    pub ax: Vec<f32>,
+    pub ay: Vec<f32>,
+    pub az: Vec<f32>,
+    pub bx: Vec<f32>,
+    pub by: Vec<f32>,
+    pub bz: Vec<f32>,
+    pub l2: Vec<f32>,
+    pub r0: Vec<f32>,
+    pub r1: Vec<f32>,
+    pub inv_l2: Vec<f32>,
+    pub rdiff: Vec<f32>,
+}
+
+impl TubeSegs {
+    pub fn new() -> Self {
+        Self {
+            ax: Vec::new(),
+            ay: Vec::new(),
+            az: Vec::new(),
+            bx: Vec::new(),
+            by: Vec::new(),
+            bz: Vec::new(),
+            l2: Vec::new(),
+            r0: Vec::new(),
+            r1: Vec::new(),
+            inv_l2: Vec::new(),
+            rdiff: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ax.len()
+    }
+
+    pub fn push(&mut self, s: &[f32]) {
+        self.ax.push(s[0]);
+        self.ay.push(s[1]);
+        self.az.push(s[2]);
+        self.bx.push(s[3]);
+        self.by.push(s[4]);
+        self.bz.push(s[5]);
+        self.l2.push(s[6]);
+        self.r0.push(s[7]);
+        self.r1.push(s[8]);
+        self.inv_l2.push(s[9]);
+        self.rdiff.push(s[10]);
+    }
+}
+
+pub struct ExtrudeEdges {
+    pub px: Vec<f32>,
+    pub py: Vec<f32>,
+    pub qy: Vec<f32>,
+    pub ex: Vec<f32>,
+    pub ey: Vec<f32>,
+    pub inv_denom: Vec<f32>,
+    pub ex_over_ey: Vec<f32>,
+}
+
+impl ExtrudeEdges {
+    pub fn new() -> Self {
+        Self {
+            px: Vec::new(),
+            py: Vec::new(),
+            qy: Vec::new(),
+            ex: Vec::new(),
+            ey: Vec::new(),
+            inv_denom: Vec::new(),
+            ex_over_ey: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.px.len()
+    }
+
+    pub fn push(&mut self, p: [f32; 2], q: [f32; 2]) {
+        let ex = q[0] - p[0];
+        let ey = q[1] - p[1];
+        let denom = ex * ex + ey * ey;
+        self.px.push(p[0]);
+        self.py.push(p[1]);
+        self.qy.push(q[1]);
+        self.ex.push(ex);
+        self.ey.push(ey);
+        self.inv_denom.push(if denom != 0.0 { 1.0 / denom } else { 0.0 });
+        self.ex_over_ey.push(if ey != 0.0 { ex / ey } else { 0.0 });
+    }
 }
 
 pub struct Scene {
@@ -260,10 +360,11 @@ pub struct Scene {
     pub prims: Vec<Prim>,
     pub cut_children: Vec<Prim>,
     pub extra_floats: Vec<f32>,
-    pub tube_segs: Vec<TubeSeg>,
+    pub tube_segs: TubeSegs,
     pub poly_faces: Vec<PolyFace>,
     pub extrude_loops: Vec<ExtrudeLoop>,
     pub extrude_verts: Vec<[f32; 2]>,
+    pub extrude_edges: ExtrudeEdges,
     pub mask_polys: Vec<MaskPoly>,
     pub mask_verts: Vec<f32>,
     pub materials: Vec<Material>,
@@ -286,10 +387,11 @@ impl Scene {
             prims: Vec::new(),
             cut_children: Vec::new(),
             extra_floats: Vec::new(),
-            tube_segs: Vec::new(),
+            tube_segs: TubeSegs::new(),
             poly_faces: Vec::new(),
             extrude_loops: Vec::new(),
             extrude_verts: Vec::new(),
+            extrude_edges: ExtrudeEdges::new(),
             mask_polys: Vec::new(),
             mask_verts: Vec::new(),
             materials: Vec::new(),
@@ -339,11 +441,27 @@ impl Scene {
         let mat_float_off = read_u32(16 * 4) as usize;
         let config_off = read_u32(18 * 4) as usize;
 
-        let mut scene = Self::empty();
+        let check_range = |off: usize, count: usize, elem_bytes: usize| -> bool {
+            count
+                .checked_mul(elem_bytes)
+                .and_then(|n| off.checked_add(n))
+                .is_some_and(|end| end <= bytes.len())
+        };
 
-        if extra_off + extra_count * 4 > bytes.len() {
+        if !check_range(extra_off, extra_count, 4)
+            || !check_range(layer_off, layer_count, schema::LAYER_STRIDE * 4)
+            || !check_range(mask_poly_off, mask_count, schema::MASK_POLY_STRIDE * 4)
+            || !check_range(mask_vert_off, mask_vert_count, 4)
+            || !check_range(mat_off, mat_count, schema::MATERIAL_STRIDE * 4)
+            || !check_range(mat_float_off, mat_float_count, 4)
+            || !check_range(prim_meta_off, prim_count, schema::PRIM_META_STRIDE * 4)
+            || !check_range(prim_float_off, prim_count, schema::PRIM_FLOAT_STRIDE * 4)
+        {
             return None;
         }
+
+        let mut scene = Self::empty();
+
         scene.extra_floats.reserve(extra_count);
         for i in 0..extra_count {
             scene.extra_floats.push(read_f32(extra_off + i * 4));
@@ -352,20 +470,27 @@ impl Scene {
         scene.layers.reserve(layer_count);
         for i in 0..layer_count {
             let b = layer_off + i * schema::LAYER_STRIDE * 4;
-            scene.layers.push(LayerRange {
-                pos_start: read_u32(b) as usize,
-                pos_end: read_u32(b + 4) as usize,
-                neg_start: read_u32(b + 8) as usize,
-                neg_end: read_u32(b + 12) as usize,
-            });
+            let pos_start = read_u32(b) as usize;
+            let pos_end = read_u32(b + 4) as usize;
+            let neg_start = read_u32(b + 8) as usize;
+            let neg_end = read_u32(b + 12) as usize;
+            if pos_start > pos_end || pos_end > prim_count || neg_start > neg_end || neg_end > prim_count {
+                return None;
+            }
+            scene.layers.push(LayerRange { pos_start, pos_end, neg_start, neg_end });
         }
 
         scene.mask_polys.reserve(mask_count);
         for i in 0..mask_count {
             let b = mask_poly_off + i * schema::MASK_POLY_STRIDE * 4;
+            let start = read_u32(b) as usize;
+            let count = read_u32(b + 4) as usize;
+            if count.checked_mul(2).and_then(|n| start.checked_add(n)).is_none_or(|end| end > mask_vert_count) {
+                return None;
+            }
             scene.mask_polys.push(MaskPoly {
-                start: read_u32(b) as usize,
-                count: read_u32(b + 4) as usize,
+                start,
+                count,
                 zone: read_u32(b + 8),
                 min_x: read_f32(b + 12),
                 min_z: read_f32(b + 16),
@@ -382,13 +507,22 @@ impl Scene {
         scene.materials.reserve(mat_count);
         for i in 0..mat_count {
             let b = mat_off + i * schema::MATERIAL_STRIDE * 4;
+            let ramp_off = read_u32(b) as usize;
+            let ramp_len = read_u32(b + 4) as usize;
+            let pattern_off = read_u32(b + 16) as usize;
+            let pattern_len = read_u32(b + 20) as usize;
+            if ramp_off.checked_add(ramp_len).is_none_or(|end| end > mat_float_count)
+                || pattern_off.checked_add(pattern_len).is_none_or(|end| end > mat_float_count)
+            {
+                return None;
+            }
             scene.materials.push(Material {
-                ramp_off: read_u32(b) as usize,
-                ramp_len: read_u32(b + 4) as usize,
+                ramp_off,
+                ramp_len,
                 flags: read_u32(b + 8),
                 pattern_kind: read_u32(b + 12),
-                pattern_off: read_u32(b + 16) as usize,
-                pattern_len: read_u32(b + 20) as usize,
+                pattern_off,
+                pattern_len,
                 fat: read_f32(b + 24),
                 em_value: read_f32(b + 28),
             });
@@ -464,10 +598,11 @@ impl Scene {
                 read_f32(fb + 56),
                 read_f32(fb + 60),
             ];
+            let reach = read_f32(fb + 64);
             let has_aabb = opcode == schema::OP_BOX || opcode == schema::OP_CUT;
             let prim = scene.build_prim(
                 opcode, flags, owner_id, mat_id, group,
-                bc, br, res, k, max_thickness, bump_amp, bump_freq, bump_phase,
+                bc, br, res, k, max_thickness, bump_amp, bump_freq, bump_phase, reach,
                 aabb, has_aabb, e_off, e_len,
             );
             scene.prims.push(prim);
@@ -492,6 +627,7 @@ impl Scene {
         bump_amp: f32,
         bump_freq: f32,
         bump_phase: f32,
+        reach: f32,
         aabb: [f32; 6],
         has_aabb: bool,
         e_off: usize,
@@ -551,9 +687,7 @@ impl Scene {
                         let start = self.tube_segs.len();
                         let mut p = e_off + 1;
                         for _ in 0..seg_count {
-                            let mut s = [0.0f32; 11];
-                            s.copy_from_slice(&ex[p..p + 11]);
-                            self.tube_segs.push(TubeSeg { s });
+                            self.tube_segs.push(&ex[p..p + 11]);
                             p += 11;
                         }
                         let cap0 = [ex[p], ex[p + 1], ex[p + 2], ex[p + 3]];
@@ -585,6 +719,7 @@ impl Scene {
                         p += 9;
                     }
                     let loops_off = self.extrude_loops.len();
+                    let edges_off = self.extrude_edges.len();
                     let mut lo = [f32::INFINITY, f32::INFINITY];
                     let mut hi = [f32::NEG_INFINITY, f32::NEG_INFINITY];
                     for _ in 0..loop_count {
@@ -607,10 +742,13 @@ impl Scene {
                             self.extrude_verts.push([u, v]);
                             p += 2;
                         }
-                        self.extrude_loops.push(ExtrudeLoop {
-                            start,
-                            count: self.extrude_verts.len() - start,
-                        });
+                        let count = self.extrude_verts.len() - start;
+                        for a in 0..count {
+                            let pa = self.extrude_verts[start + a];
+                            let qa = self.extrude_verts[start + if a + 1 == count { 0 } else { a + 1 }];
+                            self.extrude_edges.push(pa, qa);
+                        }
+                        self.extrude_loops.push(ExtrudeLoop { start, count });
                     }
                     payload = PrimPayload::Extrude {
                         depth,
@@ -618,6 +756,8 @@ impl Scene {
                         skip_caps,
                         loops_off,
                         loops_len: self.extrude_loops.len() - loops_off,
+                        edges_off,
+                        edges_len: self.extrude_edges.len() - edges_off,
                         lo,
                         hi,
                     };
@@ -674,21 +814,24 @@ impl Scene {
                     let sz1 = ex[e_off + 10];
                     let pits_off = e_off + 11;
                     let heights_off = pits_off + pit_count * 4;
-                    payload = PrimPayload::Heightfield {
-                        x0,
-                        z0,
-                        cell,
-                        cols,
-                        rows,
-                        pit_depth,
-                        pits_off,
-                        pits_len: pit_count,
-                        heights_off,
-                        sx0,
-                        sz0,
-                        sx1,
-                        sz1,
-                    };
+                    let heights_needed = cols.saturating_mul(rows);
+                    if heights_off.saturating_add(heights_needed) <= e_off + e_len {
+                        payload = PrimPayload::Heightfield {
+                            x0,
+                            z0,
+                            cell,
+                            cols,
+                            rows,
+                            pit_depth,
+                            pits_off,
+                            pits_len: pit_count,
+                            heights_off,
+                            sx0,
+                            sz0,
+                            sx1,
+                            sz1,
+                        };
+                    }
                 }
                 schema::OP_POLY if e_len >= 2 => {
                     let rd = ex[e_off];
@@ -715,6 +858,7 @@ impl Scene {
                     };
                 }
                 schema::OP_CUT if e_len >= 3 => {
+                    let cut_r = self.extra_floats[e_off];
                     let mask = self.extra_floats[e_off + 1] != 0.0;
                     let child_count = self.extra_floats[e_off + 2] as usize;
                     let mut p = e_off + 3;
@@ -722,7 +866,7 @@ impl Scene {
                     let tools_start = self.cut_children.len();
                     let mut actual_tools = 0usize;
                     for ci in 0..child_count {
-                        if p + 15 >= e_off + e_len {
+                        if p + 19 >= e_off + e_len {
                             break;
                         }
                         let c_op = self.extra_floats[p] as u32;
@@ -744,12 +888,16 @@ impl Scene {
                             self.extra_floats[p + 13],
                             self.extra_floats[p + 14],
                         ];
-                        let c_elen = self.extra_floats[p + 15] as usize;
-                        let c_eoff = p + 16;
+                        let c_bump_amp = self.extra_floats[p + 15];
+                        let c_bump_freq = self.extra_floats[p + 16];
+                        let c_bump_phase = self.extra_floats[p + 17];
+                        let c_reach = self.extra_floats[p + 18];
+                        let c_elen = self.extra_floats[p + 19] as usize;
+                        let c_eoff = p + 20;
                         p = c_eoff + c_elen;
                         let child = self.build_prim(
                             c_op, c_flags, owner_id, c_mat, group,
-                            c_bc, c_br, c_res, c_k, 0.0, 0.0, 0.0, 0.0,
+                            c_bc, c_br, c_res, c_k, 0.0, c_bump_amp, c_bump_freq, c_bump_phase, c_reach,
                             c_aabb, c_op == schema::OP_BOX, c_eoff, c_elen,
                         );
                         let idx = self.cut_children.len();
@@ -766,6 +914,7 @@ impl Scene {
                             tools_start: tools_start + 1,
                             tools_len: actual_tools,
                             mask,
+                            r: cut_r,
                         };
                     }
                 }
@@ -787,6 +936,7 @@ impl Scene {
             bump_amp,
             bump_freq,
             bump_phase,
+            reach,
             aabb,
             has_aabb,
             extra_off: e_off,
@@ -866,46 +1016,106 @@ impl Scene {
     }
 
     #[inline]
-    fn sd2(&self, loops_off: usize, loops_len: usize, x: f32, y: f32) -> f32 {
-        let mut d_sq = 1e18f32;
-        let mut inside = false;
-        for li in loops_off..loops_off + loops_len {
-            let lp = self.extrude_loops[li];
-            let n = lp.count;
-            if n == 0 {
-                continue;
+    fn sd2(&self, edges_off: usize, edges_len: usize, x: f32, y: f32) -> f32 {
+        let ee = &self.extrude_edges;
+        let end = edges_off + edges_len;
+        #[cfg(target_arch = "wasm32")]
+        {
+            use core::arch::wasm32::*;
+            let mut d_sq_v = f32x4_splat(1e18);
+            let xv = f32x4_splat(x);
+            let yv = f32x4_splat(y);
+            let zero = f32x4_splat(0.0);
+            let one = f32x4_splat(1.0);
+            let mut crossings = 0u32;
+            let mut i = edges_off;
+            while i + 4 <= end {
+                unsafe {
+                    let px = v128_load(ee.px.as_ptr().add(i) as *const v128);
+                    let py = v128_load(ee.py.as_ptr().add(i) as *const v128);
+                    let qy = v128_load(ee.qy.as_ptr().add(i) as *const v128);
+                    let ex = v128_load(ee.ex.as_ptr().add(i) as *const v128);
+                    let ey = v128_load(ee.ey.as_ptr().add(i) as *const v128);
+                    let inv_d = v128_load(ee.inv_denom.as_ptr().add(i) as *const v128);
+                    let ex_ey = v128_load(ee.ex_over_ey.as_ptr().add(i) as *const v128);
+
+                    let wx = f32x4_sub(xv, px);
+                    let wy = f32x4_sub(yv, py);
+                    let t = f32x4_min(
+                        f32x4_max(f32x4_mul(f32x4_add(f32x4_mul(wx, ex), f32x4_mul(wy, ey)), inv_d), zero),
+                        one,
+                    );
+                    let dx = f32x4_sub(wx, f32x4_mul(ex, t));
+                    let dy = f32x4_sub(wy, f32x4_mul(ey, t));
+                    let dd = f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy));
+                    d_sq_v = f32x4_min(d_sq_v, dd);
+
+                    let c1 = v128_xor(f32x4_le(py, yv), f32x4_le(qy, yv));
+                    let x_int = f32x4_add(px, f32x4_mul(wy, ex_ey));
+                    let c2 = f32x4_lt(xv, x_int);
+                    let mask = i32x4_bitmask(v128_and(c1, c2));
+                    crossings ^= mask.count_ones();
+                }
+                i += 4;
             }
-            for a in 0..n {
-                let p = self.extrude_verts[lp.start + a];
-                let q = self.extrude_verts[lp.start + if a + 1 == n { 0 } else { a + 1 }];
-                let ex = q[0] - p[0];
-                let ey = q[1] - p[1];
-                let wx = x - p[0];
-                let wy = y - p[1];
-                let denom = ex * ex + ey * ey;
-                let t = if denom != 0.0 {
-                    ((wx * ex + wy * ey) / denom).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+            let mut d_sq = f32x4_extract_lane::<0>(d_sq_v)
+                .min(f32x4_extract_lane::<1>(d_sq_v))
+                .min(f32x4_extract_lane::<2>(d_sq_v))
+                .min(f32x4_extract_lane::<3>(d_sq_v));
+            let mut inside = (crossings & 1) != 0;
+            while i < end {
+                let px = ee.px[i];
+                let py = ee.py[i];
+                let ex = ee.ex[i];
+                let ey = ee.ey[i];
+                let wx = x - px;
+                let wy = y - py;
+                let t = ((wx * ex + wy * ey) * ee.inv_denom[i]).clamp(0.0, 1.0);
                 let dx = wx - ex * t;
                 let dy = wy - ey * t;
                 let dd = dx * dx + dy * dy;
                 if dd < d_sq {
                     d_sq = dd;
                 }
-                if (p[1] <= y) != (q[1] <= y) && x < p[0] + ((y - p[1]) / (q[1] - p[1])) * ex {
+                if (py <= y) != (ee.qy[i] <= y) && x < px + wy * ee.ex_over_ey[i] {
+                    inside = !inside;
+                }
+                i += 1;
+            }
+            let dist = d_sq.sqrt();
+            if inside { -dist } else { dist }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut d_sq = 1e18f32;
+            let mut inside = false;
+            for i in edges_off..end {
+                let px = ee.px[i];
+                let py = ee.py[i];
+                let ex = ee.ex[i];
+                let ey = ee.ey[i];
+                let wx = x - px;
+                let wy = y - py;
+                let t = ((wx * ex + wy * ey) * ee.inv_denom[i]).clamp(0.0, 1.0);
+                let dx = wx - ex * t;
+                let dy = wy - ey * t;
+                let dd = dx * dx + dy * dy;
+                if dd < d_sq {
+                    d_sq = dd;
+                }
+                if (py <= y) != (ee.qy[i] <= y) && x < px + wy * ee.ex_over_ey[i] {
                     inside = !inside;
                 }
             }
+            let dist = d_sq.sqrt();
+            if inside { -dist } else { dist }
         }
-        let dist = d_sq.sqrt();
-        if inside { -dist } else { dist }
     }
 
     #[inline]
     pub fn scan_segments(&self, segs_off: usize, segs_len: usize, x: f32, y: f32, z: f32) -> f32 {
-        let segs = &self.tube_segs[segs_off..segs_off + segs_len];
+        let ts = &self.tube_segs;
+        let end = segs_off + segs_len;
         #[cfg(target_arch = "wasm32")]
         {
             use core::arch::wasm32::*;
@@ -915,53 +1125,53 @@ impl Scene {
             let zv = f32x4_splat(z);
             let zero = f32x4_splat(0.0);
             let one = f32x4_splat(1.0);
-            let mut i = 0usize;
-            while i + 4 <= segs_len {
-                let s0 = &segs[i].s;
-                let s1 = &segs[i + 1].s;
-                let s2 = &segs[i + 2].s;
-                let s3 = &segs[i + 3].s;
-                let px = f32x4_sub(xv, f32x4(s0[0], s1[0], s2[0], s3[0]));
-                let py = f32x4_sub(yv, f32x4(s0[1], s1[1], s2[1], s3[1]));
-                let pz = f32x4_sub(zv, f32x4(s0[2], s1[2], s2[2], s3[2]));
-                let bx = f32x4(s0[3], s1[3], s2[3], s3[3]);
-                let by = f32x4(s0[4], s1[4], s2[4], s3[4]);
-                let bz = f32x4(s0[5], s1[5], s2[5], s3[5]);
-                let r_start = f32x4(s0[7], s1[7], s2[7], s3[7]);
-                let inv_l2 = f32x4(s0[9], s1[9], s2[9], s3[9]);
-                let r_diff = f32x4(s0[10], s1[10], s2[10], s3[10]);
+            let mut i = segs_off;
+            while i + 4 <= end {
+                unsafe {
+                    let px = f32x4_sub(xv, v128_load(ts.ax.as_ptr().add(i) as *const v128));
+                    let py = f32x4_sub(yv, v128_load(ts.ay.as_ptr().add(i) as *const v128));
+                    let pz = f32x4_sub(zv, v128_load(ts.az.as_ptr().add(i) as *const v128));
+                    let bx = v128_load(ts.bx.as_ptr().add(i) as *const v128);
+                    let by = v128_load(ts.by.as_ptr().add(i) as *const v128);
+                    let bz = v128_load(ts.bz.as_ptr().add(i) as *const v128);
+                    let r_start = v128_load(ts.r0.as_ptr().add(i) as *const v128);
+                    let inv_l2 = v128_load(ts.inv_l2.as_ptr().add(i) as *const v128);
+                    let r_diff = v128_load(ts.rdiff.as_ptr().add(i) as *const v128);
 
-                let dot = f32x4_add(
-                    f32x4_add(f32x4_mul(px, bx), f32x4_mul(py, by)),
-                    f32x4_mul(pz, bz),
-                );
-                let t = f32x4_min(f32x4_max(f32x4_mul(dot, inv_l2), zero), one);
-                let dx = f32x4_sub(px, f32x4_mul(bx, t));
-                let dy = f32x4_sub(py, f32x4_mul(by, t));
-                let dz = f32x4_sub(pz, f32x4_mul(bz, t));
-                let d2 = f32x4_add(
-                    f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy)),
-                    f32x4_mul(dz, dz),
-                );
-                let r = f32x4_add(r_start, f32x4_mul(r_diff, t));
-                let q = f32x4_sub(f32x4_sqrt(d2), r);
-                best_v = f32x4_min(best_v, q);
+                    let dot = f32x4_add(
+                        f32x4_add(f32x4_mul(px, bx), f32x4_mul(py, by)),
+                        f32x4_mul(pz, bz),
+                    );
+                    let t = f32x4_min(f32x4_max(f32x4_mul(dot, inv_l2), zero), one);
+                    let dx = f32x4_sub(px, f32x4_mul(bx, t));
+                    let dy = f32x4_sub(py, f32x4_mul(by, t));
+                    let dz = f32x4_sub(pz, f32x4_mul(bz, t));
+                    let d2 = f32x4_add(
+                        f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy)),
+                        f32x4_mul(dz, dz),
+                    );
+                    let r = f32x4_add(r_start, f32x4_mul(r_diff, t));
+                    let q = f32x4_sub(f32x4_sqrt(d2), r);
+                    best_v = f32x4_min(best_v, q);
+                }
                 i += 4;
             }
             let mut d = f32x4_extract_lane::<0>(best_v)
                 .min(f32x4_extract_lane::<1>(best_v))
                 .min(f32x4_extract_lane::<2>(best_v))
                 .min(f32x4_extract_lane::<3>(best_v));
-            while i < segs_len {
-                let s = &segs[i].s;
-                let px = x - s[0];
-                let py = y - s[1];
-                let pz = z - s[2];
-                let t = ((px * s[3] + py * s[4] + pz * s[5]) * s[9]).clamp(0.0, 1.0);
-                let dx = px - s[3] * t;
-                let dy = py - s[4] * t;
-                let dz = pz - s[5] * t;
-                let q = (dx * dx + dy * dy + dz * dz).sqrt() - (s[7] + s[10] * t);
+            while i < end {
+                let px = x - ts.ax[i];
+                let py = y - ts.ay[i];
+                let pz = z - ts.az[i];
+                let bx = ts.bx[i];
+                let by = ts.by[i];
+                let bz = ts.bz[i];
+                let t = ((px * bx + py * by + pz * bz) * ts.inv_l2[i]).clamp(0.0, 1.0);
+                let dx = px - bx * t;
+                let dy = py - by * t;
+                let dz = pz - bz * t;
+                let q = (dx * dx + dy * dy + dz * dz).sqrt() - (ts.r0[i] + ts.rdiff[i] * t);
                 if q < d {
                     d = q;
                 }
@@ -972,16 +1182,18 @@ impl Scene {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut d = 1e9f32;
-            for seg in segs {
-                let s = &seg.s;
-                let px = x - s[0];
-                let py = y - s[1];
-                let pz = z - s[2];
-                let t = ((px * s[3] + py * s[4] + pz * s[5]) * s[9]).clamp(0.0, 1.0);
-                let dx = px - s[3] * t;
-                let dy = py - s[4] * t;
-                let dz = pz - s[5] * t;
-                let q = (dx * dx + dy * dy + dz * dz).sqrt() - (s[7] + s[10] * t);
+            for i in segs_off..end {
+                let px = x - ts.ax[i];
+                let py = y - ts.ay[i];
+                let pz = z - ts.az[i];
+                let bx = ts.bx[i];
+                let by = ts.by[i];
+                let bz = ts.bz[i];
+                let t = ((px * bx + py * by + pz * bz) * ts.inv_l2[i]).clamp(0.0, 1.0);
+                let dx = px - bx * t;
+                let dy = py - by * t;
+                let dz = pz - bz * t;
+                let q = (dx * dx + dy * dy + dz * dz).sqrt() - (ts.r0[i] + ts.rdiff[i] * t);
                 if q < d {
                     d = q;
                 }
@@ -991,8 +1203,8 @@ impl Scene {
     }
 
     #[inline]
-    pub fn eval_prim(&self, p: &Prim, x: f32, y: f32, z: f32) -> f32 {
-        match p.payload {
+    pub fn eval_prim(&self, p: &Prim, noise: &BuilderNoise, x: f32, y: f32, z: f32) -> f32 {
+        let mut d = match p.payload {
             PrimPayload::Box { hx, hy, hz, rd } => {
                 let dx = x - p.bc[0];
                 let dy = y - p.bc[1];
@@ -1063,7 +1275,7 @@ impl Scene {
                 let q = hypot2(lx, lz) - major;
                 hypot2(q, ly) - minor
             }
-            PrimPayload::Extrude { depth, rd, loops_off, loops_len, .. } => {
+            PrimPayload::Extrude { depth, rd, edges_off, edges_len, .. } => {
                 let dx = x - p.bc[0];
                 let dy = y - p.bc[1];
                 let dz = z - p.bc[2];
@@ -1071,7 +1283,7 @@ impl Scene {
                     Some(ax) => ax.to_local(dx, dy, dz),
                     None => (dx, dy, dz),
                 };
-                let d2 = self.sd2(loops_off, loops_len, lx, ly) + rd;
+                let d2 = self.sd2(edges_off, edges_len, lx, ly) + rd;
                 let adz = lz.abs() - depth * 0.5 + rd;
                 d2.max(adz).min(0.0) + hypot2(d2.max(0.0), adz.max(0.0)) - rd
             }
@@ -1134,28 +1346,176 @@ impl Scene {
                 }
                 m - rd
             }
-            PrimPayload::Cut { base_idx, tools_start, tools_len, .. } => {
-                let mut d = self.eval_prim(&self.cut_children[base_idx], x, y, z);
+            PrimPayload::Cut { base_idx, tools_start, tools_len, r, .. } => {
+                let a = self.eval_prim(&self.cut_children[base_idx], noise, x, y, z);
+                let mut fb = 1e9f32;
                 for ti in tools_start..tools_start + tools_len {
-                    let td = -self.eval_prim(&self.cut_children[ti], x, y, z);
-                    if td > d {
-                        d = td;
+                    let td = self.eval_prim(&self.cut_children[ti], noise, x, y, z);
+                    if td < fb {
+                        fb = td;
                     }
                 }
-                d
+                let nb = -fb;
+                if r > 0.0 {
+                    (-r).min(a.max(nb)) + hypot2((r + a).max(0.0), (r + nb).max(0.0))
+                } else {
+                    a.max(nb)
+                }
             }
             PrimPayload::None => 1e9,
+        };
+        if p.bump_amp > 0.0 {
+            if d > p.bump_amp + 0.25 {
+                return d - p.bump_amp;
+            }
+            d -= p.bump_amp
+                * (noise.n3(
+                    x * p.bump_freq + p.bump_phase * 3.7,
+                    y * p.bump_freq,
+                    z * p.bump_freq,
+                ) * 1.5
+                    - 0.75);
+        }
+        d
+    }
+
+    #[inline]
+    pub fn eval_prim_grad(&self, p: &Prim, x: f32, y: f32, z: f32) -> Option<([f32; 3], f32)> {
+        match p.payload {
+            PrimPayload::Ball { is_sphere: true, .. } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let l = hypot3(dx, dy, dz);
+                if l > 1e-4 {
+                    let inv = 1.0 / l;
+                    Some(([dx * inv, dy * inv, dz * inv], 1.0))
+                } else {
+                    None
+                }
+            }
+            PrimPayload::Box { hx, hy, hz, rd } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (lx, ly, lz) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                let qx = lx.abs() - (hx - rd);
+                let qy = ly.abs() - (hy - rd);
+                let qz = lz.abs() - (hz - rd);
+                let (gx, gy, gz) = if qx > 0.0 || qy > 0.0 || qz > 0.0 {
+                    let mx = qx.max(0.0);
+                    let my = qy.max(0.0);
+                    let mz = qz.max(0.0);
+                    let l = hypot3(mx, my, mz);
+                    if l < 0.02 {
+                        return None;
+                    }
+                    let inv = 1.0 / l;
+                    (
+                        if lx < 0.0 { -mx * inv } else { mx * inv },
+                        if ly < 0.0 { -my * inv } else { my * inv },
+                        if lz < 0.0 { -mz * inv } else { mz * inv },
+                    )
+                } else if qx >= qy && qx >= qz {
+                    if qx - qy.max(qz) < 0.02 || lx.abs() < 0.02 {
+                        return None;
+                    }
+                    (if lx < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0)
+                } else if qy >= qz {
+                    if qy - qx.max(qz) < 0.02 || ly.abs() < 0.02 {
+                        return None;
+                    }
+                    (0.0, if ly < 0.0 { -1.0 } else { 1.0 }, 0.0)
+                } else {
+                    if qz - qx.max(qy) < 0.02 || lz.abs() < 0.02 {
+                        return None;
+                    }
+                    (0.0, 0.0, if lz < 0.0 { -1.0 } else { 1.0 })
+                };
+                let n = match p.axes {
+                    Some(ax) => ax.to_world_dir(gx, gy, gz),
+                    None => [gx, gy, gz],
+                };
+                Some((n, 1.0))
+            }
+            PrimPayload::Torus { major, .. } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (lx, ly, lz) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                let r_xz = hypot2(lx, lz);
+                let q = r_xz - major;
+                let l = hypot2(q, ly);
+                if r_xz > 1e-4 && l > 1e-4 {
+                    let s = q / (l * r_xz);
+                    let (gx, gy, gz) = (lx * s, ly / l, lz * s);
+                    let n = match p.axes {
+                        Some(ax) => ax.to_world_dir(gx, gy, gz),
+                        None => [gx, gy, gz],
+                    };
+                    Some((n, 1.0))
+                } else {
+                    None
+                }
+            }
+            PrimPayload::Heightfield {
+                x0, z0, cell, cols, rows, pits_off, pits_len, heights_off, ..
+            } => {
+                if cols < 2 || rows < 2 {
+                    return None;
+                }
+                if pits_len > 0
+                    && (self.is_in_pit(pits_off, pits_len, x, z)
+                        || self.is_in_pit(pits_off, pits_len, x + 0.015, z)
+                        || self.is_in_pit(pits_off, pits_len, x, z + 0.015))
+                {
+                    return None;
+                }
+                let u = (x - x0) / cell;
+                let v = (z - z0) / cell;
+                let max_u = (cols - 1) as f32;
+                let max_v = (rows - 1) as f32;
+                if u <= 0.02 || u >= max_u - 0.02 || v <= 0.02 || v >= max_v - 0.02 {
+                    return None;
+                }
+                let c = u.floor() as usize;
+                let r = v.floor() as usize;
+                let fu = u - c as f32;
+                let fv = v - r as f32;
+                if fu <= 0.02 || fu >= 0.98 || fv <= 0.02 || fv >= 0.98 {
+                    return None;
+                }
+                let i = heights_off + r * cols + c;
+                let ex = &self.extra_floats;
+                let h00 = ex[i];
+                let h10 = ex[i + 1];
+                let h01 = ex[i + cols];
+                let h11 = ex[i + cols + 1];
+                let inv_cell = 1.0 / cell;
+                let dh_dx = ((h10 - h00) * (1.0 - fv) + (h11 - h01) * fv) * inv_cell;
+                let dh_dz = ((h01 - h00) * (1.0 - fu) + (h11 - h10) * fu) * inv_cell;
+                let norm = (dh_dx * dh_dx + 1.0 + dh_dz * dh_dz).sqrt();
+                let inv = 1.0 / norm;
+                Some(([-dh_dx * inv, inv, -dh_dz * inv], (0.7 * norm).max(0.6)))
+            }
+            _ => None,
         }
     }
 
     #[inline]
-    pub fn cut_material_at(&self, p: &Prim, x: f32, y: f32, z: f32) -> u32 {
+    pub fn cut_material_at(&self, p: &Prim, noise: &BuilderNoise, x: f32, y: f32, z: f32) -> u32 {
         if let PrimPayload::Cut { base_idx, tools_start, tools_len, .. } = p.payload {
-            let mut best = self.eval_prim(&self.cut_children[base_idx], x, y, z);
+            let mut best = self.eval_prim(&self.cut_children[base_idx], noise, x, y, z);
             let mut mat = p.mat_id;
             for ti in tools_start..tools_start + tools_len {
                 let tool = &self.cut_children[ti];
-                let depth = -self.eval_prim(tool, x, y, z);
+                let depth = -self.eval_prim(tool, noise, x, y, z);
                 if depth > best + 1e-7 {
                     best = depth;
                     if tool.mat_id != 0 {
@@ -1255,6 +1615,7 @@ impl Scene {
     pub fn sample_prim(
         &self,
         p: &Prim,
+        noise: &BuilderNoise,
         res: f32,
         window: Option<[f32; 4]>,
         visit: &mut dyn FnMut(f32, f32, f32),
@@ -1377,13 +1738,21 @@ impl Scene {
                         v(cx + dx * r, cy + dy * r, cz + dz * r);
                     }
                 };
-                let segs = &self.tube_segs[segs_off..segs_off + segs_len];
-                for si in 0..segs.len() {
-                    let s = &segs[si].s;
-                    let len = s[6].sqrt();
-                    let ax = s[3] / len;
-                    let ay = s[4] / len;
-                    let az = s[5] / len;
+                let ts = &self.tube_segs;
+                for si in 0..segs_len {
+                    let idx = segs_off + si;
+                    let sx0 = ts.ax[idx];
+                    let sy0 = ts.ay[idx];
+                    let sz0 = ts.az[idx];
+                    let sbx = ts.bx[idx];
+                    let sby = ts.by[idx];
+                    let sbz = ts.bz[idx];
+                    let len = ts.l2[idx].sqrt();
+                    let sr0 = ts.r0[idx];
+                    let sr1 = ts.r1[idx];
+                    let ax = sbx / len;
+                    let ay = sby / len;
+                    let az = sbz / len;
                     let mut ux = -az;
                     let mut uz = ax;
                     let mut ul = hypot2(ux, uz);
@@ -1400,7 +1769,7 @@ impl Scene {
                     let st = (len / res).ceil().max(1.0) as usize;
                     for j in 0..st {
                         let t = (j as f32 + 0.5) / st as f32;
-                        let r = s[7] + (s[8] - s[7]) * t;
+                        let r = sr0 + (sr1 - sr0) * t;
                         let cnt = ((tau * r) / res).ceil().max(3.0) as usize;
                         for k in 0..cnt {
                             let a = ((k as f32 + j as f32 * 0.5) / cnt as f32) * tau;
@@ -1408,24 +1777,24 @@ impl Scene {
                             let ca = ca_u * r;
                             let sa = sa_u * r;
                             visit(
-                                s[0] + s[3] * t + ux * ca + vx * sa,
-                                s[1] + s[4] * t + vy * sa,
-                                s[2] + s[5] * t + uz * ca + vz * sa,
+                                sx0 + sbx * t + ux * ca + vx * sa,
+                                sy0 + sby * t + vy * sa,
+                                sz0 + sbz * t + uz * ca + vz * sa,
                             );
                         }
                     }
                     if si > 0 {
-                        let q = &segs[si - 1].s;
-                        let ql = q[6].sqrt();
-                        if (q[3] * s[3] + q[4] * s[4] + q[5] * s[5]) / (ql * len) < 0.95 {
-                            sphere(s[0], s[1], s[2], s[7], visit);
+                        let prev = idx - 1;
+                        let ql = ts.l2[prev].sqrt();
+                        if (ts.bx[prev] * sbx + ts.by[prev] * sby + ts.bz[prev] * sbz) / (ql * len) < 0.95 {
+                            sphere(sx0, sy0, sz0, sr0, visit);
                         }
                     }
                 }
                 sphere(cap0[0], cap0[1], cap0[2], cap0[3], visit);
                 sphere(cap1[0], cap1[1], cap1[2], cap1[3], visit);
             }
-            PrimPayload::Extrude { depth, skip_caps, loops_off, loops_len, lo, hi, .. } => {
+            PrimPayload::Extrude { depth, skip_caps, loops_off, loops_len, edges_off, edges_len, lo, hi, .. } => {
                 let h = depth * 0.5;
                 let nz = (depth / res).ceil().max(1.0) as usize;
                 for li in loops_off..loops_off + loops_len {
@@ -1452,7 +1821,7 @@ impl Scene {
                     while ua <= hi[0] {
                         let mut vb = lo[1];
                         while vb <= hi[1] {
-                            if self.sd2(loops_off, loops_len, ua, vb) < 0.0 {
+                            if self.sd2(edges_off, edges_len, ua, vb) < 0.0 {
                                 emit_local(ua, vb, -h, visit);
                                 emit_local(ua, vb, h, visit);
                             }
@@ -1564,34 +1933,35 @@ impl Scene {
                     }
                 }
             }
-            PrimPayload::Cut { base_idx, tools_start, tools_len, mask } => {
+            PrimPayload::Cut { base_idx, tools_start, tools_len, mask, .. } => {
                 let base = &self.cut_children[base_idx];
-                let margin = res;
                 if mask {
-                    self.sample_prim(base, res, window, &mut |x, y, z| {
+                    let base_margin = res + base.reach;
+                    self.sample_prim(base, noise, res, window, &mut |x, y, z| {
                         let mut neg_tool = -1e9f32;
                         for ti in tools_start..tools_start + tools_len {
-                            let td = -self.eval_prim(&self.cut_children[ti], x, y, z);
+                            let td = -self.eval_prim(&self.cut_children[ti], noise, x, y, z);
                             if td > neg_tool {
                                 neg_tool = td;
                             }
                         }
-                        if neg_tool <= margin {
+                        if neg_tool <= base_margin {
                             visit(x, y, z);
                         }
                     });
                     for ti in tools_start..tools_start + tools_len {
                         let tool = &self.cut_children[ti];
-                        self.sample_prim(tool, res, window, &mut |x, y, z| {
-                            if self.eval_prim(base, x, y, z) <= margin {
+                        let tool_margin = res + tool.reach;
+                        self.sample_prim(tool, noise, res, window, &mut |x, y, z| {
+                            if self.eval_prim(base, noise, x, y, z) <= tool_margin {
                                 visit(x, y, z);
                             }
                         });
                     }
                 } else {
-                    self.sample_prim(base, res, window, visit);
+                    self.sample_prim(base, noise, res, window, visit);
                     for ti in tools_start..tools_start + tools_len {
-                        self.sample_prim(&self.cut_children[ti], res, window, visit);
+                        self.sample_prim(&self.cut_children[ti], noise, res, window, visit);
                     }
                 }
             }
