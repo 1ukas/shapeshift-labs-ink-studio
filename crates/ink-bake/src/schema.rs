@@ -1,0 +1,42 @@
+pub const VERSION: u32 = 1;
+pub const MAGIC: u32 = 0x494E4B42;
+pub const SPLAT_STRIDE: usize = 16;
+pub const NORMAL_STRIDE: usize = 3;
+pub const LOD_VOXELS: [f32; 5] = [0.1, 0.2, 0.4, 0.8, 1.2];
+pub const HEADER_STRIDE: usize = 20;
+pub const LAYER_STRIDE: usize = 4;
+pub const PRIM_META_STRIDE: usize = 8;
+pub const PRIM_FLOAT_STRIDE: usize = 16;
+pub const MASK_POLY_STRIDE: usize = 8;
+pub const MATERIAL_STRIDE: usize = 8;
+
+pub const OP_BOX: u32 = 1;
+pub const OP_BALL: u32 = 2;
+pub const OP_LATHE: u32 = 3;
+pub const OP_TUBE: u32 = 4;
+pub const OP_TORUS: u32 = 5;
+pub const OP_EXTRUDE: u32 = 6;
+pub const OP_POINTED_ARCH: u32 = 7;
+pub const OP_VAULT: u32 = 8;
+pub const OP_HEIGHTFIELD: u32 = 9;
+pub const OP_VAULT_DOME: u32 = 10;
+
+pub const FLAG_NEG: u32 = 1;
+pub const FLAG_WHOLE: u32 = 2;
+pub const FLAG_GHOST: u32 = 4;
+pub const FLAG_HAS_AXES: u32 = 8;
+pub const FLAG_HAS_BUMP: u32 = 16;
+pub const FLAG_NO_SHADOW_CAST: u32 = 32;
+pub const FLAG_HAS_MAX_THICKNESS: u32 = 64;
+
+pub const CLAIM_TOUCH: f32 = 0.005;
+pub const CLAIM_PROBE: f32 = 0.04;
+pub const CLAIM_HALF_PROBE: f32 = 0.02;
+pub const CLAIM_SURFACE_EPS: f32 = 0.02;
+pub const CLAIM_DAB_CELL: f32 = 0.7;
+pub const CLAIM_DAB_NORMAL_DOT: f32 = 0.9;
+pub const CLAIM_DAB_REACH_FACTOR: f32 = 0.75;
+pub const CLAIM_HASH_PRIME_X: i32 = 73856093;
+pub const CLAIM_HASH_PRIME_Y: i32 = 19349663;
+pub const CLAIM_HASH_PRIME_Z: i32 = 83492791;
+pub const CLAIM_CLAIM_CELL: f32 = 4.0;
