@@ -29,7 +29,9 @@ function renderJs(schema) {
     `  primFloatStride: ${schema.primFloatStride},`,
     `  maskPolyStride: ${schema.maskPolyStride},`,
     `  materialStride: ${schema.materialStride},`,
+    `  configHeaderStride: ${schema.configHeaderStride},`,
     `  opcodes: ${freezeObj(schema.opcodes)},`,
+    `  patterns: ${freezeObj(schema.patterns)},`,
     `  primFlags: ${freezeObj(schema.primFlags)},`,
     `  surfaceClaims: ${freezeObj(schema.surfaceClaims)}`,
     '});',
@@ -51,10 +53,15 @@ function renderRust(schema) {
     `pub const PRIM_FLOAT_STRIDE: usize = ${schema.primFloatStride};`,
     `pub const MASK_POLY_STRIDE: usize = ${schema.maskPolyStride};`,
     `pub const MATERIAL_STRIDE: usize = ${schema.materialStride};`,
+    `pub const CONFIG_HEADER_STRIDE: usize = ${schema.configHeaderStride};`,
     ''
   ];
   for (const [name, value] of Object.entries(schema.opcodes)) {
     lines.push(`pub const OP_${name}: u32 = ${value};`);
+  }
+  lines.push('');
+  for (const [name, value] of Object.entries(schema.patterns)) {
+    lines.push(`pub const PAT_${name}: u32 = ${value};`);
   }
   lines.push('');
   for (const [name, value] of Object.entries(schema.primFlags)) {

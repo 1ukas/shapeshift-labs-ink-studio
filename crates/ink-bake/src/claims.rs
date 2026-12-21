@@ -243,6 +243,7 @@ pub struct LayerGrid {
     is_global: Vec<u8>,
     has_positive: Vec<u8>,
     everywhere: Vec<u32>,
+    oversized: Vec<u32>,
     grid_lo_x: i32,
     grid_lo_y: i32,
     grid_lo_z: i32,
@@ -269,6 +270,7 @@ impl LayerGrid {
             is_global: Vec::new(),
             has_positive: Vec::new(),
             everywhere: Vec::new(),
+            oversized: Vec::new(),
             grid_lo_x: 0,
             grid_lo_y: 0,
             grid_lo_z: 0,
@@ -299,6 +301,7 @@ impl LayerGrid {
         self.is_global[..count].fill(0);
         self.has_positive[..count].fill(0);
         self.everywhere.clear();
+        self.oversized.clear();
         self.cell_count = 0;
         self.sz_x = 0;
         self.sz_y = 0;
@@ -360,8 +363,17 @@ impl LayerGrid {
         (ix0, ix1, iy0, iy1, iz0, iz1)
     }
 
+    #[inline]
+    fn is_oversized(&self, i: usize) -> bool {
+        let sx = (self.hi_x[i] * INV_CELL).floor() as i64 - (self.lo_x[i] * INV_CELL).floor() as i64 + 1;
+        let sy = (self.hi_y[i] * INV_CELL).floor() as i64 - (self.lo_y[i] * INV_CELL).floor() as i64 + 1;
+        let sz = (self.hi_z[i] * INV_CELL).floor() as i64 - (self.lo_z[i] * INV_CELL).floor() as i64 + 1;
+        sx.saturating_mul(sy).saturating_mul(sz) > 16384
+    }
+
     pub fn build_grid(&mut self) {
         self.everywhere.clear();
+        self.oversized.clear();
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut min_z = f32::INFINITY;
@@ -376,6 +388,10 @@ impl LayerGrid {
                 continue;
             }
             if !self.is_finite_layer(i) {
+                continue;
+            }
+            if self.is_oversized(i) {
+                self.oversized.push(i as u32);
                 continue;
             }
             finite_count += 1;
@@ -417,7 +433,7 @@ impl LayerGrid {
         let sy = sz_y as usize;
         let sz = sz_z as usize;
         for i in 0..self.layer_count {
-            if !self.is_finite_layer(i) {
+            if !self.is_finite_layer(i) || self.is_oversized(i) {
                 continue;
             }
             let (ix0, ix1, iy0, iy1, iz0, iz1) = self.cell_span(i);
@@ -446,7 +462,7 @@ impl LayerGrid {
         self.cell_cursor[..total_cells].copy_from_slice(&self.cell_offsets[..total_cells]);
 
         for i in 0..self.layer_count {
-            if !self.is_finite_layer(i) {
+            if !self.is_finite_layer(i) || self.is_oversized(i) {
                 continue;
             }
             let idx = i as u32;
@@ -470,6 +486,21 @@ impl LayerGrid {
         let mut out_len = self.everywhere.len();
         if out_len > 0 {
             self.out_candidates[..out_len].copy_from_slice(&self.everywhere);
+        }
+        for &idx in &self.oversized {
+            let i = idx as usize;
+            unsafe {
+                if x >= *self.lo_x.get_unchecked(i)
+                    && x <= *self.hi_x.get_unchecked(i)
+                    && y >= *self.lo_y.get_unchecked(i)
+                    && y <= *self.hi_y.get_unchecked(i)
+                    && z >= *self.lo_z.get_unchecked(i)
+                    && z <= *self.hi_z.get_unchecked(i)
+                {
+                    *self.out_candidates.get_unchecked_mut(out_len) = idx;
+                    out_len += 1;
+                }
+            }
         }
         if self.cell_count == 0 {
             return out_len;
@@ -504,6 +535,11 @@ impl LayerGrid {
 
     pub fn candidates_ptr(&self) -> *const u32 {
         self.out_candidates.as_ptr()
+    }
+
+    #[inline]
+    pub fn candidates_slice(&self, count: usize) -> &[u32] {
+        &self.out_candidates[..count]
     }
 }
 

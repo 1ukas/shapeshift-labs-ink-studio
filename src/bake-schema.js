@@ -10,6 +10,7 @@ const BAKE_SCHEMA = Object.freeze({
   primFloatStride: 16,
   maskPolyStride: 8,
   materialStride: 8,
+  configHeaderStride: 12,
   opcodes: Object.freeze({
     BOX: 1,
     BALL: 2,
@@ -20,7 +21,17 @@ const BAKE_SCHEMA = Object.freeze({
     POINTED_ARCH: 7,
     VAULT: 8,
     HEIGHTFIELD: 9,
-    VAULT_DOME: 10
+    VAULT_DOME: 10,
+    POLY: 11,
+    CUT: 12
+  }),
+  patterns: Object.freeze({
+    FLAT: 0,
+    PATCHY: 1,
+    BRICK: 2,
+    WALL: 3,
+    MEADOW: 4,
+    SAND: 5
   }),
   primFlags: Object.freeze({
     NEG: 1,

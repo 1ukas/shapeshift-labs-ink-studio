@@ -153,6 +153,15 @@
           } else sample(A.concat(Bl));
         }
       };
+      if (typeof BAKE_SCHEMA !== 'undefined' && kind === 'cut' && A.length === 1 && A[0].ir && Bl.every(t => t.ir)) {
+        p.ir = {
+          opcode: BAKE_SCHEMA.opcodes.CUT,
+          r: 0,
+          mask: !!o.mask,
+          base: A[0],
+          tools: Bl
+        };
+      }
       return S.add(p, mat, Object.assign({ reach: r * 1.1 }, o));
     };
     S.fold = (p0, spec, o) => {
@@ -310,6 +319,9 @@
           }
         }
       };
+      if (typeof BAKE_SCHEMA !== 'undefined') {
+        p.ir = { opcode: BAKE_SCHEMA.opcodes.POLY, rd, faces };
+      }
       return S.add(p, mat, Object.assign({ reach: rd }, o));
     };
     const PHI = (1 + Math.sqrt(5)) / 2,
@@ -651,6 +663,9 @@
                 }
         }
       };
+      if (typeof BAKE_SCHEMA !== 'undefined') {
+        p.ir = { opcode: BAKE_SCHEMA.opcodes.EXTRUDE, loops, depth, rd, skipCaps: false, ax: o.ax || null };
+      }
       return S.add(p, mat, Object.assign({ reach: rd }, o));
     };
     // turned about the y axis through c: the outline's x is distance from the axis (keep it at or above 0), its y is height

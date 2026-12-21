@@ -20,8 +20,19 @@
     "POINTED_ARCH": 7,
     "VAULT": 8,
     "HEIGHTFIELD": 9,
-    "VAULT_DOME": 10
+    "VAULT_DOME": 10,
+    "POLY": 11,
+    "CUT": 12
   },
+  "patterns": {
+    "FLAT": 0,
+    "PATCHY": 1,
+    "BRICK": 2,
+    "WALL": 3,
+    "MEADOW": 4,
+    "SAND": 5
+  },
+  "configHeaderStride": 12,
   "primFlags": {
     "NEG": 1,
     "WHOLE": 2,

@@ -570,6 +570,9 @@ function makeSculpt(B, rest) {
     );
     if (measureBounds) localBounds(solid, c, [rx, ry, rz], o?.ax, true);
     solid.analytic = { kind: 'ellipsoid', center: c, radii: [rx, ry, rz], frame: o?.ax };
+    if (typeof BAKE_SCHEMA !== 'undefined') {
+      solid.ir = { opcode: BAKE_SCHEMA.opcodes.BALL, rx, ry, rz, ax: o?.ax || null };
+    }
     return solid;
   };
   // box: c is the centre, h the half-sizes, o.rd rounds the edges
@@ -667,6 +670,9 @@ function makeSculpt(B, rest) {
       const pad = solid.bump ? solid.bump[0] : 0;
       solid.aabb = [c[0] - hx - pad, c[1] - hy - pad, c[2] - hz - pad, c[0] + hx + pad, c[1] + hy + pad, c[2] + hz + pad];
     }
+    if (typeof BAKE_SCHEMA !== 'undefined') {
+      solid.ir = { opcode: BAKE_SCHEMA.opcodes.BOX, hx, hy, hz, rd, ax: o?.ax || null };
+    }
     return solid;
   };
   // turned solid: c is the centre of the base, h the height, rf the radius (a number, [bottom, top], or a function of 0..1)
@@ -717,6 +723,19 @@ function makeSculpt(B, rest) {
       o
     );
     if (measureBounds && (typeof rf !== 'function' || o?.maxRadius !== undefined)) localBounds(solid, cc, [rm, h / 2, rm], o?.ax);
+    if (typeof BAKE_SCHEMA !== 'undefined') {
+      let radii;
+      if (typeof rf === 'function') {
+        const n = 64;
+        radii = new Float32Array(n + 1);
+        for (let i = 0; i <= n; i++) radii[i] = fn(i / n);
+      } else if (rf.length) {
+        radii = [rf[0], rf[1]];
+      } else {
+        radii = [rf, rf];
+      }
+      solid.ir = { opcode: BAKE_SCHEMA.opcodes.LATHE, h, radii, ax: o?.ax || null };
+    }
     return solid;
   };
   // ring lying flat (turn it with o.ax)
@@ -743,6 +762,9 @@ function makeSculpt(B, rest) {
       o
     );
     solid.analytic = { kind: 'torus', center: c, major: R, minor: r, frame: o?.ax };
+    if (typeof BAKE_SCHEMA !== 'undefined') {
+      solid.ir = { opcode: BAKE_SCHEMA.opcodes.TORUS, major: R, minor: r, ax: o?.ax || null };
+    }
     return solid;
   };
   // limb or branch through a list of points; radius goes r0 -> r1, or is a function of 0..1
@@ -906,6 +928,16 @@ function makeSculpt(B, rest) {
         max[i] = Math.max(max[i], a + segment[7], b + segment[8]);
       }
       p.geometryBounds = { min, max };
+    }
+    if (typeof BAKE_SCHEMA !== 'undefined' && pts.length > 0) {
+      const p0 = pts[0];
+      const p1 = pts[pts.length - 1];
+      p.ir = {
+        opcode: BAKE_SCHEMA.opcodes.TUBE,
+        segs,
+        cap0: [p0[0], p0[1], p0[2], rf(0)],
+        cap1: [p1[0], p1[1], p1[2], rf(1)]
+      };
     }
     return add(p, mat, o);
   };

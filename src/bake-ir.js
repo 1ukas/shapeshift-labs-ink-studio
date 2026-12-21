@@ -1,6 +1,7 @@
 const BakeIR = (() => {
   const SCHEMA = typeof BAKE_SCHEMA !== 'undefined' ? BAKE_SCHEMA : require('./bake-schema.js');
   const OP = SCHEMA.opcodes;
+  const PAT = SCHEMA.patterns;
   const FLAG = SCHEMA.primFlags;
   const HEADER_STRIDE = SCHEMA.headerStride;
   const LAYER_STRIDE = SCHEMA.layerStride;
@@ -8,6 +9,7 @@ const BakeIR = (() => {
   const PRIM_FLOAT_STRIDE = SCHEMA.primFloatStride;
   const MASK_POLY_STRIDE = SCHEMA.maskPolyStride;
   const MATERIAL_STRIDE = SCHEMA.materialStride;
+  const CONFIG_HEADER_STRIDE = SCHEMA.configHeaderStride;
 
   const castBuf = new ArrayBuffer(4);
   const castF32 = new Float32Array(castBuf);
@@ -298,7 +300,7 @@ const BakeIR = (() => {
     });
   }
 
-  function heightfieldParams({ x0, z0, cell, cols, rows, heights, pits, pitDepth, masks, sampleHeight }) {
+  function heightfieldParams({ x0, z0, cell, cols, rows, heights, pits, pitDepth, masks, sampleHeight, sampleBounds }) {
     return {
       opcode: OP.HEIGHTFIELD,
       x0,
@@ -310,7 +312,8 @@ const BakeIR = (() => {
       pits: pits || new Float32Array(0),
       pitDepth,
       masks: masks || { count: 0, polys: new Uint32Array(0), verts: new Float32Array(0) },
-      sampleHeight: sampleHeight || null
+      sampleHeight: sampleHeight || null,
+      sampleBounds: sampleBounds || null
     };
   }
 
@@ -356,7 +359,7 @@ const BakeIR = (() => {
     return true;
   }
 
-  function writeIrExtra(extra, ir) {
+  function writeIrExtra(extra, ir, internMaterial) {
     if (!ir) return 0;
     const start = extra.length;
     if (ir.opcode === OP.VAULT) {
@@ -374,9 +377,15 @@ const BakeIR = (() => {
       extra.push(ir.half, ir.rise, ir.shift, ir.radius, ir.apexAngle, ir.thickness, ir.foot);
       pushAxes(extra, ir.ax);
     } else if (ir.opcode === OP.HEIGHTFIELD) {
+      if (ir.sampleHeight?.fill) ir.sampleHeight.fill();
       const pits = ir.pits || [];
       const h = ir.heights || [];
-      extra.push(ir.x0, ir.z0, ir.cell, ir.cols, ir.rows, ir.pitDepth, pits.length / 4);
+      const sb = ir.sampleBounds;
+      const sx0 = sb ? sb.x0 : ir.x0;
+      const sz0 = sb ? sb.z0 : ir.z0;
+      const sx1 = sb ? sb.x1 : ir.x0 + Math.max(0, ir.cols - 1) * ir.cell;
+      const sz1 = sb ? sb.z1 : ir.z0 + Math.max(0, ir.rows - 1) * ir.cell;
+      extra.push(ir.x0, ir.z0, ir.cell, ir.cols, ir.rows, ir.pitDepth, pits.length / 4, sx0, sz0, sx1, sz1);
       for (let i = 0; i < pits.length; i++) extra.push(pits[i]);
       for (let i = 0; i < h.length; i++) extra.push(Number.isNaN(h[i]) ? 0 : h[i]);
     } else if (ir.opcode === OP.EXTRUDE) {
@@ -396,9 +405,66 @@ const BakeIR = (() => {
     } else if (ir.opcode === OP.BALL) {
       extra.push(ir.rx, ir.ry, ir.rz);
       pushAxes(extra, ir.ax);
+    } else if (ir.opcode === OP.LATHE) {
+      const radii = ir.radii || [0, 0];
+      extra.push(ir.h ?? 0, radii.length);
+      for (let i = 0; i < radii.length; i++) extra.push(radii[i]);
+      pushAxes(extra, ir.ax);
+    } else if (ir.opcode === OP.TUBE) {
+      const segs = ir.segs || [];
+      extra.push(segs.length);
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        for (let j = 0; j < 11; j++) extra.push(s[j]);
+      }
+      const c0 = ir.cap0 || [0, 0, 0, 0];
+      const c1 = ir.cap1 || [0, 0, 0, 0];
+      extra.push(c0[0], c0[1], c0[2], c0[3], c1[0], c1[1], c1[2], c1[3]);
     } else if (ir.opcode === OP.TORUS) {
       extra.push(ir.major, ir.minor);
       pushAxes(extra, ir.ax);
+    } else if (ir.opcode === OP.POLY) {
+      const faces = ir.faces || [];
+      extra.push(ir.rd ?? 0, faces.length);
+      for (let i = 0; i < faces.length; i++) {
+        const f = faces[i];
+        extra.push(
+          f.n[0], f.n[1], f.n[2], f.d,
+          f.u[0], f.u[1], f.u[2],
+          f.v[0], f.v[1], f.v[2],
+          f.r
+        );
+      }
+    } else if (ir.opcode === OP.CUT) {
+      const children = [ir.base, ...(ir.tools || [])];
+      extra.push(ir.r ?? 0, ir.mask ? 1 : 0, children.length);
+      for (let i = 0; i < children.length; i++) {
+        const ch = children[i];
+        const chir = ch.ir;
+        let cflags = 0;
+        if (chir?.ax) cflags |= FLAG.HAS_AXES;
+        if (ch.bump) cflags |= FLAG.HAS_BUMP;
+        const bc = ch.bc || [0, 0, 0];
+        const br = Number.isFinite(ch.br) ? ch.br : 1e9;
+        const aabb = ch.aabb;
+        extra.push(
+          chir ? chir.opcode : 0,
+          cflags,
+          internMaterial ? internMaterial(ch.mat) : 0,
+          bc[0], bc[1], bc[2], br,
+          ch.k || 0,
+          ch.res || 0,
+          aabb ? aabb[0] : bc[0] - br,
+          aabb ? aabb[1] : bc[1] - br,
+          aabb ? aabb[2] : bc[2] - br,
+          aabb ? aabb[3] : bc[0] + br,
+          aabb ? aabb[4] : bc[1] + br,
+          aabb ? aabb[5] : bc[2] + br
+        );
+        const lenPos = extra.length;
+        extra.push(0);
+        extra[lenPos] = writeIrExtra(extra, chir, internMaterial);
+      }
     }
     return extra.length - start;
   }
@@ -415,6 +481,7 @@ const BakeIR = (() => {
     const matIds = new Map();
     let primCount = 0;
     let heightfieldCount = 0;
+    let unsupportedPrimCount = 0;
 
     function internOwner(label) {
       const key = label ?? null;
@@ -425,6 +492,20 @@ const BakeIR = (() => {
         ownerIds.set(key, id);
       }
       return id;
+    }
+
+    function pushRamp(arr) {
+      const len = Array.isArray(arr) ? arr.length : 0;
+      materialFloats.push(len);
+      for (let i = 0; i < len; i++) materialFloats.push(arr[i]);
+    }
+
+    function pushBrick(b) {
+      materialFloats.push(b.block, b.course, b.joint, b.facingUp ? 1 : 0);
+      pushRamp(b.mortar);
+      const tones = b.tones || [];
+      materialFloats.push(tones.length);
+      for (let i = 0; i < tones.length; i++) pushRamp(tones[i]);
     }
 
     function internMaterial(mat) {
@@ -441,19 +522,47 @@ const BakeIR = (() => {
       if (mat.skip) flags |= 2;
       if (mat.glass) flags |= 4;
       if (mat.omitFromProxy) flags |= 8;
-      const roughness = typeof mat.roughness === 'number' ? mat.roughness : 0;
-      const specular = typeof mat.specular === 'number' ? mat.specular : 0;
-      const emissive = typeof mat.v === 'number' ? mat.v : 0;
-      const opacity = typeof mat.a === 'number' ? mat.a : 1;
+      if (typeof mat.fat === 'number') flags |= 16;
+
+      let patternKind = PAT.FLAT;
+      const patternOffset = materialFloats.length;
+      const mir = mat.ir;
+      if (mir) {
+        if (mir.kind === 'patchy') {
+          patternKind = PAT.PATCHY;
+          materialFloats.push(mir.scale, mir.threshold);
+          pushRamp(mir.patch);
+          pushRamp(mir.base);
+        } else if (mir.kind === 'brick') {
+          patternKind = PAT.BRICK;
+          pushBrick(mir);
+        } else if (mir.kind === 'wall') {
+          patternKind = PAT.WALL;
+          materialFloats.push(mir.dx, mir.dz);
+          pushBrick(mir.inside);
+          pushBrick(mir.outside);
+        } else if (mir.kind === 'meadow') {
+          patternKind = PAT.MEADOW;
+          pushRamp(mir.grass);
+          pushRamp(mir.path);
+        } else if (mir.kind === 'sand') {
+          patternKind = PAT.SAND;
+          pushRamp(mir.shadow);
+          pushRamp(mir.sand);
+        }
+      }
+      const patternLen = materialFloats.length - patternOffset;
+      const fatVal = typeof mat.fat === 'number' ? mat.fat : 0;
+      const emVal = typeof mat.v === 'number' ? mat.v : 1;
       materials.push(
         rampOffset,
         ramp.length,
         flags,
-        f32Bits(roughness),
-        f32Bits(specular),
-        f32Bits(emissive),
-        f32Bits(opacity),
-        hashString(mat.materialId)
+        patternKind,
+        patternOffset,
+        patternLen,
+        f32Bits(fatVal),
+        f32Bits(emVal)
       );
       return id;
     }
@@ -465,6 +574,7 @@ const BakeIR = (() => {
         if (p.analytic.kind === 'ellipsoid') opcode = OP.BALL;
         else if (p.analytic.kind === 'torus') opcode = OP.TORUS;
       }
+      if (!opcode) unsupportedPrimCount++;
       let flags = 0;
       if (isNeg) flags |= FLAG.NEG;
       if (p.whole) flags |= FLAG.WHOLE;
@@ -477,7 +587,7 @@ const BakeIR = (() => {
       const extraOffset = extra.length;
       let extraCount = 0;
       if (ir) {
-        extraCount = writeIrExtra(extra, ir);
+        extraCount = writeIrExtra(extra, ir, internMaterial);
       } else if (p.analytic) {
         if (p.analytic.kind === 'ellipsoid') {
           const r = p.analytic.radii;
@@ -536,7 +646,7 @@ const BakeIR = (() => {
       return layerIndex;
     }
 
-    function finish(masks) {
+    function finish(masks, config) {
       const m = masks || { count: 0, polys: new Uint32Array(0), verts: new Float32Array(0) };
       const layerArr = Uint32Array.from(layers);
       const metaArr = Uint32Array.from(meta);
@@ -567,19 +677,21 @@ const BakeIR = (() => {
         maskVerts: m.verts,
         materials: matArr,
         materialFloats: matFloatArr,
-        owners
+        owners,
+        config: config || null,
+        unsupportedPrimCount
       };
     }
 
     return { recordLayer, finish };
   }
 
-  function encodeScene(taken, masks) {
+  function encodeScene(taken, masks, config) {
     const rec = createRecorder();
     for (let i = 0; i < taken.length; i++) {
       rec.recordLayer(taken[i].positive, taken[i].negative);
     }
-    return rec.finish(masks);
+    return rec.finish(masks, config);
   }
 
   function pack(ir) {
@@ -592,7 +704,15 @@ const BakeIR = (() => {
     const maskVertOffset = align8(maskPolyOffset + ir.maskPolys.byteLength);
     const materialOffset = align8(maskVertOffset + ir.maskVerts.byteLength);
     const materialFloatOffset = align8(materialOffset + ir.materials.byteLength);
-    const totalBytes = align8(materialFloatOffset + ir.materialFloats.byteLength);
+    let configOffset = 0;
+    let totalBytes = align8(materialFloatOffset + ir.materialFloats.byteLength);
+    const cfg = ir.config;
+    const palette = cfg?.palette || [];
+    const paths = cfg?.paths || [];
+    if (cfg) {
+      configOffset = totalBytes;
+      totalBytes = align8(configOffset + CONFIG_HEADER_STRIDE * 4 + palette.length * 4 + paths.length * 20);
+    }
 
     const buf = new ArrayBuffer(totalBytes);
     const header = new Uint32Array(buf, 0, HEADER_STRIDE);
@@ -605,7 +725,7 @@ const BakeIR = (() => {
     header[12] = maskVertOffset;
     header[14] = materialOffset;
     header[16] = materialFloatOffset;
-    header[18] = 0;
+    header[18] = configOffset;
     header[19] = totalBytes;
 
     new Uint32Array(buf, layerOffset, ir.layers.length).set(ir.layers);
@@ -616,6 +736,38 @@ const BakeIR = (() => {
     new Float32Array(buf, maskVertOffset, ir.maskVerts.length).set(ir.maskVerts);
     new Uint32Array(buf, materialOffset, ir.materials.length).set(ir.materials);
     new Float32Array(buf, materialFloatOffset, ir.materialFloats.length).set(ir.materialFloats);
+
+    if (cfg) {
+      const ch = new Uint32Array(buf, configOffset, CONFIG_HEADER_STRIDE);
+      const sun = cfg.sun || [-0.5, 0.8, 0.45];
+      ch[0] = palette.length;
+      ch[1] = paths.length;
+      ch[2] = f32Bits(sun[0]);
+      ch[3] = f32Bits(sun[1]);
+      ch[4] = f32Bits(sun[2]);
+      ch[5] = f32Bits(cfg.sunK ?? 0.72);
+      ch[6] = f32Bits(cfg.amb ?? 0.14);
+      ch[7] = f32Bits(cfg.sky ?? 0.26);
+      ch[8] = f32Bits(cfg.wob ?? 0.05);
+      ch[9] = f32Bits(cfg.fat ?? 0.46);
+      ch[10] = (cfg.seed ?? 3) >>> 0;
+      ch[11] = 0;
+      const palOut = new Uint32Array(buf, configOffset + CONFIG_HEADER_STRIDE * 4, palette.length);
+      for (let i = 0; i < palette.length; i++) {
+        const h = palette[i];
+        palOut[i] = ((h >> 16) & 255) + (((h >> 8) & 255) << 8) + ((h & 255) << 16);
+      }
+      const pathOut = new Float32Array(buf, configOffset + CONFIG_HEADER_STRIDE * 4 + palette.length * 4, paths.length * 5);
+      for (let i = 0; i < paths.length; i++) {
+        const p = paths[i];
+        const o = i * 5;
+        pathOut[o] = p.from[0];
+        pathOut[o + 1] = p.from[1];
+        pathOut[o + 2] = p.to[0];
+        pathOut[o + 3] = p.to[1];
+        pathOut[o + 4] = p.width * 0.5;
+      }
+    }
 
     return buf;
   }

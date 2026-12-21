@@ -1,0 +1,1601 @@
+use crate::schema;
+
+#[inline]
+pub fn floor_f32(x: f32) -> f32 {
+    x.floor()
+}
+
+#[inline]
+pub fn hypot2(a: f32, b: f32) -> f32 {
+    (a * a + b * b).sqrt()
+}
+
+#[inline]
+pub fn hypot3(a: f32, b: f32, c: f32) -> f32 {
+    (a * a + b * b + c * c).sqrt()
+}
+
+pub const INFINITE_SOLID_RADIUS: f32 = 1e8;
+
+#[derive(Clone, Copy)]
+pub struct Axes {
+    pub u: [f32; 3],
+    pub v: [f32; 3],
+    pub w: [f32; 3],
+}
+
+impl Axes {
+    #[inline]
+    pub fn from_slice(s: &[f32]) -> Self {
+        Self {
+            u: [s[0], s[1], s[2]],
+            v: [s[3], s[4], s[5]],
+            w: [s[6], s[7], s[8]],
+        }
+    }
+
+    #[inline]
+    pub fn to_local(&self, dx: f32, dy: f32, dz: f32) -> (f32, f32, f32) {
+        (
+            dx * self.u[0] + dy * self.u[1] + dz * self.u[2],
+            dx * self.v[0] + dy * self.v[1] + dz * self.v[2],
+            dx * self.w[0] + dy * self.w[1] + dz * self.w[2],
+        )
+    }
+
+    #[inline]
+    pub fn to_world(&self, cx: f32, cy: f32, cz: f32, a: f32, b: f32, d: f32) -> (f32, f32, f32) {
+        (
+            cx + self.u[0] * a + self.v[0] * b + self.w[0] * d,
+            cy + self.u[1] * a + self.v[1] * b + self.w[1] * d,
+            cz + self.u[2] * a + self.v[2] * b + self.w[2] * d,
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct Prim {
+    pub opcode: u32,
+    pub flags: u32,
+    pub owner_id: u32,
+    pub mat_id: u32,
+    pub group: u32,
+    pub bc: [f32; 3],
+    pub br: f32,
+    pub res: f32,
+    pub k: f32,
+    pub max_thickness: f32,
+    pub bump_amp: f32,
+    pub bump_freq: f32,
+    pub bump_phase: f32,
+    pub aabb: [f32; 6],
+    pub has_aabb: bool,
+    pub extra_off: usize,
+    pub extra_len: usize,
+    pub axes: Option<Axes>,
+    pub payload: PrimPayload,
+}
+
+#[derive(Clone)]
+pub enum PrimPayload {
+    None,
+    Box {
+        hx: f32,
+        hy: f32,
+        hz: f32,
+        rd: f32,
+    },
+    Ball {
+        rx: f32,
+        ry: f32,
+        rz: f32,
+        is_sphere: bool,
+    },
+    Lathe {
+        h: f32,
+        radii_off: usize,
+        radii_len: usize,
+    },
+    Tube {
+        segs_off: usize,
+        segs_len: usize,
+        cap0: [f32; 4],
+        cap1: [f32; 4],
+    },
+    Torus {
+        major: f32,
+        minor: f32,
+    },
+    Extrude {
+        depth: f32,
+        rd: f32,
+        skip_caps: bool,
+        loops_off: usize,
+        loops_len: usize,
+        lo: [f32; 2],
+        hi: [f32; 2],
+    },
+    Vault {
+        hx: f32,
+        hz: f32,
+        shift_x: f32,
+        radius_x: f32,
+        apex_x: f32,
+        shift_z: f32,
+        radius_z: f32,
+        apex_z: f32,
+        ra0: f32,
+        ra1: f32,
+        rd0: f32,
+        rd1: f32,
+        mid: [f32; 3],
+        thickness: f32,
+        foot: f32,
+        lift: f32,
+        patch_eps: f32,
+        arch_tol: f32,
+    },
+    VaultDome {
+        half: f32,
+        shift: f32,
+        radius: f32,
+        apex_angle: f32,
+        thickness: f32,
+        foot: f32,
+    },
+    Heightfield {
+        x0: f32,
+        z0: f32,
+        cell: f32,
+        cols: usize,
+        rows: usize,
+        pit_depth: f32,
+        pits_off: usize,
+        pits_len: usize,
+        heights_off: usize,
+        sx0: f32,
+        sz0: f32,
+        sx1: f32,
+        sz1: f32,
+    },
+    Poly {
+        rd: f32,
+        faces_off: usize,
+        faces_len: usize,
+    },
+    Cut {
+        base_idx: usize,
+        tools_start: usize,
+        tools_len: usize,
+        mask: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub struct LayerRange {
+    pub pos_start: usize,
+    pub pos_end: usize,
+    pub neg_start: usize,
+    pub neg_end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct MaskPoly {
+    pub start: usize,
+    pub count: usize,
+    pub zone: u32,
+    pub min_x: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_z: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Material {
+    pub ramp_off: usize,
+    pub ramp_len: usize,
+    pub flags: u32,
+    pub pattern_kind: u32,
+    pub pattern_off: usize,
+    pub pattern_len: usize,
+    pub fat: f32,
+    pub em_value: f32,
+}
+
+impl Material {
+    #[inline]
+    pub fn is_em(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+    #[inline]
+    pub fn is_skip(&self) -> bool {
+        (self.flags & 2) != 0
+    }
+    #[inline]
+    pub fn is_glass(&self) -> bool {
+        (self.flags & 4) != 0
+    }
+    #[inline]
+    pub fn is_omit_proxy(&self) -> bool {
+        (self.flags & 8) != 0
+    }
+    #[inline]
+    pub fn has_fat(&self) -> bool {
+        (self.flags & 16) != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PathSeg {
+    pub ax: f32,
+    pub az: f32,
+    pub bx: f32,
+    pub bz: f32,
+    pub half_w: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct PolyFace {
+    pub n: [f32; 3],
+    pub d: f32,
+    pub u: [f32; 3],
+    pub v: [f32; 3],
+    pub r: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct ExtrudeLoop {
+    pub start: usize,
+    pub count: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct TubeSeg {
+    pub s: [f32; 11],
+}
+
+pub struct Scene {
+    pub layers: Vec<LayerRange>,
+    pub prims: Vec<Prim>,
+    pub cut_children: Vec<Prim>,
+    pub extra_floats: Vec<f32>,
+    pub tube_segs: Vec<TubeSeg>,
+    pub poly_faces: Vec<PolyFace>,
+    pub extrude_loops: Vec<ExtrudeLoop>,
+    pub extrude_verts: Vec<[f32; 2]>,
+    pub mask_polys: Vec<MaskPoly>,
+    pub mask_verts: Vec<f32>,
+    pub materials: Vec<Material>,
+    pub material_floats: Vec<f32>,
+    pub palette: Vec<u32>,
+    pub paths: Vec<PathSeg>,
+    pub sun: [f32; 3],
+    pub sun_k: f32,
+    pub amb: f32,
+    pub sky: f32,
+    pub wob: f32,
+    pub fat: f32,
+    pub seed: u32,
+}
+
+impl Scene {
+    pub fn empty() -> Self {
+        Self {
+            layers: Vec::new(),
+            prims: Vec::new(),
+            cut_children: Vec::new(),
+            extra_floats: Vec::new(),
+            tube_segs: Vec::new(),
+            poly_faces: Vec::new(),
+            extrude_loops: Vec::new(),
+            extrude_verts: Vec::new(),
+            mask_polys: Vec::new(),
+            mask_verts: Vec::new(),
+            materials: Vec::new(),
+            material_floats: Vec::new(),
+            palette: Vec::new(),
+            paths: Vec::new(),
+            sun: [-0.5, 0.8, 0.45],
+            sun_k: 0.72,
+            amb: 0.14,
+            sky: 0.26,
+            wob: 0.05,
+            fat: 0.46,
+            seed: 3,
+        }
+    }
+
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let min_header = schema::HEADER_STRIDE * 4;
+        if bytes.len() < min_header {
+            return None;
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let read_f32 = |off: usize| -> f32 { f32::from_bits(read_u32(off)) };
+
+        let magic = read_u32(0);
+        let version = read_u32(4);
+        if magic != schema::MAGIC || version != schema::VERSION {
+            return None;
+        }
+
+        let layer_count = read_u32(2 * 4) as usize;
+        let layer_off = read_u32(3 * 4) as usize;
+        let prim_count = read_u32(4 * 4) as usize;
+        let prim_meta_off = read_u32(5 * 4) as usize;
+        let prim_float_off = read_u32(6 * 4) as usize;
+        let extra_count = read_u32(7 * 4) as usize;
+        let extra_off = read_u32(8 * 4) as usize;
+        let mask_count = read_u32(9 * 4) as usize;
+        let mask_poly_off = read_u32(10 * 4) as usize;
+        let mask_vert_count = read_u32(11 * 4) as usize;
+        let mask_vert_off = read_u32(12 * 4) as usize;
+        let mat_count = read_u32(13 * 4) as usize;
+        let mat_off = read_u32(14 * 4) as usize;
+        let mat_float_count = read_u32(15 * 4) as usize;
+        let mat_float_off = read_u32(16 * 4) as usize;
+        let config_off = read_u32(18 * 4) as usize;
+
+        let mut scene = Self::empty();
+
+        if extra_off + extra_count * 4 > bytes.len() {
+            return None;
+        }
+        scene.extra_floats.reserve(extra_count);
+        for i in 0..extra_count {
+            scene.extra_floats.push(read_f32(extra_off + i * 4));
+        }
+
+        scene.layers.reserve(layer_count);
+        for i in 0..layer_count {
+            let b = layer_off + i * schema::LAYER_STRIDE * 4;
+            scene.layers.push(LayerRange {
+                pos_start: read_u32(b) as usize,
+                pos_end: read_u32(b + 4) as usize,
+                neg_start: read_u32(b + 8) as usize,
+                neg_end: read_u32(b + 12) as usize,
+            });
+        }
+
+        scene.mask_polys.reserve(mask_count);
+        for i in 0..mask_count {
+            let b = mask_poly_off + i * schema::MASK_POLY_STRIDE * 4;
+            scene.mask_polys.push(MaskPoly {
+                start: read_u32(b) as usize,
+                count: read_u32(b + 4) as usize,
+                zone: read_u32(b + 8),
+                min_x: read_f32(b + 12),
+                min_z: read_f32(b + 16),
+                max_x: read_f32(b + 20),
+                max_z: read_f32(b + 24),
+                height: read_f32(b + 28),
+            });
+        }
+        scene.mask_verts.reserve(mask_vert_count);
+        for i in 0..mask_vert_count {
+            scene.mask_verts.push(read_f32(mask_vert_off + i * 4));
+        }
+
+        scene.materials.reserve(mat_count);
+        for i in 0..mat_count {
+            let b = mat_off + i * schema::MATERIAL_STRIDE * 4;
+            scene.materials.push(Material {
+                ramp_off: read_u32(b) as usize,
+                ramp_len: read_u32(b + 4) as usize,
+                flags: read_u32(b + 8),
+                pattern_kind: read_u32(b + 12),
+                pattern_off: read_u32(b + 16) as usize,
+                pattern_len: read_u32(b + 20) as usize,
+                fat: read_f32(b + 24),
+                em_value: read_f32(b + 28),
+            });
+        }
+        scene.material_floats.reserve(mat_float_count);
+        for i in 0..mat_float_count {
+            scene.material_floats.push(read_f32(mat_float_off + i * 4));
+        }
+
+        if config_off > 0 && config_off + schema::CONFIG_HEADER_STRIDE * 4 <= bytes.len() {
+            let pal_count = read_u32(config_off) as usize;
+            let path_count = read_u32(config_off + 4) as usize;
+            scene.sun = [
+                read_f32(config_off + 8),
+                read_f32(config_off + 12),
+                read_f32(config_off + 16),
+            ];
+            scene.sun_k = read_f32(config_off + 20);
+            scene.amb = read_f32(config_off + 24);
+            scene.sky = read_f32(config_off + 28);
+            scene.wob = read_f32(config_off + 32);
+            scene.fat = read_f32(config_off + 36);
+            scene.seed = read_u32(config_off + 40);
+
+            let pal_off = config_off + schema::CONFIG_HEADER_STRIDE * 4;
+            if pal_off + pal_count * 4 <= bytes.len() {
+                scene.palette.reserve(pal_count);
+                for i in 0..pal_count {
+                    scene.palette.push(read_u32(pal_off + i * 4));
+                }
+            }
+            let path_off = pal_off + pal_count * 4;
+            if path_off + path_count * 20 <= bytes.len() {
+                scene.paths.reserve(path_count);
+                for i in 0..path_count {
+                    let b = path_off + i * 20;
+                    scene.paths.push(PathSeg {
+                        ax: read_f32(b),
+                        az: read_f32(b + 4),
+                        bx: read_f32(b + 8),
+                        bz: read_f32(b + 12),
+                        half_w: read_f32(b + 16),
+                    });
+                }
+            }
+        }
+
+        scene.prims.reserve(prim_count);
+        for i in 0..prim_count {
+            let mb = prim_meta_off + i * schema::PRIM_META_STRIDE * 4;
+            let fb = prim_float_off + i * schema::PRIM_FLOAT_STRIDE * 4;
+            let opcode = read_u32(mb);
+            let flags = read_u32(mb + 4);
+            let owner_id = read_u32(mb + 12);
+            let mat_id = read_u32(mb + 16);
+            let e_off = read_u32(mb + 20) as usize;
+            let e_len = read_u32(mb + 24) as usize;
+            let group = read_u32(mb + 28);
+
+            let bc = [read_f32(fb), read_f32(fb + 4), read_f32(fb + 8)];
+            let br = read_f32(fb + 12);
+            let res = read_f32(fb + 16);
+            let k = read_f32(fb + 20);
+            let max_thickness = read_f32(fb + 24);
+            let bump_amp = read_f32(fb + 28);
+            let bump_freq = read_f32(fb + 32);
+            let bump_phase = read_f32(fb + 36);
+            let aabb = [
+                read_f32(fb + 40),
+                read_f32(fb + 44),
+                read_f32(fb + 48),
+                read_f32(fb + 52),
+                read_f32(fb + 56),
+                read_f32(fb + 60),
+            ];
+            let has_aabb = opcode == schema::OP_BOX || opcode == schema::OP_CUT;
+            let prim = scene.build_prim(
+                opcode, flags, owner_id, mat_id, group,
+                bc, br, res, k, max_thickness, bump_amp, bump_freq, bump_phase,
+                aabb, has_aabb, e_off, e_len,
+            );
+            scene.prims.push(prim);
+        }
+
+        Some(scene)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_prim(
+        &mut self,
+        opcode: u32,
+        flags: u32,
+        owner_id: u32,
+        mat_id: u32,
+        group: u32,
+        bc: [f32; 3],
+        br: f32,
+        res: f32,
+        k: f32,
+        max_thickness: f32,
+        bump_amp: f32,
+        bump_freq: f32,
+        bump_phase: f32,
+        aabb: [f32; 6],
+        has_aabb: bool,
+        e_off: usize,
+        e_len: usize,
+    ) -> Prim {
+        let has_axes = (flags & schema::FLAG_HAS_AXES) != 0;
+        let mut axes = None;
+        let mut payload = PrimPayload::None;
+        let ex = &self.extra_floats;
+
+        if e_off + e_len <= ex.len() {
+            match opcode {
+                schema::OP_BOX if e_len >= 4 => {
+                    let hx = ex[e_off];
+                    let hy = ex[e_off + 1];
+                    let hz = ex[e_off + 2];
+                    let rd = ex[e_off + 3];
+                    if has_axes && e_len >= 13 {
+                        axes = Some(Axes::from_slice(&ex[e_off + 4..e_off + 13]));
+                    }
+                    payload = PrimPayload::Box { hx, hy, hz, rd };
+                }
+                schema::OP_BALL if e_len >= 3 => {
+                    let rx = ex[e_off];
+                    let ry = ex[e_off + 1];
+                    let rz = ex[e_off + 2];
+                    if has_axes && e_len >= 12 {
+                        axes = Some(Axes::from_slice(&ex[e_off + 3..e_off + 12]));
+                    }
+                    payload = PrimPayload::Ball {
+                        rx,
+                        ry,
+                        rz,
+                        is_sphere: rx == ry && ry == rz,
+                    };
+                }
+                schema::OP_LATHE if e_len >= 2 => {
+                    let h = ex[e_off];
+                    let count = ex[e_off + 1] as usize;
+                    let r_off = e_off + 2;
+                    let after = r_off + count;
+                    if after <= e_off + e_len {
+                        if has_axes && e_len >= 2 + count + 9 {
+                            axes = Some(Axes::from_slice(&ex[after..after + 9]));
+                        }
+                        payload = PrimPayload::Lathe {
+                            h,
+                            radii_off: r_off,
+                            radii_len: count,
+                        };
+                    }
+                }
+                schema::OP_TUBE if e_len >= 9 => {
+                    let seg_count = ex[e_off] as usize;
+                    let need = 1 + seg_count * 11 + 8;
+                    if e_len >= need {
+                        let start = self.tube_segs.len();
+                        let mut p = e_off + 1;
+                        for _ in 0..seg_count {
+                            let mut s = [0.0f32; 11];
+                            s.copy_from_slice(&ex[p..p + 11]);
+                            self.tube_segs.push(TubeSeg { s });
+                            p += 11;
+                        }
+                        let cap0 = [ex[p], ex[p + 1], ex[p + 2], ex[p + 3]];
+                        let cap1 = [ex[p + 4], ex[p + 5], ex[p + 6], ex[p + 7]];
+                        payload = PrimPayload::Tube {
+                            segs_off: start,
+                            segs_len: seg_count,
+                            cap0,
+                            cap1,
+                        };
+                    }
+                }
+                schema::OP_TORUS if e_len >= 2 => {
+                    let major = ex[e_off];
+                    let minor = ex[e_off + 1];
+                    if has_axes && e_len >= 11 {
+                        axes = Some(Axes::from_slice(&ex[e_off + 2..e_off + 11]));
+                    }
+                    payload = PrimPayload::Torus { major, minor };
+                }
+                schema::OP_EXTRUDE if e_len >= 4 => {
+                    let depth = ex[e_off];
+                    let rd = ex[e_off + 1];
+                    let skip_caps = ex[e_off + 2] != 0.0;
+                    let loop_count = ex[e_off + 3] as usize;
+                    let mut p = e_off + 4;
+                    if has_axes && p + 9 <= e_off + e_len {
+                        axes = Some(Axes::from_slice(&ex[p..p + 9]));
+                        p += 9;
+                    }
+                    let loops_off = self.extrude_loops.len();
+                    let mut lo = [f32::INFINITY, f32::INFINITY];
+                    let mut hi = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+                    for _ in 0..loop_count {
+                        if p >= e_off + e_len {
+                            break;
+                        }
+                        let vc = ex[p] as usize;
+                        p += 1;
+                        let start = self.extrude_verts.len();
+                        for _ in 0..vc {
+                            if p + 1 >= e_off + e_len {
+                                break;
+                            }
+                            let u = ex[p];
+                            let v = ex[p + 1];
+                            if u < lo[0] { lo[0] = u; }
+                            if v < lo[1] { lo[1] = v; }
+                            if u > hi[0] { hi[0] = u; }
+                            if v > hi[1] { hi[1] = v; }
+                            self.extrude_verts.push([u, v]);
+                            p += 2;
+                        }
+                        self.extrude_loops.push(ExtrudeLoop {
+                            start,
+                            count: self.extrude_verts.len() - start,
+                        });
+                    }
+                    payload = PrimPayload::Extrude {
+                        depth,
+                        rd,
+                        skip_caps,
+                        loops_off,
+                        loops_len: self.extrude_loops.len() - loops_off,
+                        lo,
+                        hi,
+                    };
+                }
+                schema::OP_VAULT if e_len >= 21 => {
+                    if has_axes && e_len >= 30 {
+                        axes = Some(Axes::from_slice(&ex[e_off + 21..e_off + 30]));
+                    }
+                    payload = PrimPayload::Vault {
+                        hx: ex[e_off],
+                        hz: ex[e_off + 1],
+                        shift_x: ex[e_off + 3],
+                        radius_x: ex[e_off + 4],
+                        apex_x: ex[e_off + 5],
+                        shift_z: ex[e_off + 6],
+                        radius_z: ex[e_off + 7],
+                        apex_z: ex[e_off + 8],
+                        ra0: ex[e_off + 9],
+                        ra1: ex[e_off + 10],
+                        rd0: ex[e_off + 11],
+                        rd1: ex[e_off + 12],
+                        mid: [ex[e_off + 13], ex[e_off + 14], ex[e_off + 15]],
+                        thickness: ex[e_off + 16],
+                        foot: ex[e_off + 17],
+                        lift: ex[e_off + 18],
+                        patch_eps: ex[e_off + 19],
+                        arch_tol: ex[e_off + 20],
+                    };
+                }
+                schema::OP_VAULT_DOME if e_len >= 7 => {
+                    if has_axes && e_len >= 16 {
+                        axes = Some(Axes::from_slice(&ex[e_off + 7..e_off + 16]));
+                    }
+                    payload = PrimPayload::VaultDome {
+                        half: ex[e_off],
+                        shift: ex[e_off + 2],
+                        radius: ex[e_off + 3],
+                        apex_angle: ex[e_off + 4],
+                        thickness: ex[e_off + 5],
+                        foot: ex[e_off + 6],
+                    };
+                }
+                schema::OP_HEIGHTFIELD if e_len >= 11 => {
+                    let x0 = ex[e_off];
+                    let z0 = ex[e_off + 1];
+                    let cell = ex[e_off + 2];
+                    let cols = ex[e_off + 3] as usize;
+                    let rows = ex[e_off + 4] as usize;
+                    let pit_depth = ex[e_off + 5];
+                    let pit_count = ex[e_off + 6] as usize;
+                    let sx0 = ex[e_off + 7];
+                    let sz0 = ex[e_off + 8];
+                    let sx1 = ex[e_off + 9];
+                    let sz1 = ex[e_off + 10];
+                    let pits_off = e_off + 11;
+                    let heights_off = pits_off + pit_count * 4;
+                    payload = PrimPayload::Heightfield {
+                        x0,
+                        z0,
+                        cell,
+                        cols,
+                        rows,
+                        pit_depth,
+                        pits_off,
+                        pits_len: pit_count,
+                        heights_off,
+                        sx0,
+                        sz0,
+                        sx1,
+                        sz1,
+                    };
+                }
+                schema::OP_POLY if e_len >= 2 => {
+                    let rd = ex[e_off];
+                    let fc = ex[e_off + 1] as usize;
+                    let start = self.poly_faces.len();
+                    let mut p = e_off + 2;
+                    for _ in 0..fc {
+                        if p + 10 >= e_off + e_len {
+                            break;
+                        }
+                        self.poly_faces.push(PolyFace {
+                            n: [ex[p], ex[p + 1], ex[p + 2]],
+                            d: ex[p + 3],
+                            u: [ex[p + 4], ex[p + 5], ex[p + 6]],
+                            v: [ex[p + 7], ex[p + 8], ex[p + 9]],
+                            r: ex[p + 10],
+                        });
+                        p += 11;
+                    }
+                    payload = PrimPayload::Poly {
+                        rd,
+                        faces_off: start,
+                        faces_len: self.poly_faces.len() - start,
+                    };
+                }
+                schema::OP_CUT if e_len >= 3 => {
+                    let mask = self.extra_floats[e_off + 1] != 0.0;
+                    let child_count = self.extra_floats[e_off + 2] as usize;
+                    let mut p = e_off + 3;
+                    let mut base_idx = usize::MAX;
+                    let tools_start = self.cut_children.len();
+                    let mut actual_tools = 0usize;
+                    for ci in 0..child_count {
+                        if p + 15 >= e_off + e_len {
+                            break;
+                        }
+                        let c_op = self.extra_floats[p] as u32;
+                        let c_flags = self.extra_floats[p + 1] as u32;
+                        let c_mat = self.extra_floats[p + 2] as u32;
+                        let c_bc = [
+                            self.extra_floats[p + 3],
+                            self.extra_floats[p + 4],
+                            self.extra_floats[p + 5],
+                        ];
+                        let c_br = self.extra_floats[p + 6];
+                        let c_k = self.extra_floats[p + 7];
+                        let c_res = self.extra_floats[p + 8];
+                        let c_aabb = [
+                            self.extra_floats[p + 9],
+                            self.extra_floats[p + 10],
+                            self.extra_floats[p + 11],
+                            self.extra_floats[p + 12],
+                            self.extra_floats[p + 13],
+                            self.extra_floats[p + 14],
+                        ];
+                        let c_elen = self.extra_floats[p + 15] as usize;
+                        let c_eoff = p + 16;
+                        p = c_eoff + c_elen;
+                        let child = self.build_prim(
+                            c_op, c_flags, owner_id, c_mat, group,
+                            c_bc, c_br, c_res, c_k, 0.0, 0.0, 0.0, 0.0,
+                            c_aabb, c_op == schema::OP_BOX, c_eoff, c_elen,
+                        );
+                        let idx = self.cut_children.len();
+                        self.cut_children.push(child);
+                        if ci == 0 {
+                            base_idx = idx;
+                        } else {
+                            actual_tools += 1;
+                        }
+                    }
+                    if base_idx != usize::MAX {
+                        payload = PrimPayload::Cut {
+                            base_idx,
+                            tools_start: tools_start + 1,
+                            tools_len: actual_tools,
+                            mask,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Prim {
+            opcode,
+            flags,
+            owner_id,
+            mat_id,
+            group,
+            bc,
+            br,
+            res,
+            k,
+            max_thickness,
+            bump_amp,
+            bump_freq,
+            bump_phase,
+            aabb,
+            has_aabb,
+            extra_off: e_off,
+            extra_len: e_len,
+            axes,
+            payload,
+        }
+    }
+
+    #[inline]
+    pub fn material(&self, mat_id: u32) -> Option<&Material> {
+        if mat_id == 0 {
+            return None;
+        }
+        self.materials.get((mat_id - 1) as usize)
+    }
+
+    #[inline]
+    pub fn is_in_pit(&self, pits_off: usize, pits_len: usize, x: f32, z: f32) -> bool {
+        let ex = &self.extra_floats;
+        for i in 0..pits_len {
+            let b = pits_off + i * 4;
+            if x >= ex[b] && x <= ex[b + 1] && z >= ex[b + 2] && z <= ex[b + 3] {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn eval_heightfield(&self, hf: &PrimPayload, x: f32, z: f32) -> f32 {
+        let PrimPayload::Heightfield {
+            x0, z0, cell, cols, rows, pit_depth, pits_off, pits_len, heights_off, ..
+        } = *hf else {
+            return 0.0;
+        };
+        if self.is_in_pit(pits_off, pits_len, x, z) {
+            return pit_depth;
+        }
+        if cols < 2 || rows < 2 {
+            return 0.0;
+        }
+        let u = ((x - x0) / cell).clamp(0.0, (cols - 1) as f32 - 0.001);
+        let v = ((z - z0) / cell).clamp(0.0, (rows - 1) as f32 - 0.001);
+        let c = u.floor() as usize;
+        let r = v.floor() as usize;
+        let fu = u - c as f32;
+        let fv = v - r as f32;
+        let i = heights_off + r * cols + c;
+        let ex = &self.extra_floats;
+        let top = ex[i] * (1.0 - fu) + ex[i + 1] * fu;
+        let bot = ex[i + cols] * (1.0 - fu) + ex[i + cols + 1] * fu;
+        top * (1.0 - fv) + bot * fv
+    }
+
+    #[inline]
+    fn eval_lathe_radius(&self, radii_off: usize, radii_len: usize, t: f32) -> f32 {
+        if radii_len == 0 {
+            return 0.0;
+        }
+        if radii_len == 1 {
+            return self.extra_floats[radii_off];
+        }
+        if radii_len == 2 {
+            let r0 = self.extra_floats[radii_off];
+            let r1 = self.extra_floats[radii_off + 1];
+            return r0 + (r1 - r0) * t;
+        }
+        let max_idx = (radii_len - 1) as f32;
+        let ft = (t * max_idx).clamp(0.0, max_idx);
+        let i0 = ft.floor() as usize;
+        let i1 = (i0 + 1).min(radii_len - 1);
+        let f = ft - i0 as f32;
+        let r0 = self.extra_floats[radii_off + i0];
+        let r1 = self.extra_floats[radii_off + i1];
+        r0 + (r1 - r0) * f
+    }
+
+    #[inline]
+    fn sd2(&self, loops_off: usize, loops_len: usize, x: f32, y: f32) -> f32 {
+        let mut d_sq = 1e18f32;
+        let mut inside = false;
+        for li in loops_off..loops_off + loops_len {
+            let lp = self.extrude_loops[li];
+            let n = lp.count;
+            if n == 0 {
+                continue;
+            }
+            for a in 0..n {
+                let p = self.extrude_verts[lp.start + a];
+                let q = self.extrude_verts[lp.start + if a + 1 == n { 0 } else { a + 1 }];
+                let ex = q[0] - p[0];
+                let ey = q[1] - p[1];
+                let wx = x - p[0];
+                let wy = y - p[1];
+                let denom = ex * ex + ey * ey;
+                let t = if denom != 0.0 {
+                    ((wx * ex + wy * ey) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = wx - ex * t;
+                let dy = wy - ey * t;
+                let dd = dx * dx + dy * dy;
+                if dd < d_sq {
+                    d_sq = dd;
+                }
+                if (p[1] <= y) != (q[1] <= y) && x < p[0] + ((y - p[1]) / (q[1] - p[1])) * ex {
+                    inside = !inside;
+                }
+            }
+        }
+        let dist = d_sq.sqrt();
+        if inside { -dist } else { dist }
+    }
+
+    #[inline]
+    pub fn scan_segments(&self, segs_off: usize, segs_len: usize, x: f32, y: f32, z: f32) -> f32 {
+        let segs = &self.tube_segs[segs_off..segs_off + segs_len];
+        #[cfg(target_arch = "wasm32")]
+        {
+            use core::arch::wasm32::*;
+            let mut best_v = f32x4_splat(1e9);
+            let xv = f32x4_splat(x);
+            let yv = f32x4_splat(y);
+            let zv = f32x4_splat(z);
+            let zero = f32x4_splat(0.0);
+            let one = f32x4_splat(1.0);
+            let mut i = 0usize;
+            while i + 4 <= segs_len {
+                let s0 = &segs[i].s;
+                let s1 = &segs[i + 1].s;
+                let s2 = &segs[i + 2].s;
+                let s3 = &segs[i + 3].s;
+                let px = f32x4_sub(xv, f32x4(s0[0], s1[0], s2[0], s3[0]));
+                let py = f32x4_sub(yv, f32x4(s0[1], s1[1], s2[1], s3[1]));
+                let pz = f32x4_sub(zv, f32x4(s0[2], s1[2], s2[2], s3[2]));
+                let bx = f32x4(s0[3], s1[3], s2[3], s3[3]);
+                let by = f32x4(s0[4], s1[4], s2[4], s3[4]);
+                let bz = f32x4(s0[5], s1[5], s2[5], s3[5]);
+                let r_start = f32x4(s0[7], s1[7], s2[7], s3[7]);
+                let inv_l2 = f32x4(s0[9], s1[9], s2[9], s3[9]);
+                let r_diff = f32x4(s0[10], s1[10], s2[10], s3[10]);
+
+                let dot = f32x4_add(
+                    f32x4_add(f32x4_mul(px, bx), f32x4_mul(py, by)),
+                    f32x4_mul(pz, bz),
+                );
+                let t = f32x4_min(f32x4_max(f32x4_mul(dot, inv_l2), zero), one);
+                let dx = f32x4_sub(px, f32x4_mul(bx, t));
+                let dy = f32x4_sub(py, f32x4_mul(by, t));
+                let dz = f32x4_sub(pz, f32x4_mul(bz, t));
+                let d2 = f32x4_add(
+                    f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy)),
+                    f32x4_mul(dz, dz),
+                );
+                let r = f32x4_add(r_start, f32x4_mul(r_diff, t));
+                let q = f32x4_sub(f32x4_sqrt(d2), r);
+                best_v = f32x4_min(best_v, q);
+                i += 4;
+            }
+            let mut d = f32x4_extract_lane::<0>(best_v)
+                .min(f32x4_extract_lane::<1>(best_v))
+                .min(f32x4_extract_lane::<2>(best_v))
+                .min(f32x4_extract_lane::<3>(best_v));
+            while i < segs_len {
+                let s = &segs[i].s;
+                let px = x - s[0];
+                let py = y - s[1];
+                let pz = z - s[2];
+                let t = ((px * s[3] + py * s[4] + pz * s[5]) * s[9]).clamp(0.0, 1.0);
+                let dx = px - s[3] * t;
+                let dy = py - s[4] * t;
+                let dz = pz - s[5] * t;
+                let q = (dx * dx + dy * dy + dz * dz).sqrt() - (s[7] + s[10] * t);
+                if q < d {
+                    d = q;
+                }
+                i += 1;
+            }
+            d
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut d = 1e9f32;
+            for seg in segs {
+                let s = &seg.s;
+                let px = x - s[0];
+                let py = y - s[1];
+                let pz = z - s[2];
+                let t = ((px * s[3] + py * s[4] + pz * s[5]) * s[9]).clamp(0.0, 1.0);
+                let dx = px - s[3] * t;
+                let dy = py - s[4] * t;
+                let dz = pz - s[5] * t;
+                let q = (dx * dx + dy * dy + dz * dz).sqrt() - (s[7] + s[10] * t);
+                if q < d {
+                    d = q;
+                }
+            }
+            d
+        }
+    }
+
+    #[inline]
+    pub fn eval_prim(&self, p: &Prim, x: f32, y: f32, z: f32) -> f32 {
+        match p.payload {
+            PrimPayload::Box { hx, hy, hz, rd } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (lx, ly, lz) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                let qx = lx.abs() - (hx - rd);
+                let qy = ly.abs() - (hy - rd);
+                let qz = lz.abs() - (hz - rd);
+                let mx = qx.max(0.0);
+                let my = qy.max(0.0);
+                let mz = qz.max(0.0);
+                let inner = qx.max(qy).max(qz);
+                (mx * mx + my * my + mz * mz).sqrt() + inner.min(0.0) - rd
+            }
+            PrimPayload::Ball { rx, ry, rz, is_sphere } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (lx, ly, lz) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                if is_sphere {
+                    hypot3(lx, ly, lz) - rx
+                } else {
+                    let x0 = lx / rx;
+                    let y0 = ly / ry;
+                    let z0 = lz / rz;
+                    let k0 = hypot3(x0, y0, z0);
+                    let k1 = hypot3(x0 / rx, y0 / ry, z0 / rz);
+                    if k1 > 1e-9 {
+                        k0 * (k0 - 1.0) / k1
+                    } else {
+                        -rx.min(ry).min(rz)
+                    }
+                }
+            }
+            PrimPayload::Lathe { h, radii_off, radii_len } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (lx, ly, lz) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                let tc = (ly / h + 0.5).clamp(0.0, 1.0);
+                let dr = (hypot2(lx, lz) - self.eval_lathe_radius(radii_off, radii_len, tc)) * 0.8;
+                let ady = ly.abs() - h * 0.5;
+                let mx = dr.max(0.0);
+                let my = ady.max(0.0);
+                let inner = dr.max(ady);
+                inner.min(0.0) + hypot2(mx, my)
+            }
+            PrimPayload::Tube { segs_off, segs_len, .. } => {
+                self.scan_segments(segs_off, segs_len, x, y, z)
+            }
+            PrimPayload::Torus { major, minor } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (lx, ly, lz) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                let q = hypot2(lx, lz) - major;
+                hypot2(q, ly) - minor
+            }
+            PrimPayload::Extrude { depth, rd, loops_off, loops_len, .. } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (lx, ly, lz) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                let d2 = self.sd2(loops_off, loops_len, lx, ly) + rd;
+                let adz = lz.abs() - depth * 0.5 + rd;
+                d2.max(adz).min(0.0) + hypot2(d2.max(0.0), adz.max(0.0)) - rd
+            }
+            PrimPayload::Vault {
+                hx, hz, shift_x, radius_x, shift_z, radius_z,
+                ra0, ra1, rd0, rd1, mid, thickness, foot, ..
+            } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (lx, ly, lz) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                let a = lx + mid[0];
+                let b = ly + mid[1];
+                let d = lz + mid[2];
+                let gx = hypot2(a.abs() + shift_x, b) - radius_x;
+                let gz = hypot2(d.abs() + shift_z, b) - radius_z;
+                let g = gx.min(gz);
+                (-g)
+                    .max(g - thickness)
+                    .max(-b - foot)
+                    .max(ra0 - a)
+                    .max(a - ra1)
+                    .max(rd0 - d)
+                    .max(d - rd1)
+                    .max(a.abs() - hx)
+                    .max(d.abs() - hz)
+            }
+            PrimPayload::VaultDome { half, shift, radius, thickness, foot, .. } => {
+                let dx = x - p.bc[0];
+                let dy = y - p.bc[1];
+                let dz = z - p.bc[2];
+                let (a, b, d) = match p.axes {
+                    Some(ax) => ax.to_local(dx, dy, dz),
+                    None => (dx, dy, dz),
+                };
+                let radial = hypot2(a, d);
+                let g = hypot2(radial + shift, b) - radius;
+                (-g)
+                    .max(g - thickness)
+                    .max(-b - foot)
+                    .max(radial - half)
+                    .max(-a - foot)
+            }
+            PrimPayload::Heightfield { .. } => {
+                (y - self.eval_heightfield(&p.payload, x, z)) * 0.7
+            }
+            PrimPayload::Poly { rd, faces_off, faces_len } => {
+                let a = x - p.bc[0];
+                let b = y - p.bc[1];
+                let e = z - p.bc[2];
+                let mut m = -1e9f32;
+                for f in &self.poly_faces[faces_off..faces_off + faces_len] {
+                    let q = f.n[0] * a + f.n[1] * b + f.n[2] * e - (f.d - rd);
+                    if q > m {
+                        m = q;
+                    }
+                }
+                m - rd
+            }
+            PrimPayload::Cut { base_idx, tools_start, tools_len, .. } => {
+                let mut d = self.eval_prim(&self.cut_children[base_idx], x, y, z);
+                for ti in tools_start..tools_start + tools_len {
+                    let td = -self.eval_prim(&self.cut_children[ti], x, y, z);
+                    if td > d {
+                        d = td;
+                    }
+                }
+                d
+            }
+            PrimPayload::None => 1e9,
+        }
+    }
+
+    #[inline]
+    pub fn cut_material_at(&self, p: &Prim, x: f32, y: f32, z: f32) -> u32 {
+        if let PrimPayload::Cut { base_idx, tools_start, tools_len, .. } = p.payload {
+            let mut best = self.eval_prim(&self.cut_children[base_idx], x, y, z);
+            let mut mat = p.mat_id;
+            for ti in tools_start..tools_start + tools_len {
+                let tool = &self.cut_children[ti];
+                let depth = -self.eval_prim(tool, x, y, z);
+                if depth > best + 1e-7 {
+                    best = depth;
+                    if tool.mat_id != 0 {
+                        mat = tool.mat_id;
+                    }
+                }
+            }
+            mat
+        } else {
+            p.mat_id
+        }
+    }
+
+    #[inline]
+    pub fn zone_at(&self, x: f32, z: f32) -> i32 {
+        for mp in self.mask_polys.iter().rev() {
+            if x < mp.min_x || z < mp.min_z || x > mp.max_x || z > mp.max_z {
+                continue;
+            }
+            if self.point_in_mask_poly(mp.start, mp.count, x, z) {
+                return mp.zone as i32;
+            }
+        }
+        -1
+    }
+
+    #[inline]
+    pub fn space_height_zone_at(&self, x: f32, z: f32) -> Option<(u32, f32)> {
+        for mp in self.mask_polys.iter().rev() {
+            if x < mp.min_x || z < mp.min_z || x > mp.max_x || z > mp.max_z {
+                continue;
+            }
+            if self.point_in_mask_poly(mp.start, mp.count, x, z) {
+                return Some((mp.zone, mp.height));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn mask_at(&self, x: f32, y: f32, z: f32) -> f32 {
+        for mp in self.mask_polys.iter().rev() {
+            if x < mp.min_x || z < mp.min_z || x > mp.max_x || z > mp.max_z {
+                continue;
+            }
+            if self.point_in_mask_poly(mp.start, mp.count, x, z) {
+                return if mp.zone == 1 && y < mp.height { 0.0 } else { 1.0 };
+            }
+        }
+        1.0
+    }
+
+    #[inline]
+    fn point_in_mask_poly(&self, start: usize, count: usize, x: f32, z: f32) -> bool {
+        let mut inside = false;
+        let end = start + count * 2;
+        let mut j = end - 2;
+        let mut i = start;
+        let v = &self.mask_verts;
+        while i < end {
+            let ax = v[i];
+            let az = v[i + 1];
+            let bx = v[j];
+            let bz = v[j + 1];
+            if (az > z) != (bz > z) && x < (bx - ax) * (z - az) / (bz - az) + ax {
+                inside = !inside;
+            }
+            j = i;
+            i += 2;
+        }
+        inside
+    }
+
+    #[inline]
+    pub fn fib(k: usize, n: usize) -> (f32, f32, f32) {
+        let y = 1.0 - (2.0 * (k as f32 + 0.5)) / n as f32;
+        let r = (1.0 - y * y).max(0.0).sqrt();
+        let a = k as f32 * 2.399963;
+        (r * a.cos(), y, r * a.sin())
+    }
+
+    #[inline]
+    fn sample_arch_outline(shift: f32, radius: f32, apex_angle: f32, step: f32, lift: f32, mut visit: impl FnMut(f32, f32)) {
+        let reach = radius + lift;
+        let n = ((reach * apex_angle) / step).ceil().max(2.0) as usize;
+        let inv_n = 1.0 / n as f32;
+        for i in 0..=n {
+            let a = apex_angle * (i as f32 * inv_n);
+            visit(-(reach * a.cos() - shift), reach * a.sin());
+        }
+        for i in (0..n).rev() {
+            let a = apex_angle * (i as f32 * inv_n);
+            visit(reach * a.cos() - shift, reach * a.sin());
+        }
+    }
+
+    pub fn sample_prim(
+        &self,
+        p: &Prim,
+        res: f32,
+        window: Option<[f32; 4]>,
+        visit: &mut dyn FnMut(f32, f32, f32),
+    ) {
+        let emit_local = |a: f32, b: f32, d: f32, v: &mut dyn FnMut(f32, f32, f32)| {
+            let (wx, wy, wz) = match p.axes {
+                Some(ax) => ax.to_world(p.bc[0], p.bc[1], p.bc[2], a, b, d),
+                None => (p.bc[0] + a, p.bc[1] + b, p.bc[2] + d),
+            };
+            v(wx, wy, wz);
+        };
+
+        match p.payload {
+            PrimPayload::Ball { rx, ry, rz, .. } => {
+                let area = 1.3 * 4.0 * core::f32::consts::PI
+                    * (((rx * ry).powf(1.6) + (rx * rz).powf(1.6) + (ry * rz).powf(1.6)) / 3.0).powf(0.625);
+                let n = (area / (res * res)).ceil() as usize;
+                for i in 0..n {
+                    let (dx, dy, dz) = Self::fib(i, n);
+                    emit_local(dx * rx, dy * ry, dz * rz, visit);
+                }
+            }
+            PrimPayload::Box { hx, hy, hz, .. } => {
+                let hs = [hx, hy, hz];
+                let wb = if p.axes.is_none() { window } else { None };
+                for a in 0..3 {
+                    let b = (a + 1) % 3;
+                    let c2 = (a + 2) % 3;
+                    let nb = ((2.0 * hs[b]) / res).round().max(1.0) as i32;
+                    let nc = ((2.0 * hs[c2]) / res).round().max(1.0) as i32;
+                    let mut i0 = 0i32;
+                    let mut i1 = nb - 1;
+                    let mut j0 = 0i32;
+                    let mut j1 = nc - 1;
+                    let mut sg0 = -1i32;
+                    let mut sg1 = 1i32;
+                    if let Some([wx0, wz0, wx1, wz1]) = wb {
+                        if a == 0 {
+                            if p.bc[0] - hs[0] < wx0 { sg0 = 1; }
+                            if p.bc[0] + hs[0] >= wx1 { sg1 = -1; }
+                        } else if a == 2 {
+                            if p.bc[2] - hs[2] < wz0 { sg0 = 1; }
+                            if p.bc[2] + hs[2] >= wz1 { sg1 = -1; }
+                        }
+                        if b == 0 {
+                            i0 = i0.max((((wx0 - p.bc[0]) / hs[0] + 1.0) * 0.5 * nb as f32 - 0.5).floor() as i32);
+                            i1 = i1.min((((wx1 - p.bc[0]) / hs[0] + 1.0) * 0.5 * nb as f32 - 0.5).ceil() as i32);
+                        } else if b == 2 {
+                            i0 = i0.max((((wz0 - p.bc[2]) / hs[2] + 1.0) * 0.5 * nb as f32 - 0.5).floor() as i32);
+                            i1 = i1.min((((wz1 - p.bc[2]) / hs[2] + 1.0) * 0.5 * nb as f32 - 0.5).ceil() as i32);
+                        }
+                        if c2 == 0 {
+                            j0 = j0.max((((wx0 - p.bc[0]) / hs[0] + 1.0) * 0.5 * nc as f32 - 0.5).floor() as i32);
+                            j1 = j1.min((((wx1 - p.bc[0]) / hs[0] + 1.0) * 0.5 * nc as f32 - 0.5).ceil() as i32);
+                        } else if c2 == 2 {
+                            j0 = j0.max((((wz0 - p.bc[2]) / hs[2] + 1.0) * 0.5 * nc as f32 - 0.5).floor() as i32);
+                            j1 = j1.min((((wz1 - p.bc[2]) / hs[2] + 1.0) * 0.5 * nc as f32 - 0.5).ceil() as i32);
+                        }
+                    }
+                    let mut q = [0.0f32; 3];
+                    for i in i0..=i1 {
+                        q[b] = (((i as f32 + 0.5) / nb as f32) * 2.0 - 1.0) * hs[b];
+                        for j in j0..=j1 {
+                            q[c2] = (((j as f32 + 0.5) / nc as f32) * 2.0 - 1.0) * hs[c2];
+                            let mut sg = sg0;
+                            while sg <= sg1 {
+                                q[a] = sg as f32 * hs[a];
+                                emit_local(q[0], q[1], q[2], visit);
+                                sg += 2;
+                            }
+                        }
+                    }
+                }
+            }
+            PrimPayload::Lathe { h, radii_off, radii_len } => {
+                let tau = core::f32::consts::TAU;
+                let rows = ((h / res) * 1.25).ceil() as usize;
+                for j in 0..rows {
+                    let t = (j as f32 + 0.5) / rows as f32;
+                    let r = self.eval_lathe_radius(radii_off, radii_len, t);
+                    let cnt = ((tau * r) / res).ceil().max(3.0) as usize;
+                    for k in 0..cnt {
+                        let a = ((k as f32 + j as f32 * 0.5) / cnt as f32) * tau;
+                        emit_local(a.cos() * r, (t - 0.5) * h, a.sin() * r, visit);
+                    }
+                }
+                for e in [0.0f32, 1.0f32] {
+                    let mut r = self.eval_lathe_radius(radii_off, radii_len, e) - res * 0.5;
+                    while r > 0.0 {
+                        let cnt = ((tau * r) / res).ceil().max(1.0) as usize;
+                        for k in 0..cnt {
+                            let a = (k as f32 / cnt as f32) * tau;
+                            emit_local(a.cos() * r, (e - 0.5) * h, a.sin() * r, visit);
+                        }
+                        r -= res;
+                    }
+                }
+            }
+            PrimPayload::Torus { major, minor } => {
+                let tau = core::f32::consts::TAU;
+                let nu = ((tau * (major + minor)) / res).ceil() as usize;
+                let nv = ((tau * minor) / res).ceil().max(4.0) as usize;
+                for i in 0..nu {
+                    let a = (i as f32 / nu as f32) * tau;
+                    let (sa, ca) = a.sin_cos();
+                    for j in 0..nv {
+                        let b = (j as f32 / nv as f32) * tau;
+                        let (sb, cb) = b.sin_cos();
+                        let q = major + cb * minor;
+                        emit_local(ca * q, sb * minor, sa * q, visit);
+                    }
+                }
+            }
+            PrimPayload::Tube { segs_off, segs_len, cap0, cap1 } => {
+                let tau = core::f32::consts::TAU;
+                let sphere = |cx: f32, cy: f32, cz: f32, r: f32, v: &mut dyn FnMut(f32, f32, f32)| {
+                    let n = ((12.6 * r * r) / (res * res)).ceil() as usize;
+                    for i in 0..n {
+                        let (dx, dy, dz) = Self::fib(i, n);
+                        v(cx + dx * r, cy + dy * r, cz + dz * r);
+                    }
+                };
+                let segs = &self.tube_segs[segs_off..segs_off + segs_len];
+                for si in 0..segs.len() {
+                    let s = &segs[si].s;
+                    let len = s[6].sqrt();
+                    let ax = s[3] / len;
+                    let ay = s[4] / len;
+                    let az = s[5] / len;
+                    let mut ux = -az;
+                    let mut uz = ax;
+                    let mut ul = hypot2(ux, uz);
+                    if ul < 1e-4 {
+                        ux = 1.0;
+                        uz = 0.0;
+                        ul = 1.0;
+                    }
+                    ux /= ul;
+                    uz /= ul;
+                    let vx = ay * uz;
+                    let vy = az * ux - ax * uz;
+                    let vz = -ay * ux;
+                    let st = (len / res).ceil().max(1.0) as usize;
+                    for j in 0..st {
+                        let t = (j as f32 + 0.5) / st as f32;
+                        let r = s[7] + (s[8] - s[7]) * t;
+                        let cnt = ((tau * r) / res).ceil().max(3.0) as usize;
+                        for k in 0..cnt {
+                            let a = ((k as f32 + j as f32 * 0.5) / cnt as f32) * tau;
+                            let (sa_u, ca_u) = a.sin_cos();
+                            let ca = ca_u * r;
+                            let sa = sa_u * r;
+                            visit(
+                                s[0] + s[3] * t + ux * ca + vx * sa,
+                                s[1] + s[4] * t + vy * sa,
+                                s[2] + s[5] * t + uz * ca + vz * sa,
+                            );
+                        }
+                    }
+                    if si > 0 {
+                        let q = &segs[si - 1].s;
+                        let ql = q[6].sqrt();
+                        if (q[3] * s[3] + q[4] * s[4] + q[5] * s[5]) / (ql * len) < 0.95 {
+                            sphere(s[0], s[1], s[2], s[7], visit);
+                        }
+                    }
+                }
+                sphere(cap0[0], cap0[1], cap0[2], cap0[3], visit);
+                sphere(cap1[0], cap1[1], cap1[2], cap1[3], visit);
+            }
+            PrimPayload::Extrude { depth, skip_caps, loops_off, loops_len, lo, hi, .. } => {
+                let h = depth * 0.5;
+                let nz = (depth / res).ceil().max(1.0) as usize;
+                for li in loops_off..loops_off + loops_len {
+                    let lp = self.extrude_loops[li];
+                    let n = lp.count;
+                    for a in 0..n {
+                        let p0 = self.extrude_verts[lp.start + a];
+                        let q0 = self.extrude_verts[lp.start + if a + 1 == n { 0 } else { a + 1 }];
+                        let len = hypot2(q0[0] - p0[0], q0[1] - p0[1]);
+                        let m = (len / res).ceil().max(1.0) as usize;
+                        for k in 0..m {
+                            let f = (k as f32 + 0.5) / m as f32;
+                            let ua = p0[0] + (q0[0] - p0[0]) * f;
+                            let vb = p0[1] + (q0[1] - p0[1]) * f;
+                            for kz in 0..nz {
+                                let d = -h + ((kz as f32 + 0.5) / nz as f32) * depth;
+                                emit_local(ua, vb, d, visit);
+                            }
+                        }
+                    }
+                }
+                if !skip_caps {
+                    let mut ua = lo[0];
+                    while ua <= hi[0] {
+                        let mut vb = lo[1];
+                        while vb <= hi[1] {
+                            if self.sd2(loops_off, loops_len, ua, vb) < 0.0 {
+                                emit_local(ua, vb, -h, visit);
+                                emit_local(ua, vb, h, visit);
+                            }
+                            vb += res * 0.87;
+                        }
+                        ua += res;
+                    }
+                }
+            }
+            PrimPayload::Vault {
+                shift_x, radius_x, apex_x, shift_z, radius_z, apex_z,
+                ra0, ra1, rd0, rd1, mid, lift, patch_eps, arch_tol, ..
+            } => {
+                let d_steps = ((rd1 - rd0) / res).ceil() as usize;
+                Self::sample_arch_outline(shift_x, radius_x, apex_x, res, lift, |offset, height| {
+                    if offset < ra0 - patch_eps || offset > ra1 + patch_eps {
+                        return;
+                    }
+                    for i in 0..=d_steps {
+                        let d = if d_steps > 0 { rd0 + ((rd1 - rd0) * i as f32) / d_steps as f32 } else { rd0 };
+                        if d >= rd0 - patch_eps && d <= rd1 + patch_eps
+                            && hypot2(d.abs() + shift_z, height) - radius_z >= lift - arch_tol
+                        {
+                            emit_local(offset - mid[0], height - mid[1], d - mid[2], visit);
+                        }
+                    }
+                });
+                let a_steps = ((ra1 - ra0) / res).ceil() as usize;
+                Self::sample_arch_outline(shift_z, radius_z, apex_z, res, lift, |offset, height| {
+                    if offset < rd0 - patch_eps || offset > rd1 + patch_eps {
+                        return;
+                    }
+                    for i in 0..=a_steps {
+                        let a = if a_steps > 0 { ra0 + ((ra1 - ra0) * i as f32) / a_steps as f32 } else { ra0 };
+                        if a >= ra0 - patch_eps && a <= ra1 + patch_eps
+                            && hypot2(a.abs() + shift_x, height) - radius_x >= lift - arch_tol
+                        {
+                            emit_local(a - mid[0], height - mid[1], offset - mid[2], visit);
+                        }
+                    }
+                });
+            }
+            PrimPayload::VaultDome { shift, radius, apex_angle, .. } => {
+                Self::sample_arch_outline(shift, radius, apex_angle, res, 0.0, |r, height| {
+                    if r < res * 0.5 {
+                        return;
+                    }
+                    let steps = ((core::f32::consts::PI * r) / res).ceil() as usize;
+                    for i in 0..=steps {
+                        let a = -core::f32::consts::FRAC_PI_2 + (core::f32::consts::PI * i as f32) / steps as f32;
+                        emit_local(r * a.cos(), height, r * a.sin(), visit);
+                    }
+                });
+            }
+            PrimPayload::Heightfield { pits_off, pits_len, sx0, sz0, sx1, sz1, .. } => {
+                let (x0, z0, x1, z1) = match window {
+                    Some([wx0, wz0, wx1, wz1]) => (sx0.max(wx0), sz0.max(wz0), sx1.min(wx1), sz1.min(wz1)),
+                    None => (sx0, sz0, sx1, sz1),
+                };
+                if x0 >= x1 || z0 >= z1 {
+                    return;
+                }
+                let dz = res * 0.87;
+                let mut j = (z0 / dz).ceil() as i32;
+                while (j as f32) * dz < z1 {
+                    let z = j as f32 * dz;
+                    let off = (j.rem_euclid(2) as f32) * res * 0.5;
+                    let mut i = ((x0 - off) / res).ceil() as i32;
+                    while (i as f32) * res + off < x1 {
+                        let x = i as f32 * res + off;
+                        if !self.is_in_pit(pits_off, pits_len, x, z) && self.zone_at(x, z) == 0 {
+                            let y = self.eval_heightfield(&p.payload, x, z);
+                            visit(x, y, z);
+                        }
+                        i += 1;
+                    }
+                    j += 1;
+                }
+            }
+            PrimPayload::Poly { faces_off, faces_len, .. } => {
+                let faces = &self.poly_faces[faces_off..faces_off + faces_len];
+                for (fi, f) in faces.iter().enumerate() {
+                    let fcx = p.bc[0] + f.n[0] * f.d;
+                    let fcy = p.bc[1] + f.n[1] * f.d;
+                    let fcz = p.bc[2] + f.n[2] * f.d;
+                    let ext = f.r * 2.4;
+                    let m = (ext / res).ceil() as i32;
+                    for i in -m..=m {
+                        for j in -m..=m {
+                            let a = (i as f32 + (j & 1) as f32 * 0.5) * res;
+                            let b = j as f32 * res * 0.87;
+                            let qx = fcx + f.u[0] * a + f.v[0] * b;
+                            let qy = fcy + f.u[1] * a + f.v[1] * b;
+                            let qz = fcz + f.u[2] * a + f.v[2] * b;
+                            let mut ok = true;
+                            let rx = qx - p.bc[0];
+                            let ry = qy - p.bc[1];
+                            let rz = qz - p.bc[2];
+                            for (gi, g) in faces.iter().enumerate() {
+                                if gi != fi && g.n[0] * rx + g.n[1] * ry + g.n[2] * rz - g.d > res * 0.3 {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                visit(qx, qy, qz);
+                            }
+                        }
+                    }
+                }
+            }
+            PrimPayload::Cut { base_idx, tools_start, tools_len, mask } => {
+                let base = &self.cut_children[base_idx];
+                let margin = res;
+                if mask {
+                    self.sample_prim(base, res, window, &mut |x, y, z| {
+                        let mut neg_tool = -1e9f32;
+                        for ti in tools_start..tools_start + tools_len {
+                            let td = -self.eval_prim(&self.cut_children[ti], x, y, z);
+                            if td > neg_tool {
+                                neg_tool = td;
+                            }
+                        }
+                        if neg_tool <= margin {
+                            visit(x, y, z);
+                        }
+                    });
+                    for ti in tools_start..tools_start + tools_len {
+                        let tool = &self.cut_children[ti];
+                        self.sample_prim(tool, res, window, &mut |x, y, z| {
+                            if self.eval_prim(base, x, y, z) <= margin {
+                                visit(x, y, z);
+                            }
+                        });
+                    }
+                } else {
+                    self.sample_prim(base, res, window, visit);
+                    for ti in tools_start..tools_start + tools_len {
+                        self.sample_prim(&self.cut_children[ti], res, window, visit);
+                    }
+                }
+            }
+            PrimPayload::None => {}
+        }
+    }
+}

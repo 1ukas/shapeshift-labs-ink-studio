@@ -9,6 +9,7 @@ pub const PRIM_META_STRIDE: usize = 8;
 pub const PRIM_FLOAT_STRIDE: usize = 16;
 pub const MASK_POLY_STRIDE: usize = 8;
 pub const MATERIAL_STRIDE: usize = 8;
+pub const CONFIG_HEADER_STRIDE: usize = 12;
 
 pub const OP_BOX: u32 = 1;
 pub const OP_BALL: u32 = 2;
@@ -20,6 +21,15 @@ pub const OP_POINTED_ARCH: u32 = 7;
 pub const OP_VAULT: u32 = 8;
 pub const OP_HEIGHTFIELD: u32 = 9;
 pub const OP_VAULT_DOME: u32 = 10;
+pub const OP_POLY: u32 = 11;
+pub const OP_CUT: u32 = 12;
+
+pub const PAT_FLAT: u32 = 0;
+pub const PAT_PATCHY: u32 = 1;
+pub const PAT_BRICK: u32 = 2;
+pub const PAT_WALL: u32 = 3;
+pub const PAT_MEADOW: u32 = 4;
+pub const PAT_SAND: u32 = 5;
 
 pub const FLAG_NEG: u32 = 1;
 pub const FLAG_WHOLE: u32 = 2;
