@@ -26,6 +26,7 @@ const timestampCountMax = 8;
 const previewSampleCount = 4;
 const emptyUpload = Object.freeze({ bytes: 0, cpuMs: 0 });
 const minRetainedSplats = 4096;
+const ellipseRowStep = 65536;
 
 function sameHandles(before, next) {
   return before?.length === next.length && next.every((handle, i) => handle === before[i]);
@@ -33,6 +34,11 @@ function sameHandles(before, next) {
 
 function sortCapacity(count) {
   return count ? Math.max(sortTile, 2 ** Math.ceil(Math.log2(count))) : 0;
+}
+
+function ellipseCapacity(count, limit) {
+  const grown = Math.ceil(Math.max(count, 1) * 1.25 / ellipseRowStep) * ellipseRowStep;
+  return Math.min(grown, limit);
 }
 
 function stagesFor(capacity) {
@@ -561,8 +567,9 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         const room = Math.min(capacity, Math.ceil(needed / radixInputMinimum) * radixInputMinimum);
         const pool = storage();
         try {
+          const prev = this.radix;
           const next = radix.buffers(room, keys, draw, dispatch, pool);
-          this.destroyRadix();
+          if (prev) retired.push({ destroy: () => prev.dispose() });
           return this.radix = next;
         } catch (error) {
           pool.destroy();
@@ -578,18 +585,22 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const maxRecords = Math.floor(maxStorage / stride);
     if (count > maxRecords) throw new RangeError('Gaussian projection exceeds the device workspace limit');
     const capacity = sortCapacity(Math.max(count, 1));
-    if (work?.capacity >= capacity && work.ray === ray && work.local === local && work.contour === contour) return work;
+    if (work?.capacity >= capacity && work.ellipseRows >= count &&
+        work.ray === ray && work.local === local && work.contour === contour) return work;
     const pool = storage();
     try {
       const rowsPerAlignment = Math.max(1, limits.minStorageBufferOffsetAlignment / (stride & -stride));
-      const ellipseRows = Math.min(capacity + rowsPerAlignment - 1, maxRecords);
+      const ellipseRows = ellipseCapacity(count, Math.min(capacity + rowsPerAlignment - 1, maxRecords));
       const ellipses = pool.allocate('Gaussian visible ellipses', ellipseRows * stride, usage.STORAGE);
       const drawModes = contour ? contourDraw : ray ? exactDraw : affineDraw;
       const buffers = sortBuffers(capacity, pool.allocate);
       const next = { ...buffers, stride, ellipseRows, rowsPerAlignment, get bytes() { return pool.bytes + (this.radix?.bytes ?? 0); }, ray, local, contour, ellipses, drawModes,
         destroy() { this.split?.destroy(); this.destroyRadix(); pool.destroy(); } };
-      tileRaster?.dispose();
-      tileRaster = null;
+      if (tileRaster) {
+        const prevTiles = tileRaster;
+        retired.push({ destroy: () => prevTiles.dispose() });
+        tileRaster = null;
+      }
       if (work) retired.push(work);
       work = next;
       return next;
