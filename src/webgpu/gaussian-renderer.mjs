@@ -9,7 +9,8 @@ import { createGaussianVisibility } from './gaussian-visibility.mjs';
 import { createGaussianChunkArena } from './gaussian-chunk-arena.mjs';
 import { decodePackedGaussianChunk, inspectPackedGaussianChunk } from '../gaussian-packed-chunk.mjs';
 import { createGaussianDepthPyramid, gaussianGroupBounds, gaussianGroupBytes } from './gaussian-opaque-cull.mjs';
-import { sortTile, mergeTile, instanceFloats, instanceBinding, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
+import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
+import { sortTile, mergeTile, instanceFloats, instanceBinding, pagesBinding, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
 
 const wordBytes = 4;
@@ -198,6 +199,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   let clothPipeline;
   const emptyAtlas=buffer('Empty Gaussian footprint atlas',(64*8+4)*4,usage.STORAGE);
   const noInstances = buffer('Empty Gaussian instance table', instanceTableBytes(0), usage.STORAGE);
+  const noPages = buffer('Empty Gaussian page selection', 2 * wordBytes, usage.STORAGE);
 
   const maxStorage = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
   const maxSplats = Math.min(4_000_000, Math.floor((maxStorage - gaussianChunkBytes(0)) / splatBytes),
@@ -271,7 +273,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     try {
       queue.writeBuffer(storage.buffer, storage.offset, Uint32Array.of(order, Number(footprints), count, 0));
       if (count) queue.writeBuffer(storage.buffer, storage.offset + gaussianChunkBytes(0), data);
-      return attachChunk({ ...storage, footprints, capacity, count, transient }, order, bytes, began, data);
+      return attachChunk({ ...storage, footprints, capacity, count, transient, selectedCount: null, selectedPageCount: -1 }, order, bytes, began, data);
     } catch (error) {
       storage.release();
       throw error;
@@ -287,6 +289,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         for (const [other, shared] of chunks) if (shared.instances && shared.points === slot.points) other.dispose();
         slot.cloth?.dispose();
         slot.bounds?.destroy();
+        slot.pages?.destroy();
         slot.release();
       }
     } });
@@ -368,10 +371,91 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     return data.byteLength;
   }
 
+  function forgetBindings(cache, handle) {
+    if (!cache) return;
+    cache.bindings?.delete(handle);
+    cache.radix?.bindings.delete(handle);
+    cache.occlusionBindings?.delete(handle);
+    cache.occlusionRadixBindings?.delete(handle);
+  }
+
+  function drawnCount(handle) {
+    const slot = chunks.get(handle);
+    return slot.selectedCount ?? slot.count;
+  }
+
+  const selectedSplatCount = (pages, residentCount) =>
+    pages.reduce((total, page) => total + Math.min(pageSplats, Math.max(0, residentCount - page * pageSplats)), 0);
+
+  function sameSelectedPages(slot, pages) {
+    if (slot.selectedPageCount !== pages.length) return false;
+    const prev = slot.pagesData;
+    for (let i = 0; i < pages.length; i++) if (prev[1 + i] !== pages[i]) return false;
+    return true;
+  }
+
+  function selectPages(handle, pages) {
+    assertOpen();
+    const slot = chunks.get(handle);
+    if (!slot || slot.packed || slot.cloth || slot.instances)
+      throw new TypeError('Supply a resident unpacked Gaussian chunk');
+    if (pages === null) {
+      if (slot.selectedCount === null) return;
+      slot.selectedCount = null;
+      slot.selectedPageCount = -1;
+      if (slot.pages) {
+        slot.pagesData[0] = 0;
+        countWord[0] = 0;
+        queue.writeBuffer(slot.pages, 0, countWord);
+      }
+      invalidateProjection(handle);
+      return;
+    }
+    if (!(pages instanceof Uint32Array))
+      throw new TypeError('Supply a Uint32Array of ascending page numbers or null');
+    const maxPages = Math.ceil(slot.capacity / pageSplats);
+    for (let i = 0; i < pages.length; i++) {
+      if (pages[i] >= maxPages)
+        throw new RangeError('Selected page exceeds chunk capacity');
+      if (i > 0 && pages[i] <= pages[i - 1])
+        throw new TypeError('Selected pages must be strictly ascending');
+    }
+    if (sameSelectedPages(slot, pages)) return;
+    if (!pages.length) {
+      slot.selectedPageCount = 0;
+      slot.selectedCount = 0;
+      invalidateProjection(handle);
+      return;
+    }
+    if (!slot.pages) {
+      slot.pagesData = new Uint32Array(1 + maxPages);
+      slot.pages = buffer('Gaussian page selection', slot.pagesData.byteLength, usage.STORAGE | usage.COPY_DST);
+      forgetBindings(work, handle);
+      forgetBindings(work?.split?.scenery, handle);
+      forgetBindings(work?.split?.moving, handle);
+    }
+    const nextCount = selectedSplatCount(pages, slot.count);
+    slot.pagesData[0] = nextCount;
+    slot.pagesData.set(pages, 1);
+    slot.selectedPageCount = pages.length;
+    slot.selectedCount = nextCount;
+    queue.writeBuffer(slot.pages, 0, slot.pagesData, 0, 1 + pages.length);
+    invalidateProjection(handle);
+  }
+
   function writeCount(slot, count) {
     countWord[0] = count;
     queue.writeBuffer(slot.buffer, slot.offset + 8, countWord);
     slot.count = count;
+    if (slot.selectedPageCount > 0) {
+      const next = selectedSplatCount(slot.pagesData.subarray(1, 1 + slot.selectedPageCount), count);
+      if (next !== slot.selectedCount) {
+        slot.selectedCount = next;
+        slot.pagesData[0] = next;
+        countWord[0] = next;
+        queue.writeBuffer(slot.pages, 0, countWord);
+      }
+    }
   }
 
   function updateChunkRange(handle, offsetSplats, data, nextCount) {
@@ -599,7 +683,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
 
   function encodeProjection(encoder, workspace, handles, count, selectPipeline, timing, preview = false, pyramid) {
     const radix = preview ? null : workspace.useRadix(count, handles);
-    radix?.prepare(handles);
+    radix?.prepare(handles, drawnCount);
     encoder.clearBuffer(workspace.draw);
     const visibility = encoder.beginComputePass({ label: 'Project and cull', ...timing });
     let pipeline;
@@ -613,7 +697,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       workspace.occlusionRadixBindings=new WeakMap();
     }
     function dispatch(handle, chunk, standard, cull) {
-      const occlusion = pyramid && chunk.bounds;
+      const occlusion = pyramid && chunk.bounds && chunk.selectedCount == null;
       const next = occlusion ? cull() : standard;
       if (next!==pipeline) { visibility.setPipeline(next); pipeline=next; }
       const bindings = occlusion ? (radix ? workspace.occlusionRadixBindings : workspace.occlusionBindings) :
@@ -623,12 +707,15 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         binding = group(pipeline, camera, chunk.points, workspace.ellipses, radix?.seed ?? workspace.keys, workspace.draw,
           ...(adapterUniforms ? [adapterUniforms] : []), ...adapterBindings,
           ...(occlusion ? [chunk.bounds,{binding:6,resource:pyramid},opaqueProjectionBuffer] : []),
-          ...(chunk.packed ? [] : [{ binding: instanceBinding(pointAdapter, Boolean(occlusion)), resource: { buffer: chunk.instances ?? noInstances } }]));
+          ...(chunk.packed ? [] : [
+            { binding: instanceBinding(pointAdapter, Boolean(occlusion)), resource: { buffer: chunk.instances ?? noInstances } },
+            { binding: pagesBinding(pointAdapter, Boolean(occlusion)), resource: { buffer: chunk.pages ?? noPages } }
+          ]));
         bindings.set(handle, binding);
       }
       visibility.setBindGroup(0, binding);
       if (radix) visibility.setBindGroup(1, radix.placement(pipeline, handle));
-      visibility.dispatchWorkgroups(Math.ceil(handle.count / (sortTile / 2)));
+      visibility.dispatchWorkgroups(Math.ceil((chunk.selectedCount ?? chunk.count) / (sortTile / 2)));
     }
     // Depth ties use source identities. Radix writes each chunk into a
     // disjoint source-ordered range, so packed and unpacked dispatches can
@@ -639,11 +726,11 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       const cull = () => occluded ??= selectPipeline(packed,Boolean(radix),true);
       for (const handle of handles) {
         const chunk = chunks.get(handle);
-        if (handle.count && Boolean(chunk.packed)===packed) dispatch(handle,chunk,standard,cull);
+        if (drawnCount(handle) && Boolean(chunk.packed)===packed) dispatch(handle,chunk,standard,cull);
       }
     }
     projectChunks(false);
-    if (handles.some(handle => handle.count && chunks.get(handle).packed)) projectChunks(true);
+    if (handles.some(handle => drawnCount(handle) && chunks.get(handle).packed)) projectChunks(true);
     if (radix) radix.encodeDispatch(visibility);
     else {
       visibility.setPipeline(prepare);
@@ -755,9 +842,10 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       if (chunk.footprints && atlas===emptyAtlas)
         throw new TypeError('Drawing custom footprints needs their atlas');
       orders.add(handle.order);
-      input += handle.count;
-      if (chunk.bounds) bounded += handle.count;
-      if (chunk.transient) movingCount += handle.count;
+      const count = drawnCount(handle);
+      input += count;
+      if (chunk.bounds) bounded += count;
+      if (chunk.transient) movingCount += count;
     }
     if (input > maxSplats) throw new RangeError('Draw exceeds this WebGPU Gaussian renderer’s splat limit');
     if (!validTarget(target, format)) {
@@ -1086,6 +1174,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     tileRaster?.dispose();
     visibilityProbe?.dispose();
     noInstances.destroy();
+    noPages.destroy();
     work?.destroy();
     opaquePyramid?.dispose();
     accumulation?.texture.destroy();
@@ -1099,7 +1188,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     query?.destroy();
     resolved?.destroy();
   }
-  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, updateChunkRange, createInstancedChunk,
+  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, updateChunkRange, selectPages, createInstancedChunk,
     updateInstances, uploadClothChunk, updateClothChunk,
     ...(arena && { chunkArenaStats:arena.stats }),
     createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed, chunkVisibility: !pointAdapter,

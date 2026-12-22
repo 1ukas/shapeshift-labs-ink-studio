@@ -1,6 +1,7 @@
 import { captureTransparency } from './selective-transparency.mjs';
 import { pixelAreaShader } from './gaussian-pixel-area.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
+import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 
 export const sortTile = 256;
 export const opaqueDepthTile = 4;
@@ -16,6 +17,7 @@ const raySlotMask = '0x7fffffffu';
 const instanceSwapVectors = 8;
 export const instanceFloats = 4 * (10 + instanceSwapVectors);
 export const instanceBinding = (adapter, cullOpaque = false) => (cullOpaque ? 8 : 6) + (adapter?.textureViews?.length ?? 0);
+export const pagesBinding = (adapter, cullOpaque = false) => instanceBinding(adapter, cullOpaque) + 1;
 
 const camera = (ray, local, contours, art) => /* wgsl */ `
 struct Camera {
@@ -204,7 +206,12 @@ struct Instances {
   identity: vec4u,
   records: array<Instance>,
 }
+struct Pages {
+  count: u32,
+  list: array<u32>,
+}
 @group(0) @binding(${instanceBinding(adapter, cullOpaque)}) var<storage, read> instances: Instances;
+@group(0) @binding(${pagesBinding(adapter, cullOpaque)}) var<storage, read> pages: Pages;
 
 fn instancePoint(index: u32) -> Point {
   var lo = 0u;
@@ -409,14 +416,22 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (lane == 0u) { atomicStore(&visible, 0u); }
   workgroupBarrier();
   identity = ${packed ? 'chunk.identity' : 'select(chunk.identity, instances.identity, instances.identity.w > 0u)'};
+  ${packed ? '' : `
+  let hasPages = pages.count > 0u;
+  let drawn = select(identity.z, pages.count, hasPages);
+  var source = id.x;
+  `}
   var depth: f32;
   var ellipse: Ellipse;
-  if (id.x < identity.z) {
-    var point = loadPoint(id.x);
-    ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
-    let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
-    depth = -xyz.z;
-    ellipse = project(point, xyz, depth);
+  if (id.x < ${packed ? 'identity.z' : 'drawn'}) {
+    ${packed ? '' : `if (hasPages) { source = pages.list[id.x / ${pageSplats}u] * ${pageSplats}u + id.x % ${pageSplats}u; }`}
+    if (${packed ? 'true' : 'source < identity.z'}) {
+      var point = loadPoint(${packed ? 'id.x' : 'source'});
+      ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
+      let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
+      depth = -xyz.z;
+      ellipse = project(point, xyz, depth);
+    }
   }
   var offset = 0u;
   if (ellipse.alpha > 0.0) { offset = atomicAdd(&visible, 1u); }
@@ -429,8 +444,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (ellipse.alpha > 0.0) {
     let slot = first + offset;
     ellipses[slot] = ellipse;
-    keys[${radix ? 'sourceOffset.x + id.x' : 'slot'}] = vec4u(bitcast<u32>(depth), identity.x, id.x, slot);
-  }${radix ? ' else if (id.x < identity.z) { keys[sourceOffset.x + id.x] = vec4u(0u); }' : ''}
+    keys[${radix ? 'sourceOffset.x + id.x' : 'slot'}] = vec4u(bitcast<u32>(depth), identity.x, ${packed ? 'id.x' : 'source'}, slot);
+  }${radix ? ` else if (id.x < ${packed ? 'identity.z' : 'drawn'}) { keys[sourceOffset.x + id.x] = vec4u(0u); }` : ''}
 }
 `;
 

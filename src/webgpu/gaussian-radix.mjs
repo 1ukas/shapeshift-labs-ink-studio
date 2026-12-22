@@ -172,13 +172,17 @@ export async function createRadixSorter(device) {
     }));
     let placements, placementGroups, placementData, previous, previousCounts;
     const byChunk = new Map();
-    function prepare(handles) {
+    function prepare(handles, countOf = handle => handle.count) {
+      const counts = handles.map(countOf);
       if (previous?.length === handles.length &&
-          handles.every((handle, i) => handle === previous[i] && handle.count === previousCounts[i])) return;
+          handles.every((handle, i) => handle === previous[i] && counts[i] === previousCounts[i])) return;
       let index = 0, count = 0;
       // The least-significant-digit passes preserve this order at equal depth,
       // independent of the GPU workgroup order during projection.
-      const live = handles.filter(handle => handle.count).sort((a, b) => a.order - b.order);
+      const live = handles
+        .map((handle, i) => ({ handle, count: counts[i] }))
+        .filter(entry => entry.count)
+        .sort((a, b) => a.handle.order - b.handle.order);
       if (!placements || placements.size < live.length * alignment) {
         placements?.destroy();
         placements = device.createBuffer({ label: 'Gaussian radix source offsets',
@@ -187,16 +191,16 @@ export async function createRadixSorter(device) {
         placementGroups = new WeakMap();
       }
       byChunk.clear();
-      for (const handle of live) {
-        byChunk.set(handle, index);
+      for (const entry of live) {
+        byChunk.set(entry.handle, index);
         placementData[index++ * alignment / 4] = count;
-        count += handle.count;
+        count += entry.count;
       }
       if (index) device.queue.writeBuffer(placements, 0, placementData, 0, index * alignment / 4);
       settingsData[1] = count;
       device.queue.writeBuffer(settings, 0, settingsData);
       previous = handles.slice();
-      previousCounts = handles.map(handle => handle.count);
+      previousCounts = counts;
     }
     return {
       capacity, seed, prepare, bindings: new WeakMap(),
