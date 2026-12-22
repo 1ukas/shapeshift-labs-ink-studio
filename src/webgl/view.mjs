@@ -1,5 +1,21 @@
 import { cameraLens } from './camera-lens.mjs';
 import { cameraImpulses } from './camera-impulses.mjs';
+import {
+  CULL_MARGIN,
+  CULL_EXTENT_SIGMAS,
+  TEXTURE_ROW,
+  CHUNK,
+  CHUNK_FIELDS,
+  CHUNKS_PER_ROW,
+  PAGE_FIELDS,
+  PAGE_OUTSIDE,
+  PAGE_INSIDE,
+  createPageBounds,
+  refreshRow,
+  classifyPage,
+  needsAlphaBlend,
+  isSoftStyle,
+} from '../page-bounds.mjs';
 const snapshots = new WeakMap();
 
 export function captureCamera(world, frame, width, height) {
@@ -88,129 +104,6 @@ function depthBounds(row, view) {
   const slack = 1e-6 * (1+Math.abs(mid)+Math.abs(at[0])+Math.abs(at[1])+Math.abs(at[2])+largest*row.authored.scale);
   return [mid + Math.min(x*sortLo[0],x*sortHi[0]) + Math.min(y*sortLo[1],y*sortHi[1]) + Math.min(z*sortLo[2],z*sortHi[2]) - slack,
     mid + Math.max(x*sortLo[0],x*sortHi[0]) + Math.max(y*sortLo[1],y*sortHi[1]) + Math.max(z*sortLo[2],z*sortHi[2]) + slack];
-}
-
-const CULL_MARGIN = 1.15;
-const CULL_EXTENT_SIGMAS = 3;
-const TEXTURE_ROW = 512;
-const CHUNK = 64;
-const CHUNK_FIELDS = 7;
-const CHUNKS_PER_ROW = TEXTURE_ROW / CHUNK;
-const PAGE_FIELDS = 10;
-const PAGE_OUTSIDE = 0, PAGE_STRADDLING = 1, PAGE_INSIDE = 2;
-
-function chunkBounds(data, chunk, bounds, radii, styles, coverageStride, softMode) {
-  const start = chunk * CHUNK, end = Math.min(start + CHUNK, data.length >> 4);
-  let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity, trace = 0, live = false, trans = 0, opaque = 0;
-  for (let i = start, o = start * 16; i < end; i++, o += 16) {
-    const alpha = data[o + 3];
-    if (alpha > 0) {
-      live = true;
-      if (alpha < 1 || needsAlphaBlend(data[o + 11]) || styles && isSoftStyle(styles, i, coverageStride, softMode)) trans = 1;
-      else opaque = 1;
-    }
-    const x = data[o], y = data[o + 1], z = data[o + 2];
-    if (x < lx) lx = x; if (x > hx) hx = x;
-    if (y < ly) ly = y; if (y > hy) hy = y;
-    if (z < lz) lz = z; if (z > hz) hz = z;
-    const t = data[o + 4] + data[o + 8] + data[o + 10];
-    radii[i] = t > 0 ? Math.sqrt(t) : 0;
-    if (t > trace) trace = t;
-  }
-  const b = chunk * CHUNK_FIELDS;
-  bounds[b] = (lx + hx) / 2;
-  bounds[b + 1] = (ly + hy) / 2;
-  bounds[b + 2] = (lz + hz) / 2;
-  bounds[b + 3] = Math.hypot(hx - lx, hy - ly, hz - lz) / 2;
-  bounds[b + 4] = live ? Math.sqrt(trace) : -1;
-  bounds[b + 5] = trans;
-  bounds[b + 6] = opaque;
-}
-
-function pageBounds(bounds, pages, row, chunks) {
-  const first = row * CHUNKS_PER_ROW, last = Math.min(first + CHUNKS_PER_ROW, chunks), p = row * PAGE_FIELDS;
-  let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity, half = 0, trace = -1;
-  let hasTrans = 0, hasOpaque = 0, allLiveOpaque = 1;
-  for (let b = first * CHUNK_FIELDS, end = last * CHUNK_FIELDS; b < end; b += CHUNK_FIELDS) {
-    if (bounds[b + 4] < 0) { allLiveOpaque = 0; continue; }
-    if (bounds[b + 5]) hasTrans = 1;
-    if (bounds[b + 6]) hasOpaque = 1;
-    else allLiveOpaque = 0;
-    const x = bounds[b], y = bounds[b + 1], z = bounds[b + 2];
-    if (x < lx) lx = x; if (x > hx) hx = x;
-    if (y < ly) ly = y; if (y > hy) hy = y;
-    if (z < lz) lz = z; if (z > hz) hz = z;
-    if (bounds[b + 3] > half) half = bounds[b + 3];
-    if (bounds[b + 4] > trace) trace = bounds[b + 4];
-  }
-  pages[p + 7] = trace;
-  pages[p + 9] = hasTrans | (hasOpaque << 1) | (allLiveOpaque << 2);
-  if (trace < 0) return;
-  const mx = (lx + hx) / 2, my = (ly + hy) / 2, mz = (lz + hz) / 2;
-  let radius = 0;
-  for (let b = first * CHUNK_FIELDS, end = last * CHUNK_FIELDS; b < end; b += CHUNK_FIELDS) {
-    if (bounds[b + 4] < 0) continue;
-    const r = Math.hypot(bounds[b] - mx, bounds[b + 1] - my, bounds[b + 2] - mz) + bounds[b + 3];
-    if (r > radius) radius = r;
-  }
-  // Pad so floating-point rounding never lets a page test reject a chunk its own test would keep.
-  const pad = 1e-6 * (1 + Math.max(-lx, hx, -ly, hy, -lz, hz, radius));
-  pages[p] = lx; pages[p + 1] = ly; pages[p + 2] = lz;
-  pages[p + 3] = hx; pages[p + 4] = hy; pages[p + 5] = hz;
-  pages[p + 6] = half + pad;
-  pages[p + 8] = radius + pad;
-}
-
-function refreshRow(cache, data, row, chunks, styles, coverageStride, softMode) {
-  for (let chunk = row * CHUNKS_PER_ROW, end = Math.min(chunk + CHUNKS_PER_ROW, chunks); chunk < end; chunk++)
-    chunkBounds(data, chunk, cache.bounds, cache.radii, styles, coverageStride, softMode);
-  pageBounds(cache.bounds, cache.pages, row, chunks);
-}
-
-function refreshChunkBounds(cache, data, count, changedRows, activeRows, activeRowCount, styles, coverageStride, softMode, dynamicChangedRows, activeRowsChanged) {
-  const chunks = Math.ceil(count / CHUNK);
-  if (cache.data !== data || cache.count !== count || cache.styles !== styles ||
-      cache.coverageStride !== coverageStride || cache.softMode !== softMode || !changedRows) {
-    cache.data = data; cache.count = count; cache.styles = styles;
-    cache.coverageStride = coverageStride; cache.softMode = softMode;
-    const rows = Math.ceil(chunks / CHUNKS_PER_ROW);
-    if (cache.bounds?.length !== chunks * CHUNK_FIELDS) cache.bounds = new Float32Array(chunks * CHUNK_FIELDS);
-    else cache.bounds.fill(0);
-    if (cache.radii?.length !== count) cache.radii = new Float32Array(count);
-    if (cache.pages?.length !== rows * PAGE_FIELDS) cache.pages = new Float64Array(rows * PAGE_FIELDS);
-    for (let p = 7; p < cache.pages.length; p += PAGE_FIELDS) cache.pages[p] = -1;
-    for (let ri = 0; ri < activeRowCount; ri++) refreshRow(cache, data, activeRows[ri], chunks, styles, coverageStride, softMode);
-    return;
-  }
-  for (const row of changedRows) refreshRow(cache, data, row, chunks, styles, coverageStride, softMode);
-  if (dynamicChangedRows) for (const row of dynamicChangedRows) refreshRow(cache, data, row, chunks, styles, coverageStride, softMode);
-  if (activeRowsChanged) for (let ri = 0; ri < activeRowCount; ri++) {
-    const row = activeRows[ri];
-    if (cache.pages[row * PAGE_FIELDS + 7] === -1) refreshRow(cache, data, row, chunks, styles, coverageStride, softMode);
-  }
-}
-
-function spread(ax, ay, az, ex, ey, ez) {
-  return Math.abs(ax) * ex + Math.abs(ay) * ey + Math.abs(az) * ez;
-}
-
-function classifyPage(pages, p, view, px, py, reach) {
-  const ex = (pages[p + 3] - pages[p]) / 2, ey = (pages[p + 4] - pages[p + 1]) / 2, ez = (pages[p + 5] - pages[p + 2]) / 2;
-  const mx = pages[p] + ex, my = pages[p + 1] + ey, mz = pages[p + 2] + ez;
-  const half = pages[p + 6], slack = half + reach * pages[p + 7], m = CULL_MARGIN;
-  const v0 = view[0], v1 = view[1], v2 = view[2], v4 = view[4], v5 = view[5], v6 = view[6], v8 = view[8], v9 = view[9], v10 = view[10];
-  const vx = v0*mx + v4*my + v8*mz + view[12], vy = v1*mx + v5*my + v9*mz + view[13], vz = v2*mx + v6*my + v10*mz + view[14];
-  const rz = spread(v2, v6, v10, ex, ey, ez);
-  if (vz - rz - slack > 0) return PAGE_OUTSIDE;
-  const xp = px*vx + m*vz, xpr = spread(px*v0 + m*v2, px*v4 + m*v6, px*v8 + m*v10, ex, ey, ez);
-  const xn = m*vz - px*vx, xnr = spread(m*v2 - px*v0, m*v6 - px*v4, m*v10 - px*v8, ex, ey, ez);
-  const yp = py*vy + m*vz, ypr = spread(py*v1 + m*v2, py*v5 + m*v6, py*v9 + m*v10, ex, ey, ez);
-  const yn = m*vz - py*vy, ynr = spread(m*v2 - py*v1, m*v6 - py*v5, m*v10 - py*v9, ex, ey, ez);
-  const xLimit = px*slack + m*half, yLimit = py*slack + m*half;
-  if (xp - xpr > xLimit || xn - xnr > xLimit || yp - ypr > yLimit || yn - ynr > yLimit) return PAGE_OUTSIDE;
-  const xInside = -(px + m) * half, yInside = -(py + m) * half;
-  return vz + rz + half < 0 && xp + xpr <= xInside && xn + xnr <= xInside && yp + ypr <= yInside && yn + ynr <= yInside
-    ? PAGE_INSIDE : PAGE_STRADDLING;
 }
 
 function collectRowTransparent(cache, data, count, view, projection, splatScale, depth, chunkVisible, backfaces, rowStart, rowEnd, transVisible, styles, coverageStride, softMode, transCount = 0) {
@@ -430,16 +323,6 @@ function revive(depth, visible, visibleCount, i) {
   return visibleCount;
 }
 
-function needsAlphaBlend(kraw) {
-  if (kraw % 1 !== 0) return true;
-  const kind = (kraw | 0) & 15;
-  return kind === 1 || kind === 2 || kind === 3 || kind === 7 || kind === 15;
-}
-
-function isSoftStyle(styles, i, coverageStride, softMode) {
-  return Math.floor(styles[i * 4] / coverageStride) - 1 === softMode;
-}
-
 function radixOrder({ depth, visible, keys, byLow, lowKeys, order, counts, instanceSource, instanceRef },
     items, count, min, scale, rasterRows, stride, start = 0, srcVisible = visible, dstOrder = order, dstDepth = null) {
   counts.fill(0);
@@ -542,7 +425,7 @@ function composeTransparent(buffers, staticOrder, staticDepth, staticKept, dynam
 }
 
 export function createDepthSorter() {
-  const buffers = { counts: new Uint32Array(512), activeRows: new Int32Array(0) }, chunkCache = {};
+  const buffers = { counts: new Uint32Array(512), activeRows: new Int32Array(0) }, chunkCache = createPageBounds({ radii: true });
   const collected = { spanCount: 0, spanSplatCount: 0, transCount: 0 };
   const backfaces = { normals: null, stride: 3, eye: null };
   const lens = { view: null, eye: null };
@@ -723,7 +606,7 @@ export function createDepthSorter() {
         activeRowsCache.frontRows = frontRows;
         activeRowsCache.activeRowCount = activeRowCount;
       }
-      refreshChunkBounds(chunkCache, data, count, changedRows, activeRows, activeRowCount, styles, coverageStride, softMode, dynamicChangedRows, !reuseActiveRows);
+      chunkCache.refresh(data, count, changedRows, activeRows, activeRowCount, styles, coverageStride, softMode, dynamicChangedRows, !reuseActiveRows);
       const metadata = cullBackfaces && eye && world.renderMetadata;
       if (gpuCull) {
         const maxSpans = activeRowCount * CHUNKS_PER_ROW + 1;
