@@ -356,6 +356,11 @@ impl ExtrudeEdges {
     }
 }
 
+pub struct Sun {
+    pub dir: [f32; 3],
+    pub strength: f32,
+}
+
 pub struct Scene {
     pub layers: Vec<LayerRange>,
     pub prims: Vec<Prim>,
@@ -372,8 +377,7 @@ pub struct Scene {
     pub material_floats: Vec<f32>,
     pub palette: Vec<u32>,
     pub paths: Vec<PathSeg>,
-    pub sun: [f32; 3],
-    pub sun_k: f32,
+    pub sun: Option<Sun>,
     pub amb: f32,
     pub sky: f32,
     pub wob: f32,
@@ -399,8 +403,7 @@ impl Scene {
             material_floats: Vec::new(),
             palette: Vec::new(),
             paths: Vec::new(),
-            sun: [-0.5, 0.8, 0.45],
-            sun_k: 0.72,
+            sun: None,
             amb: 0.14,
             sky: 0.26,
             wob: 0.05,
@@ -536,12 +539,14 @@ impl Scene {
         if config_off > 0 && config_off + schema::CONFIG_HEADER_STRIDE * 4 <= bytes.len() {
             let pal_count = read_u32(config_off) as usize;
             let path_count = read_u32(config_off + 4) as usize;
-            scene.sun = [
-                read_f32(config_off + 8),
-                read_f32(config_off + 12),
-                read_f32(config_off + 16),
-            ];
-            scene.sun_k = read_f32(config_off + 20);
+            scene.sun = (read_u32(config_off + 44) == 1).then(|| Sun {
+                dir: [
+                    read_f32(config_off + 8),
+                    read_f32(config_off + 12),
+                    read_f32(config_off + 16),
+                ],
+                strength: read_f32(config_off + 20),
+            });
             scene.amb = read_f32(config_off + 24);
             scene.sky = read_f32(config_off + 28);
             scene.wob = read_f32(config_off + 32);
@@ -1555,19 +1560,6 @@ impl Scene {
             }
         }
         None
-    }
-
-    #[inline]
-    pub fn mask_at(&self, x: f32, y: f32, z: f32) -> f32 {
-        for mp in self.mask_polys.iter().rev() {
-            if x < mp.min_x || z < mp.min_z || x > mp.max_x || z > mp.max_z {
-                continue;
-            }
-            if self.point_in_mask_poly(mp.start, mp.count, x, z) {
-                return if mp.zone == 1 && y < mp.height { 0.0 } else { 1.0 };
-            }
-        }
-        1.0
     }
 
     #[inline]

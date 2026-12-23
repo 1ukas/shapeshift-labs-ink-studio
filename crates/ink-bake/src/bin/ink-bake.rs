@@ -156,7 +156,7 @@ fn scene_bounds(scene: &Scene) -> Option<[f32; 6]> {
     }
 }
 
-fn build_tile_windows(bounds: [f32; 6], threads: usize, sun_k: f32) -> Vec<BakeWindow> {
+fn build_tile_windows(bounds: [f32; 6], threads: usize) -> Vec<BakeWindow> {
     let [x0, y0, z0, x1, y1, z1] = bounds;
     let bands = ((threads as f64 * JOBS_PER_THREAD_TARGET).sqrt().ceil() as usize).max(MIN_BANDS);
     let span_x = x1 - x0;
@@ -191,7 +191,6 @@ fn build_tile_windows(bounds: [f32; 6], threads: usize, sun_k: f32) -> Vec<BakeW
                         y1 + INFLUENCE_MARGIN,
                         kz1 + INFLUENCE_MARGIN,
                     ],
-                    sun_k,
                 },
             ));
         }
@@ -224,13 +223,11 @@ fn run_once(
                     y1 + INFLUENCE_MARGIN,
                     z1 + INFLUENCE_MARGIN,
                 ],
-                sun_k: scene.sun_k,
             },
             None => BakeWindow {
                 mode: 0,
                 keep: [0.0; 4],
                 near: [0.0; 6],
-                sun_k: scene.sun_k,
             },
         };
         bake_window(scene, noise, &mut scratch, window);
@@ -238,7 +235,7 @@ fn run_once(
         normals = scratch.out_normals;
         owners = scratch.out_owners;
     } else if let Some(bounds) = window_override.or_else(|| scene_bounds(scene)) {
-        let jobs = build_tile_windows(bounds, threads, scene.sun_k);
+        let jobs = build_tile_windows(bounds, threads);
         let worker_count = threads.min(jobs.len());
         let cursor = AtomicUsize::new(0);
         let chunks: Vec<(Vec<f32>, Vec<f32>, Vec<u32>)> = thread::scope(|scope| {
@@ -282,7 +279,6 @@ fn run_once(
             mode: 0,
             keep: [0.0; 4],
             near: [0.0; 6],
-            sun_k: scene.sun_k,
         };
         bake_window(scene, noise, &mut scratch, window);
         data = scratch.out_data;

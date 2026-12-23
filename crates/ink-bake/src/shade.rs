@@ -317,7 +317,6 @@ pub fn shade_and_pack(
     res: f32,
     max_thickness: f32,
     has_max_thickness: bool,
-    sun_k: f32,
     x: f32,
     y: f32,
     z: f32,
@@ -346,13 +345,10 @@ pub fn shade_and_pack(
             w *= 0.6;
         }
         let ao = (1.0 - (AO_K * occ) / 1.96).clamp(0.0, 1.0);
-        let mut sun = nx * scene.sun[0] + ny * scene.sun[1] + nz * scene.sun[2];
-        if sun < 0.0 {
-            sun = 0.0;
-        } else if sun > 0.0 && !scene.mask_polys.is_empty() {
-            sun *= scene.mask_at(x, y, z);
-        }
-        let v = ao * (scene.amb + scene.sky * (0.5 + 0.5 * ny)) + sun_k * sun;
+        let sunlight = scene.sun.as_ref().map_or(0.0, |sun| {
+            sun.strength * (nx * sun.dir[0] + ny * sun.dir[1] + nz * sun.dir[2]).max(0.0)
+        });
+        let v = ao * (scene.amb + scene.sky * (0.5 + 0.5 * ny)) + sunlight;
         v + scene.wob * (noise.n3(x * 3.1 + 7.0, y * 3.1, z * 3.1) - 0.5)
     };
 

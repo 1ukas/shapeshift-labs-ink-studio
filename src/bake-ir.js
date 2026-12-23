@@ -134,27 +134,6 @@ const BakeIR = (() => {
     return -1;
   }
 
-  function maskAt(irMasks, x, y, z) {
-    if (!irMasks || !irMasks.count) return 1;
-    const polys = irMasks.polys;
-    const verts = irMasks.verts;
-    for (let i = irMasks.count - 1; i >= 0; i--) {
-      const base = i * MASK_POLY_STRIDE;
-      if (
-        x < bitsToF32(polys[base + 3]) ||
-        z < bitsToF32(polys[base + 4]) ||
-        x > bitsToF32(polys[base + 5]) ||
-        z > bitsToF32(polys[base + 6])
-      ) {
-        continue;
-      }
-      if (pointInMaskPoly(verts, polys[base], polys[base + 1], x, z)) {
-        return polys[base + 2] === 1 && y < bitsToF32(polys[base + 7]) ? 0 : 1;
-      }
-    }
-    return 1;
-  }
-
   function archDist(shift, radius, o, h) {
     return Math.hypot(Math.abs(o) + shift, h) - radius;
   }
@@ -741,19 +720,20 @@ const BakeIR = (() => {
 
     if (cfg) {
       const ch = new Uint32Array(buf, configOffset, CONFIG_HEADER_STRIDE);
-      const sun = cfg.sun || [-0.5, 0.8, 0.45];
       ch[0] = palette.length;
       ch[1] = paths.length;
-      ch[2] = f32Bits(sun[0]);
-      ch[3] = f32Bits(sun[1]);
-      ch[4] = f32Bits(sun[2]);
-      ch[5] = f32Bits(cfg.sunK ?? 0.72);
+      if (cfg.sun) {
+        ch[2] = f32Bits(cfg.sun[0]);
+        ch[3] = f32Bits(cfg.sun[1]);
+        ch[4] = f32Bits(cfg.sun[2]);
+        ch[5] = f32Bits(cfg.sunK ?? 0.72);
+        ch[11] = 1;
+      }
       ch[6] = f32Bits(cfg.amb ?? 0.14);
       ch[7] = f32Bits(cfg.sky ?? 0.26);
       ch[8] = f32Bits(cfg.wob ?? 0.05);
       ch[9] = f32Bits(cfg.fat ?? 0.46);
       ch[10] = (cfg.seed ?? 3) >>> 0;
-      ch[11] = 0;
       const palOut = new Uint32Array(buf, configOffset + CONFIG_HEADER_STRIDE * 4, palette.length);
       for (let i = 0; i < palette.length; i++) {
         const h = palette[i];
@@ -778,7 +758,6 @@ const BakeIR = (() => {
     schema: SCHEMA,
     encodeMasks,
     zoneAt,
-    maskAt,
     vaultPatchParams,
     evalVaultPatch,
     sampleVaultPatch,

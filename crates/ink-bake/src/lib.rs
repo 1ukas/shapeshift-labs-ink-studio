@@ -22,7 +22,6 @@ pub struct BakeWindow {
     pub mode: u32,
     pub keep: [f32; 4],
     pub near: [f32; 6],
-    pub sun_k: f32,
 }
 
 pub struct BakeScratch {
@@ -369,7 +368,6 @@ pub fn bake_window(
     }
     state.claims.layers.build_grid();
 
-    let effective_sun_k = if window.sun_k.is_finite() { window.sun_k } else { scene.sun_k };
     let probe = schema::CLAIM_PROBE;
     let half_probe = schema::CLAIM_HALF_PROBE;
     let touch = schema::CLAIM_TOUCH;
@@ -477,7 +475,6 @@ pub fn bake_window(
                         res,
                         p.max_thickness,
                         has_mt,
-                        effective_sun_k,
                         x, y, z, nx, ny, nz,
                         p.owner_id,
                         &mut state.out_data,
@@ -590,7 +587,6 @@ pub fn bake_window(
                     res,
                     source.max_thickness,
                     has_mt,
-                    effective_sun_k,
                     x, y, z, nx, ny, nz,
                     source.owner_id,
                     &mut state.out_data,
@@ -619,7 +615,6 @@ pub extern "C" fn bake_tile(
     nx1: f32,
     ny1: f32,
     nz1: f32,
-    sun_k: f32,
 ) -> u32 {
     with_state(|state| {
         let (Some(scene), Some(noise)) = (state.scene.as_ref(), state.noise.as_ref()) else {
@@ -632,7 +627,6 @@ pub extern "C" fn bake_tile(
             mode: window_mode,
             keep: [kx0, kz0, kx1, kz1],
             near: [nx0, ny0, nz0, nx1, ny1, nz1],
-            sun_k,
         };
         bake_window(scene, noise, &mut state.bake, window) as u32
     })

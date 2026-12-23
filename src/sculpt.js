@@ -70,6 +70,7 @@ function makeSculpt(B, rest) {
     EM = { em: true },
     GLINT = { em: true, emission: false },
     VIEW0 = [0, 0.34, 0.94],
+    NO_SUN = [0, 0, 0],
     FSEG = [0.38, 0.34, 0.28],
     FWID = [1, 0.75, 0.5],
     GLASS = { gl: true, nd: true },
@@ -80,6 +81,7 @@ function makeSculpt(B, rest) {
     own = null,
     ownNeg = null,
     L = null,
+    sunK = 0,
     shadowMarch = bakedShadowMarch();
   const S = {
     res: 0.09,
@@ -120,6 +122,11 @@ function makeSculpt(B, rest) {
     lights: [],
     mask: null,
     clip: null
+  };
+  // S.sun null bakes without directional light.
+  const aimSun = () => {
+    L = S.sun ?? NO_SUN;
+    sunK = S.sun ? S.sunK : 0;
   };
   S.AZ = [
     [1, 0, 0],
@@ -1669,8 +1676,8 @@ function makeSculpt(B, rest) {
           LAO = ao;
           LSH = -1;
         }
-        if (sun > 0 && S.sunK > 0 && m.leaf) sun *= 0.8;
-        else if (receive && sun > 0 && S.sunK > 0) {
+        if (sun > 0 && sunK > 0 && m.leaf) sun *= 0.8;
+        else if (receive && sun > 0 && sunK > 0) {
           let tt = 0.07,
             sh = 1;
           if (coarse || PRB && (LSH === 0 || LSH === 1)) sh = LSH;
@@ -1696,7 +1703,7 @@ function makeSculpt(B, rest) {
       }
       if (sun < 0) sun = 0;
       if (S.mask && sun > 0) sun *= S.mask(x, y, z);
-      const v = ao * (S.amb + S.sky * (0.5 + 0.5 * ny)) + S.sunK * sun;
+      const v = ao * (S.amb + S.sky * (0.5 + 0.5 * ny)) + sunK * sun;
       let pl = 0;
       for (let i = 0; i < S.lights.length; i++) {
         const li = S.lights[i],
@@ -1747,9 +1754,9 @@ function makeSculpt(B, rest) {
         const q = m.sss,
           dp = q.depth || 0.8,
           kk = q.k === undefined ? 0.5 : q.k,
-          sx = S.sun[0],
-          sy = S.sun[1],
-          sz = S.sun[2],
+          sx = L[0],
+          sy = L[1],
+          sz = L[2],
           ins = Math.min(0.05, res * 0.4),
           x0 = x - nx * ins,
           y0 = y - ny * ins,
@@ -1806,7 +1813,7 @@ function makeSculpt(B, rest) {
           }
           glow += (cz.k === undefined ? 0.7 : cz.k) * best;
         }
-        t += S.sunK * 0.4 * Math.max(0, wr * wr - Math.max(0, nl)) * ao + glow;
+        t += sunK * 0.4 * Math.max(0, wr * wr - Math.max(0, nl)) * ao + glow;
         if (q.ramp) {
           const at = q.at === undefined ? 0.22 : q.at;
           if (glow > at) {
@@ -1820,7 +1827,7 @@ function makeSculpt(B, rest) {
       if (m.top && ny > m.top.min + 0.35 * (n3(x * 1.9, y * 1.9, z * 1.9) - 0.5)) ((m = m.top), (ramp = m.r));
       // a second ramp for sunlit surfaces lets shadows shift hue instead of only getting darker
       if (m.s) {
-        if (S.sunK * sun > 0.2) {
+        if (sunK * sun > 0.2) {
           ramp = m.s;
           t = (t - 0.3) / 0.75;
         } else t = t / 0.5;
@@ -2953,7 +2960,7 @@ function makeSculpt(B, rest) {
     stippleProfile=Stippling.prepare(S.stipple ? {light:S.sun,ambient:S.amb,...(S.stipple===true?{}:S.stipple)} : S.stipple);stippleCandidates=stippleProfile&&!S.capture?[]:null;stippleProbes=0;
     buildGrid();
     const topPaint = new Map();
-    L = S.sun;
+    aimSun();
     const wb = S.windowBounds;
     for (const p of pos.concat(neg)) {
       if (p.mat.skip) continue;
@@ -3206,7 +3213,7 @@ function makeSculpt(B, rest) {
       cell = res * 0.6,
       seen = new Set(),
       d = new Array(10);
-    L = S.sun;
+    aimSun();
     let laid = 0;
     for (let i = from; i < to; i++) {
       if (!B.dabAt(i, d) || d[6] < 1) continue;
@@ -3243,7 +3250,7 @@ function makeSculpt(B, rest) {
 
   S.freeze = () => {
     buildGrid();
-    L = S.sun;
+    aimSun();
     for (const p of neg) negAll.push(p);
     pos.length = 0;
     neg.length = 0;
