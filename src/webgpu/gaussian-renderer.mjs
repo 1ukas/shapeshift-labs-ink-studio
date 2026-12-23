@@ -63,7 +63,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   if (!device?.createComputePipelineAsync || !globalThis.GPUBufferUsage)
     throw new TypeError('A WebGPU device is required');
   if (typeof opaqueDepthCull!=='boolean') throw new TypeError('Opaque depth culling must be a boolean');
-  if (surface && !contours) throw new TypeError('Surface outputs require contours to be enabled');
+  if (surface && contours) throw new TypeError('Surface and contour modes cannot both be enabled');
   const usage = GPUBufferUsage;
   const { limits, queue } = device;
   if (!Number.isSafeInteger(chunkArenaBytes) || chunkArenaBytes < 0 || chunkArenaBytes % 4 || chunkArenaBytes > limits.maxBufferSize)
@@ -82,7 +82,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         (!Number.isFinite(pointAdapter.variance) || pointAdapter.variance < 0 || pointAdapter.variance > 4))))
     throw new TypeError('Gaussian point adapters need WGSL and matching uniform data and texture views');
   const adapterBindings = adapterTextures.map((resource, index) => ({ binding: index + 6, resource }));
-  const artCamera = Boolean(contours || pointAdapter);
+  const artCamera = Boolean(contours || (pointAdapter && !surface));
   const uniformBytes = cameraBytes + (artCamera ? 32 : 0);
   const timed = device.features.has('timestamp-query');
   const alignment = Math.max(16, limits.minUniformBufferOffsetAlignment);
@@ -101,18 +101,21 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   }
   const sortModule = shader('Gaussian depth merge', sortingShader);
   const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' };
-  function drawSettings(label, module, targetFormat, translucent, grid, withSurface = false) {
-    const contour = grid !== undefined;
+  function drawSettings(label, module, targetFormat, translucent, grid, isSurface = false) {
+    const contour = grid !== undefined && !isSurface;
     const constants = contour ? { nativeGrid: +grid } : undefined;
     return {
       label, layout: 'auto',
       vertex: { module, entryPoint: 'vertex', constants },
-      fragment: { module, entryPoint: 'fragment', constants, targets: [{ format: targetFormat,
+      fragment: { module, entryPoint: 'fragment', constants, targets: isSurface ? [
+        { format: 'rgba16float', blend: { color: blend, alpha: blend } },
+        { format: 'rg8unorm', blend: { color: blend, alpha: blend } },
+        { format: 'rgba8unorm', blend: { color: blend, alpha: blend } },
+        { format: 'r8unorm', blend: { color: blend, alpha: blend } }
+      ] : [{ format: targetFormat,
         ...(translucent && { blend: { color: blend, alpha: blend } }) }, ...(contour ?
           [{ format: grid ? 'rgba16float' : 'rgba8unorm', blend: { color: blend, alpha: blend } }] : []), ...(grid ?
-          [{ format: 'r8unorm', blend: { color: blend, alpha: blend } }] : []), ...(grid && withSurface ? [
-          { format: 'rg8unorm', blend: { color: blend, alpha: blend } },
-          { format: 'rgba8unorm', blend: { color: blend, alpha: blend } }] : [])] },
+          [{ format: 'r8unorm', blend: { color: blend, alpha: blend } }] : [])] },
       primitive: { topology: translucent ? 'triangle-strip' : 'triangle-list' }
     };
   }
@@ -148,8 +151,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
 
   const affineModule = shader('Gaussian ellipse raster', rasterShader(false, false, false, artCamera));
   const exactModule = shader('Gaussian ray raster', rasterShader(true, false, false, artCamera));
-  const contourModule = contours && shader('Gaussian contour raster', rasterShader(false, false, true, true, false, false, false, false, false, surface));
-  const surfaceModule = surface && shader('Gaussian surface raster', rasterShader(false, false, true, true, false, false, false, false, true));
+  const contourModule = contours && shader('Gaussian contour raster', rasterShader(false, false, true, true));
+  const surfaceModule = surface && shader('Gaussian surface raster', rasterShader(false, false, false, false, false, false, false, false, true));
   const affinePipelines = Promise.all([
     drawPipeline('Gaussian back-to-front blend', affineModule, format, true),
     format !== 'rgba16float' && drawPipeline('Gaussian filtered blend', affineModule, 'rgba16float', true)
@@ -160,14 +163,15 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   ]);
   const contourPipelines = contours && Promise.all([
     drawPipeline('Gaussian supersampled contours', contourModule, format, true, false),
-    drawPipeline(surface ? 'Gaussian native surface contours' : 'Gaussian native contours', surface ? surfaceModule : contourModule, format, true, true, surface)
+    drawPipeline('Gaussian native contours', contourModule, format, true, true)
   ]);
+  const surfacePipeline = surface && drawPipeline('Gaussian surface buffer', surfaceModule, format, true, undefined, true);
   const projectPipeline = (label, ray, local, contour, radix = false, withSurface = false) =>
     compute(label, shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, false, radix, false, withSurface)));
   const packedProjects = new Map(), radixProjects = new Map();
   const maxRadixChunks = Math.floor(limits.maxBufferSize / alignment);
   const [projection, rayProjection, localProjection, localRayProjection, prepare, seed, crossTile, finishTile,
-    affineDraw, exactDraw, resolve, selectiveDraw, contourProject, contourDraw, mergeDepth, radix, radixProjection] = await Promise.all([
+    affineDraw, exactDraw, resolve, selectiveDraw, contourProject, contourDraw, surfaceProject, surfaceDraw, mergeDepth, radix, radixProjection] = await Promise.all([
     projectPipeline('Gaussian project and compact', false, false, false),
     projectPipeline('Gaussian ray bounds and compact', true, false, false),
     projectPipeline('Selective affine projection', false, true, false),
@@ -179,8 +183,10 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     affinePipelines, exactPipelines,
     format !== 'rgba16float' && drawPipeline('Gaussian float output', shader('Gaussian float resolve', resolveShader), format, false),
     createSelectiveDraw(device, format, rasterShader(false, true, false, artCamera), rasterShader(true, true, false, artCamera)),
-    contours && projectPipeline('Gaussian high and native projection', false, false, true, false, surface),
+    contours && projectPipeline('Gaussian high and native projection', false, false, true),
     contourPipelines,
+    surface && projectPipeline('Gaussian surface projection', false, false, false, false, true),
+    surfacePipeline,
     !pointAdapter && compute('Gaussian stable depth merge', shader('Gaussian merge retained order', mergeDepthShader)),
     createRadixSorter(device),
     projectPipeline('Gaussian project radix keys', false, false, false, true)
@@ -596,7 +602,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       const rowsPerAlignment = Math.max(1, limits.minStorageBufferOffsetAlignment / (stride & -stride));
       const ellipseRows = ellipseCapacity(count, Math.min(capacity + rowsPerAlignment - 1, maxRecords));
       const ellipses = pool.allocate('Gaussian visible ellipses', ellipseRows * stride, usage.STORAGE);
-      const drawModes = contour ? contourDraw : ray ? exactDraw : affineDraw;
+      const drawModes = withSurface ? [surfaceDraw] : contour ? contourDraw : ray ? exactDraw : affineDraw;
       const buffers = sortBuffers(capacity, pool.allocate);
       const next = { ...buffers, stride, ellipseRows, rowsPerAlignment, get bytes() { return pool.bytes + (this.radix?.bytes ?? 0); }, ray, local, contour, surface: withSurface, ellipses, drawModes,
         destroy() { this.split?.destroy(); this.destroyRadix(); pool.destroy(); } };
@@ -863,14 +869,24 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       if (chunk.transient) movingCount += count;
     }
     if (input > maxSplats) throw new RangeError('Draw exceeds this WebGPU Gaussian renderer’s splat limit');
-    if (!validTarget(target, format)) {
-      throw new TypeError('Supply a single-sampled 2D render target in the renderer format');
-    }
     const { width, height } = target;
-    const { depth, nativeColor, nativeDepth, nativeVeil, nativeNormal, nativeTranslucent, opaqueDepth } = frame;
+    const { depth, nativeColor, nativeDepth, nativeVeil, normal, translucent, veil, opaqueDepth } = frame;
     const contour = nativeColor !== undefined || nativeDepth !== undefined || nativeVeil !== undefined;
-    const hasSurface = nativeNormal !== undefined || nativeTranslucent !== undefined;
-    if (hasSurface && !surface) throw new TypeError('Enable surface outputs when creating the Gaussian renderer');
+    const isSurface = surface;
+    if (isSurface) {
+      if (contour) throw new TypeError('Surface mode does not accept contour targets');
+      if (!validTarget(target, 'rgba16float') || !validTarget(normal, 'rg8unorm') ||
+          !validTarget(translucent, 'rgba8unorm') || !validTarget(veil, 'r8unorm') ||
+          [normal, translucent, veil].some(tex => tex.width !== width || tex.height !== height) ||
+          new Set([target, normal, translucent, veil]).size !== 4)
+        throw new TypeError('Surface mode needs distinct RGBA16F surface, RG8 normal, RGBA8 translucent and R8 veil targets of matching size');
+    } else {
+      if (!validTarget(target, format)) {
+        throw new TypeError('Supply a single-sampled 2D render target in the renderer format');
+      }
+      if (normal !== undefined || translucent !== undefined || veil !== undefined)
+        throw new TypeError('Enable surface mode when creating the Gaussian renderer');
+    }
     if (contour && !contours) throw new TypeError('Enable contours when creating the Gaussian renderer');
     if (contour && (!validTarget(depth, 'rgba8unorm') || !validTarget(nativeDepth, 'rgba16float') ||
         !validTarget(nativeColor, format) || !validTarget(nativeVeil, 'r8unorm') || depth.width !== width || depth.height !== height ||
@@ -878,10 +894,6 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         [nativeDepth, nativeVeil].some(native => native.width !== nativeColor.width || native.height !== nativeColor.height) ||
         new Set([target, depth, nativeColor, nativeDepth, nativeVeil]).size !== 5))
       throw new TypeError('Contours need distinct color, RGBA8 depth and R8 veil targets at native and double resolution');
-    if (contour && surface && (!validTarget(nativeNormal, 'rg8unorm') || !validTarget(nativeTranslucent, 'rgba8unorm') ||
-        [nativeNormal, nativeTranslucent].some(native => native.width !== nativeColor.width || native.height !== nativeColor.height) ||
-        new Set([target, depth, nativeColor, nativeDepth, nativeVeil, nativeNormal, nativeTranslucent]).size !== 7))
-      throw new TypeError('Surface outputs need distinct RG8 normal and RGBA8 translucent targets at native resolution');
     const filter = frame.gaussianFilter ?? world.look?.gaussianFilter;
     const setting = gaussianFilter.prepare(filter);
     const view = makeCamera(world, frame, contour ? nativeColor.width : width, contour ? nativeColor.height : height);
@@ -892,19 +904,18 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       validateOpaqueDepth(opaqueDepth, target);
       if (frame.cameraSnapshot === undefined)
         throw new TypeError('Opaque depth needs the camera snapshot used to render it');
-      if (contour || local || setting?.compensated || setting?.pixelArea)
-        throw new TypeError('Opaque depth needs center-depth ordering and uncompensated coverage without contours');
+      if (contour || isSurface || local || setting?.compensated || setting?.pixelArea)
+        throw new TypeError('Opaque depth needs center-depth ordering and uncompensated coverage without contours or surface mode');
     }
-    if (contour && (ray || local || setting?.compensated || setting?.pixelArea))
-      throw new TypeError('Contours use affine projection with center-depth ordering and uncompensated coverage');
+    if ((contour || isSurface) && (ray || local || setting?.compensated || setting?.pixelArea))
+      throw new TypeError('Contours and surface mode use affine projection with center-depth ordering and uncompensated coverage');
     if (local && setting?.pixelArea)
       throw new TypeError('Pixel-area filtering requires center-depth ordering');
     const encoder = frame.encoder ?? device.createCommandEncoder({ label: 'Draw Gaussian splats' });
     beginCommands(encoder);
-    const withSurface = contour && surface;
-    const workspace = workFor(input, ray, local, contour, withSurface);
+    const workspace = workFor(input, ray, local, contour, isSurface);
     const { draw } = workspace;
-    const project = contour ? contourProject : local ? (ray ? localRayProjection : localProjection) : (ray ? rayProjection : projection);
+    const project = isSurface ? surfaceProject : contour ? contourProject : local ? (ray ? localRayProjection : localProjection) : (ray ? rayProjection : projection);
     function selectPipeline(packed, radix, cullOpaque) {
       if (cullOpaque) {
         const index = Number(packed)+2*Number(radix);
@@ -920,7 +931,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       const index = Number(packed);
       if (!variants[index]) {
         const label = radix ? 'Project Gaussian radix keys' : 'Project packed Gaussian scenery';
-        const module = shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, packed, radix, false, withSurface));
+        const module = shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, packed, radix, false, isSurface));
         variants[index] = device.createComputePipeline({ label, layout: 'auto', compute: { module, entryPoint: 'main' } });
       }
       return variants[index];
@@ -931,7 +942,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const [r,g,b] = frame.background ?? world.bg;
     const background = [r/255,g/255,b/255,1];
     const rasterMode = frame.gaussianRaster ?? world.look?.gaussianRaster;
-    const wantsPreview = !opaqueDepth && (frame.gaussianPreview ?? world.look?.gaussianPreview) === 'stochastic' &&
+    const wantsPreview = !opaqueDepth && !isSurface && (frame.gaussianPreview ?? world.look?.gaussianPreview) === 'stochastic' &&
       frame.navigating === true && input > 0 &&
       !ray && !local && !contour && !pointAdapter && !setting?.compensated && !setting?.pixelArea &&
       (format === 'rgba8unorm' || format === 'bgra8unorm');
@@ -939,7 +950,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     const paired = rasterMode === 'tiles-paired';
     const row = rasterMode === 'tiles-row';
     const tiled = rasterMode === 'tiles' || paired || row;
-    const tiles = !opaqueDepth && !preview && tiled && canTile && input > 0 && !ray && !local && !contour && !setting?.compensated && !setting?.pixelArea &&
+    const tiles = !opaqueDepth && !isSurface && !preview && tiled && canTile && input > 0 && !ray && !local && !contour && !setting?.compensated && !setting?.pixelArea &&
       atlas === emptyAtlas && background.every(channel => channel >= 0 && channel <= 1) &&
       (tileRaster ??= createGaussianTiles(device, resolve, group)).prepare(workspace, input, width, height);
     if (tiles) tileRaster.setBackground(tiles, background);
@@ -949,7 +960,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       transparencySettings.prepare(frame.selectiveTransparency ?? world.look?.selectiveTransparency),
       frame.opaqueSurface,background,!!frame.profile) : null;
     uniform.set(view.view);
-    const variance = contour ? filter?.variance ?? pointAdapter?.variance ?? .15 : setting?.pixelArea ? -1 : setting?.variance ?? -1;
+    const variance = contour || isSurface ? filter?.variance ?? pointAdapter?.variance ?? .15 : setting?.pixelArea ? -1 : setting?.variance ?? -1;
     uniform.set([width / 2, height / 2, height / (2 * view.tangent), +view.ortho, frame.clipNear ?? view.clipNear, view.clipFar,
       variance, setting?.pixelArea ? 2 : 4 * Number(automatic) + Number(!!setting?.compensated)], 16);
     if (artCamera) {
@@ -1077,24 +1088,40 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       const rasterTimes = frame.profile && query ? {timestampWrites:{querySet:query,beginningOfPassWriteIndex:4}} : {};
       const finishTimes = frame.profile && query ? {timestampWrites:{querySet:query,endOfPassWriteIndex:5}} : {};
       selective.draw(encoder,workspace,camera,atlas,output,rasterTimes,finishTimes);
+    } else if (isSurface) {
+      if (workspace.atlas !== atlas) {
+        workspace.atlas = atlas;
+        workspace.surfaceBindings = group(surfaceDraw, camera, workspace.ellipses, workspace.keys, atlas);
+      }
+      const loadOp = (frame.clear ?? true) ? 'clear' : 'load';
+      const pass = encoder.beginRenderPass({
+        label: 'Rasterize surface buffer',
+        ...timestamps(frame.profile, 4),
+        colorAttachments: [
+          { view: output, clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' },
+          { view: attachmentView(normal), clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' },
+          { view: attachmentView(translucent), clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' },
+          { view: attachmentView(veil), clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }
+        ]
+      });
+      pass.setPipeline(surfaceDraw);
+      pass.setBindGroup(0, workspace.surfaceBindings);
+      pass.drawIndirect(draw, 0);
+      pass.end();
     } else if (contour) {
       if (workspace.atlas !== atlas) {
         workspace.atlas = atlas;
         workspace.contourBindings = workspace.drawModes.map(mode => group(mode, camera, workspace.ellipses, workspace.keys, atlas));
       }
       const loadOp = (frame.clear ?? true) ? 'clear' : 'load';
-      const drawGrid = (color, depthTarget, grid, veil, normalTarget, translucentTarget) => {
+      const drawGrid = (color, depthTarget, grid, veilTarget) => {
         const pass = encoder.beginRenderPass({
           label: grid ? 'Rasterize native contours' : 'Rasterize supersampled contours',
           ...timestamps(frame.profile, 4 + grid * 2),
           colorAttachments: [
             { view: color, clearValue: background, loadOp, storeOp: 'store' },
-            { view: attachmentView(depthTarget), clearValue: grid && surface ? [1, 0, 0, 0] : [1, 0, 0, 1], loadOp, storeOp: 'store' },
-            ...(veil ? [{ view: attachmentView(veil), clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }] : []),
-            ...(normalTarget ? [
-              { view: attachmentView(normalTarget), clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' },
-              { view: attachmentView(translucentTarget), clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }
-            ] : [])
+            { view: attachmentView(depthTarget), clearValue: [1, 0, 0, 1], loadOp, storeOp: 'store' },
+            ...(veilTarget ? [{ view: attachmentView(veilTarget), clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }] : [])
           ]
         });
         pass.setPipeline(workspace.drawModes[grid]);
@@ -1103,7 +1130,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         pass.end();
       };
       drawGrid(output, depth, 0);
-      drawGrid(attachmentView(nativeColor), nativeDepth, 1, nativeVeil, withSurface ? nativeNormal : undefined, withSurface ? nativeTranslucent : undefined);
+      drawGrid(attachmentView(nativeColor), nativeDepth, 1, nativeVeil);
     } else {
       const area = setting?.pixelArea;
       const modes = opaqueDepth ? opaqueDepthPipelines(ray) : area ? pixelAreaPipelines() : workspace.drawModes;
@@ -1142,7 +1169,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
 
     }
 
-    const readVisibility = frame.visibilityFeedback && input > 0 && !opaqueDepth && !ray && !local && !contour && !pointAdapter &&
+    const readVisibility = frame.visibilityFeedback && input > 0 && !opaqueDepth && !ray && !local && !contour && !isSurface && !pointAdapter &&
       !setting?.compensated && !setting?.pixelArea &&
       (visibilityProbe ??= createGaussianVisibility(device, camera, artCamera, group))
         .encode(encoder, workspace, atlas, width, height, timestamps(frame.profile, 6));
