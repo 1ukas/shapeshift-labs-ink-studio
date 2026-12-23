@@ -634,7 +634,7 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
     v_surfaceWorldNormal = flatSplatNormal(cov, toEye);
   }
   v_swatch = swatch;
-  v_selfLit = (flags & 2) != 0 ? 1 : 0;` : ''}
+  v_selfLit = (flags & 2) != 0${pointWarp ? ' || isSelfLitInk(warpInk)' : ''} ? 1 : 0;` : ''}
   if (dot(surfaceNormal, surfaceNormal) > 0.0) surfaceNormal = normalize(mat3(u_view) * transpose(inverse(FM)) * surfaceNormal);
   v_surfacePlane = vec4(surfaceNormal, dot(surfaceNormal, cam.xyz));
   v_surfaceAxial = vec2(-cam.z, ${surfaceDepthReach.toFixed(1)} * sqrt(max(dot(viewAxis, cov * viewAxis), 0.0)));` : ''}
