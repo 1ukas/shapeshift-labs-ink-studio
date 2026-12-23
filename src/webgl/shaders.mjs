@@ -534,7 +534,7 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
         if (ci >= 0) { if (!stat && body < 0.0) steps = min(steps, 3);
           int nextCi = ci;
           for (int k = 0; k < 5; k++) { if (k >= steps) break; nextCi = clamp(int(texelFetch(u_splatPalette, ivec2(nextCi, 0), 0).a + 0.5), 0, palLen - 1); }
-          if (nextCi != ci) { color = texelFetch(u_splatPalette, ivec2(nextCi, 0), 0).rgb; color0 = color; } }` : `int ci = -1; for (int k = 0; k < u_lpal.length(); k++) { vec3 dc = abs(color - u_lpal[k]); if (max(dc.r, max(dc.g, dc.b)) < 0.5 / 255.0) { ci = k; break; } }
+          if (nextCi != ci) { swatch = nextCi; color = texelFetch(u_splatPalette, ivec2(nextCi, 0), 0).rgb; color0 = color; } }` : `int ci = -1; for (int k = 0; k < u_lpal.length(); k++) { vec3 dc = abs(color - u_lpal[k]); if (max(dc.r, max(dc.g, dc.b)) < 0.5 / 255.0) { ci = k; break; } }
         if (ci >= 0) { if (!stat && body < 0.0) steps = min(steps, 3);
           for (int k = 0; k < 5; k++) { if (k >= steps) break; ci = clamp(u_lup[ci], 0, u_lpal.length() - 1); } color = u_lpal[ci]; color0 = color; }`} } } }` : ''}
   bool plain = color == color0 && (kraw & 32768) == 0; float fogk = (flags & 2) == 0 && u_fogp.y > 0.0 && u_fogp.x < 1.0 ? smoothstep(u_fogp.x, 1.0, dn) * u_fogp.y : 0.0;   // (smoothstep from 1 to 1 is undefined: some cards give NaN, a black pixel)
@@ -1146,8 +1146,60 @@ ${gaussianMaterials ? gaussianMaterialCoverage : ''}
   }` : ''}
   oa = ${surfaceBuffer ? 'o' : water ? 'vec4(mark * a, a)' : 'vec4(v_as * a, v_ast * 0.25 * a, 0.0, a)'};
 }`;
+  const SURFACE_BUFFER_FS = surfaceBuffer ? `#version 300 es
+precision highp float; precision highp int;
+in vec2 v_d; in vec3 v_conic; in vec4 v_color; flat in int v_coverage; flat in float v_pageFade;
+flat in vec4 v_surfacePlane; flat in vec2 v_surfaceAxial;
+flat in vec3 v_surfaceWorldNormal; flat in int v_swatch; flat in int v_selfLit;
+uniform int u_surfaceDepthPass;
+uniform float u_surfaceDepthFar, u_ortho, u_focal;
+uniform vec2 u_viewport;
+layout(location=0) out vec4 o;
+layout(location=1) out vec4 od;
+const float SCREEN_DOOR[16] = float[16](0.0,8.0,2.0,10.0,12.0,4.0,14.0,6.0,3.0,11.0,1.0,9.0,15.0,7.0,13.0,5.0);
+float doorThreshold(vec2 pixel, vec2 viewport) {
+  int x = int(pixel.x) & 3;
+  int y = (int(viewport.y) - 1 - int(pixel.y)) & 3;
+  return (SCREEN_DOOR[x + (y << 2)] + 0.5) / 16.0;
+}
+void main() {
+  if (v_pageFade != 0.0) {
+    float b = doorThreshold(gl_FragCoord.xy, u_viewport);
+    if (v_pageFade > 0.0 ? b >= v_pageFade : b < -v_pageFade) discard;
+  }
+  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + v_conic.z * v_d.y * v_d.y) - v_conic.y * v_d.x * v_d.y;
+  if (power > 0.0 || power < -4.5) discard;
+  float g = v_color.a * exp(power);
+  bool continuous = v_coverage == ${continuousMode};
+  float surfaceAlpha = continuous ? smoothstep(${continuousLow}, ${continuousHigh.toFixed(2)}, g) : 0.0;
+  float axial = v_surfaceAxial.x;
+  if (dot(v_surfacePlane.xyz, v_surfacePlane.xyz) > 0.0) {
+    vec2 pixel = (gl_FragCoord.xy - u_viewport * 0.5) / u_focal;
+    vec3 origin = u_ortho > 0.5 ? vec3(pixel, 0.0) : vec3(0.0);
+    vec3 direction = u_ortho > 0.5 ? vec3(0.0, 0.0, -1.0) : vec3(pixel, -1.0);
+    float facing = dot(v_surfacePlane.xyz, direction);
+    if (abs(facing) > 1e-6) axial = clamp((v_surfacePlane.w - dot(v_surfacePlane.xyz, origin)) / facing, axial - v_surfaceAxial.y, axial + v_surfaceAxial.y);
+  }
+  if (u_surfaceDepthPass == 1) {
+    if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.5 : g < v_color.a * ${surfaceDepthCore})) discard;
+    gl_FragDepth = clamp(axial / u_surfaceDepthFar, 0.0, 1.0);
+  } else if (u_surfaceDepthPass == 2) {
+    if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.05 : g < v_color.a * ${surfaceDepthGapFill})) discard;
+    float pixelDepth = (u_ortho > 0.5 ? 1.0 : axial) / u_focal;
+    gl_FragDepth = clamp((axial + pixelDepth * 0.5) / u_surfaceDepthFar, 0.0, 1.0);
+  } else if (u_surfaceDepthPass == 3) {
+    if (v_coverage == ${softMode} || v_color.a < 1.0) {
+      if (g < 0.004 || doorThreshold(gl_FragCoord.xy, u_viewport) >= min(0.99, g)) discard;
+    } else if (g <= 0.5) {
+      discard;
+    }
+    gl_FragDepth = clamp(axial / u_surfaceDepthFar, 0.0, 1.0);
+  }
+  o = vec4(max(axial, 0.0), float(v_swatch), float(v_selfLit), 1.0);
+  od = vec4(v_surfaceWorldNormal * 0.5 + 0.5, 1.0);
+}` : '';
   if (surfaceProject) return { vertex: SPLAT_VS, fragment: '#version 300 es\nvoid main(){}' };
-  return { vertex: surfaceQuad ? SPLAT_QUAD_VS : SPLAT_VS, fragment: SPLAT_FS };
+  return { vertex: surfaceQuad ? SPLAT_QUAD_VS : SPLAT_VS, fragment: surfaceBuffer ? SURFACE_BUFFER_FS : SPLAT_FS };
 }
 
 const paletteRowGlsl = `
