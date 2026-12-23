@@ -19,7 +19,60 @@ export const instanceFloats = 4 * (10 + instanceSwapVectors);
 export const instanceBinding = (adapter, cullOpaque = false) => (cullOpaque ? 8 : 6) + (adapter?.textureViews?.length ?? 0);
 export const pagesBinding = (adapter, cullOpaque = false) => instanceBinding(adapter, cullOpaque) + 1;
 
-const camera = (ray, local, contours, art) => /* wgsl */ `
+export const surfaceIdWgsl = /* wgsl */ `
+fn packSurfaceId(index: u32, selfLit: bool) -> f32 {
+  return f32((index & 255u) | select(0u, 256u, selfLit));
+}
+fn unpackSurfaceId(packed: f32) -> vec2u {
+  let bits = u32(round(packed));
+  return vec2u(bits & 255u, (bits >> 8u) & 1u);
+}
+fn packNormal(n: vec3f) -> vec2f {
+  let p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-12);
+  let folded = select(p, (1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0)), n.z < 0.0);
+  return folded * 0.5 + 0.5;
+}
+fn unpackNormal(packed: vec2f) -> vec3f {
+  let f = packed * 2.0 - 1.0;
+  var n = vec3f(f, 1.0 - abs(f.x) - abs(f.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  return normalize(n);
+}
+`;
+
+const surfaceNormalWgsl = /* wgsl */ `
+fn surfaceNormal(cov: mat3x3f, toEye: vec3f) -> vec3f {
+  let tr = cov[0][0] + cov[1][1] + cov[2][2];
+  let f2 = dot(cov[0], cov[0]) + dot(cov[1], cov[1]) + dot(cov[2], cov[2]);
+  let wide = (4.0 * tr + sqrt(max(24.0 * f2 - 8.0 * tr * tr, 0.0))) / 12.0;
+  let axis = mat3x3f(
+    vec3f(wide, 0.0, 0.0) - cov[0],
+    vec3f(0.0, wide, 0.0) - cov[1],
+    vec3f(0.0, 0.0, wide) - cov[2]
+  );
+  var n: vec3f;
+  var diag: f32;
+  if (axis[0][0] >= axis[1][1] && axis[0][0] >= axis[2][2]) {
+    n = axis[0];
+    diag = axis[0][0];
+  } else if (axis[1][1] >= axis[2][2]) {
+    n = axis[1];
+    diag = axis[1][1];
+  } else {
+    n = axis[2];
+    diag = axis[2][2];
+  }
+  if (diag < 0.1 * wide) { return toEye; }
+  let len2 = dot(n, n);
+  if (len2 <= 1e-12) { return vec3f(0.0, 1.0, 0.0); }
+  let unit = n * inverseSqrt(len2);
+  return select(unit, -unit, dot(unit, toEye) < 0.0);
+}
+`;
+
+const camera = (ray, local, contours, art, surface = false) => /* wgsl */ `
 struct Camera {
   view: mat4x4f,
   viewport: vec4f, // half width, half height, focal length in pixels, orthographic flag
@@ -35,6 +88,7 @@ struct Ellipse {
   ${ray ? "rayX: vec4f, rayY: vec4f, rayZ: vec4f," : ""}
   ${local ? "localDepth: vec4f," : ""}
   ${contours ? 'nativeCenter: vec2f, nativeX: vec2f, nativeY: vec2f, opacity: f32, shade: f32,' : ''}
+  ${surface ? 'normal: vec3f, surfaceId: u32,' : ''}
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 `;
@@ -262,8 +316,8 @@ fn loadPoint(index: u32) -> Point {
 `;
 
 export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false,
-  cullOpaque = false) =>
-  camera(ray, local, contours, art) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + /* wgsl */ `
+  cullOpaque = false, surface = false) =>
+  camera(ray, local, contours, art, surface) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + (surface || adapter?.surface ? surfaceNormalWgsl : '') + /* wgsl */ `
 struct Point {
   position: vec4f,
   covariance0: vec4f,
@@ -281,6 +335,7 @@ var<workgroup> visible: atomic<u32>;
 var<workgroup> first: u32;
 var<private> identity: vec4u;
 var<private> opacity: f32 = 1.0;
+${surface || adapter?.surface ? 'var<private> surfaceIndex: u32 = 0u;\nvar<private> surfaceSelfLit: bool = false;' : ''}
 
 fn covarianceOf(point: Point) -> mat3x3f {
   let a = point.covariance0.xyz;
@@ -400,8 +455,15 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
     if (steps < ${opacityBoundsSteps}u) { rgb |= (${opacityBoundsTag}u | steps) << 24u; }
   }
   ` : ''}
+  ${surface ? `
+  let eye = -(right * camera.view[3].x + up * camera.view[3].y + back * camera.view[3].z);
+  let toCam = select(back, eye - point.position.xyz, perspective);
+  let toEye = select(vec3f(0.0, 0.0, 1.0), normalize(toCam), dot(toCam, toCam) > 1e-12);
+  let normal = surfaceNormal(covariance, toEye);
+  let surfaceId = (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit);
+  ` : ''}
   return Ellipse(center, reach * sqrt(major) * axis,
-    reach * sqrt(minor) * vec2f(-axis.y, axis.x), rgb, alpha${ray ? ',vec4f(0),vec4f(0),vec4f(0)' : ''}${local ? ',depthModel' : ''}${contours ? ',nativeCenter,nativeX,nativeY,opacity,shade' : ''});
+    reach * sqrt(minor) * vec2f(-axis.y, axis.x), rgb, alpha${ray ? ',vec4f(0),vec4f(0),vec4f(0)' : ''}${local ? ',depthModel' : ''}${contours ? ',nativeCenter,nativeX,nativeY,opacity,shade' : ''}${surface ? ',normal,surfaceId' : ''});
 }
 
 @compute @workgroup_size(${lanes})
@@ -427,6 +489,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     ${packed ? '' : `if (hasPages) { source = pages.list[id.x / ${pageSplats}u] * ${pageSplats}u + id.x % ${pageSplats}u; }`}
     if (${packed ? 'true' : 'source < identity.z'}) {
       var point = loadPoint(${packed ? 'id.x' : 'source'});
+      ${surface ? 'surfaceIndex = u32(max(point.covariance0.w, 0.0) + 0.5) & 255u;\n      surfaceSelfLit = identity.y == 0u && ((u32(max(point.covariance1.w, 0.0) + 0.5) >> 4u) & 2u) != 0u;' : ''}
       ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
       let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
       depth = -xyz.z;
@@ -608,8 +671,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false,
-  visibility = false, opaqueDepth = false) =>
-  camera(ray, local, contours, art) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + /* wgsl */ `
+  visibility = false, opaqueDepth = false, surface = false, ellipseSurface = surface) =>
+  camera(ray, local, contours, art, ellipseSurface) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + (surface ? surfaceIdWgsl : '') + /* wgsl */ `
 ${contours ? `override nativeGrid: bool = false;
 const screenDoor = array<f32,16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
 fn doorOpen(pixel: vec2f, opacity: f32) -> bool {
@@ -650,6 +713,7 @@ struct Vertex {
   ${local ? '@location(3) @interpolate(flat) rank: u32,' : ''}
   @location(4) @interpolate(flat) style: u32,
   ${contours ? '@location(5) @interpolate(flat) depth: f32, @location(9) @interpolate(flat) opacity: f32, @location(10) @interpolate(flat) shade: f32,' : ''}
+  ${surface ? '@location(11) @interpolate(flat) normal: vec3f, @location(12) @interpolate(flat) surfaceId: u32,' : ''}
   ${opaqueDepth && ray ? '@location(5) @interpolate(flat) eyeDepth: f32,' : ''}
   ${pixelArea ? '@location(6) @interpolate(flat) area: vec4f,' : ''}
   ${preview || visibility ? '@location(7) @interpolate(flat) seed: u32,' : ''}
@@ -739,10 +803,10 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) ->
   ` : ''}
   ${opaqueDepth ? 'let eyeDepth = bitcast<f32>(keys[instance].x);' : ''}
   return Vertex(vec4f(position, ${preview || visibility ? 'vertexDepth' : opaqueDepth && !ray ? 'opaqueClipDepth(eyeDepth)' : '0.0'}, 1.0),
-    sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth,ellipse.opacity,ellipse.shade' : ''}${opaqueDepth && ray ? ',eyeDepth' : ''}${pixelArea ? ',area' : ''}${preview || visibility ? ',seed' : ''}${visibility ? ',reference.y' : ''});
+    sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth,ellipse.opacity,ellipse.shade' : ''}${surface ? ',ellipse.normal,ellipse.surfaceId' : ''}${opaqueDepth && ray ? ',eyeDepth' : ''}${pixelArea ? ',area' : ''}${preview || visibility ? ',seed' : ''}${visibility ? ',reference.y' : ''});
 }
 
-${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, @location(2) veil: vec4f, }' : ''}
+${contours ? (surface ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, @location(2) veil: vec4f, @location(3) normal: vec4f, @location(4) translucent: vec4f, }' : 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, @location(2) veil: vec4f, }') : ''}
 ${preview ? 'struct PreviewFragment { @location(0) color: vec4f, @builtin(sample_mask) mask: u32, }' : ''}
 ${opaqueDepth && ray ? 'struct RayFragment { @location(0) color: vec4f, @builtin(frag_depth) depth: f32, }' : ''}
 @fragment
@@ -807,12 +871,25 @@ fn fragment(input: Vertex) -> ${contours ? 'Fragment' : preview ? 'PreviewFragme
   ` : `
   ${local ? 'captureLocal(vec2u(input.position.xy),input.rank,max(camera.clip.x,localDepth),input.color.rgb,alpha);' : ''}
   let color = vec4f(input.color.rgb * alpha, alpha);
-  ${contours ? `
+  ${contours ? (surface ? `
+  let open = !dithered || doorOpen(input.position.xy,input.opacity);
+  let solid = select(0.0,alpha,input.color.a >= 1.0 && input.depth >= 0.0 && !dithered);
+  let cover = select(alpha,alpha*input.opacity,dithered);
+  let isOpaque = solid > 0.0;
+  let packedId = packSurfaceId(input.surfaceId & 255u, (input.surfaceId & 256u) != 0u);
+  return Fragment(
+    color*f32(open),
+    select(vec4f(0.0),vec4f(max(input.depth,0.0),input.shade,packedId,1.0),isOpaque),
+    vec4f(cover-solid,0.0,0.0,cover),
+    select(vec4f(0.0),vec4f(packNormal(input.normal),0.0,1.0),isOpaque),
+    select(vec4f(input.color.rgb*cover,cover),vec4f(0.0,0.0,0.0,1.0),isOpaque)
+  );
+  ` : `
   let open = !dithered || doorOpen(input.position.xy,input.opacity);
   let solid = select(0.0,alpha,input.color.a >= 1.0 && input.depth >= 0.0 && !dithered);
   let cover = select(alpha,alpha*input.opacity,dithered);
   return Fragment(color*f32(open),vec4f(max(input.depth,0.0)*solid,input.shade*solid,0.0,solid),vec4f(cover-solid,0.0,0.0,cover));
-  ` : opaqueDepth && ray ? 'return RayFragment(color, opaqueClipDepth(eyeDepth));' : 'return color;'}
+  `) : opaqueDepth && ray ? 'return RayFragment(color, opaqueClipDepth(eyeDepth));' : 'return color;'}
   `}
 }
 `;
