@@ -8,10 +8,11 @@ function plainVertex(source) {
     .replace('if (i >= u_azn) break;', 'break;');
 }
 
-export function createSplatPipeline(gl, { ascii, specialize = true, sampleCoverage, coverageRules, stableDetail, cutaway, airflow, footprintGLSL, screenPrintGLSL, spriteReconstructionGLSL, pbrGLSL, surfaceProjectionCapacity = 0, profile } = {}) {
+export function createSplatPipeline(gl, { ascii, specialize = true, sampleCoverage, coverageRules, stableDetail, cutaway, airflow, footprintGLSL, screenPrintGLSL, spriteReconstructionGLSL, pbrGLSL, surfaceProjectionCapacity = 0, pointWarp, profile } = {}) {
+  const shaderSources = (ascii, coverage, options) => splatShaderSources(ascii, coverage, { ...options, pointWarp });
   const resources = createResources(gl, profile);
   try {
-    const { vertex, fragment } = splatShaderSources(ascii, sampleCoverage, { coverageRules, stableDetail, airflow });
+    const { vertex, fragment } = shaderSources(ascii, sampleCoverage, { coverageRules, stableDetail, airflow });
     const full = resources.program(vertex, fragment);
     const lightGridBytes = LIGHT_GRID[0] * LIGHT_GRID[1] * LIGHT_GRID[2] * MAX_CELL_LIGHTS;
     for (const [binding, bytes] of [[0, lightGridBytes], [1, SHELL_VIS_VECTORS * 16]]) {
@@ -177,7 +178,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
         1048576 * ((features.gaussianDegree ?? -1) + 1) + 8388608 * Boolean(features.splatPaint) + 16777216 * Boolean(features.gaussianProxy) + 33554432 * Boolean(features.coverageVote) + 67108864 * Boolean(features.gaussianMaterials) + 134217728 * Boolean(features.surfaceOrder) + 268435456 * Boolean(features.depthMeshProxy) + 536870912 * Boolean(features.marks) + 1073741824 * Boolean(features.coverageFilter) + 2147483648 * Boolean(features.gaussianFilter) + 4294967296 * Boolean(features.pbr) +
         8589934592 * Boolean(features.pbrSpecularSampling) + 17179869184 * Boolean(features.pbrBands) + 34359738368 * Boolean(features.surfaceDepth) +
         68719476736 * rebirth + 137438953472 * bones + 274877906944 * fine;
-      const source = () => splatShaderSources(ascii, sampleCoverage, {
+      const source = () => shaderSources(ascii, sampleCoverage, {
         water, airPockets, layered, atlas, portal, instances,
         pbr: features.pbr ? (features.pbrSpecularSampling ? '#define INK_PBR_FOOTPRINT\n' : '') +
           (features.pbrBands ? '#define INK_PBR_BANDS\n' : '') + pbrGLSL : undefined,
@@ -211,12 +212,12 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
           const key = +rebirth + 2 * bones;
           if (surfacePairs.has(key) || queuedSurface.has(key)) continue;
           queuedSurface.add(key);
-          const shader = splatShaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceProject: true, rebirth, bones, fine: false, lamps: true });
+          const shader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceProject: true, rebirth, bones, fine: false, lamps: true });
           projections.push({ key, ...shader, feedback: surfaceFeedback });
         }
         if (!projections.length) return;
         try {
-          const quad = surfaceQuadProgram ? null : splatShaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceQuad: true });
+          const quad = surfaceQuadProgram ? null : shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceQuad: true });
           const programs = resources.programs(quad ? [...projections, quad] : projections);
           if (quad) surfaceQuadProgram = programs[projections.length];
           for (let i = 0; i < projections.length; i++) {
@@ -235,7 +236,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
             features?.marks || features?.engraving || features?.footprints || features?.masked || features?.layeredGlass || features?.materialStyles || features?.environment || features?.relighting || features?.optical || features?.cutaway || features?.spriteReconstruction || features?.facingColors || features?.splatPaint || features?.depthMeshProxy || features?.gaussianProxy || features?.coverageVote || features?.coverageFilter || features?.gaussianMaterials || features?.surfaceOrder || features?.gaussianFilter || features?.pbr || features?.surfaceDepth || features?.gaussianDegree !== undefined);
         if (!hasVariant && features?.opaque && !ascii) {
           if (!opaque) {
-            const shader = splatShaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, opaque: true });
+            const shader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, opaque: true });
             opaque = resources.program(shader.vertex, shader.fragment);
             opaque.opaqueVAO = resources.allocate('VertexArray');
             gl.bindVertexArray(opaque.opaqueVAO);
@@ -250,7 +251,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
         if (!hasVariant && features?.sharedContours && !ascii) {
           if (shared === undefined) {
             try {
-              const shader = splatShaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, sharedContours: true });
+              const shader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, sharedContours: true });
               shared = resources.program(shader.vertex, shader.fragment, feedback);
               shared.sharedContours = true;
             } catch (error) {
@@ -292,10 +293,10 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
         if (!pair) {
           try {
             if (!surfaceQuadProgram) {
-              const quadShader = splatShaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceQuad: true });
+              const quadShader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceQuad: true });
               surfaceQuadProgram = resources.program(quadShader.vertex, quadShader.fragment);
             }
-            const projShader = splatShaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceProject: true, rebirth, bones, fine: false, lamps: true });
+            const projShader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceProject: true, rebirth, bones, fine: false, lamps: true });
             const project = resources.program(projShader.vertex, projShader.fragment, surfaceFeedback);
             pair = { project, quad: surfaceQuadProgram };
             surfacePairs.set(key, pair);

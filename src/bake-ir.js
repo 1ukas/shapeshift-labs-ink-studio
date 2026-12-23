@@ -175,10 +175,10 @@ const BakeIR = (() => {
   function vaultPatchParams(hx, hz, rise, ra0, ra1, rd0, rd1, mid, thickness, foot, lift, patchEps, archTolerance) {
     const shiftX = (rise * rise - hx * hx) / (2 * hx);
     const radiusX = hx + shiftX;
-    const apexAngleX = Math.atan2(rise, shiftX);
+    const apexAngleX = Math.acos(shiftX / (radiusX + lift));
     const shiftZ = (rise * rise - hz * hz) / (2 * hz);
     const radiusZ = hz + shiftZ;
-    const apexAngleZ = Math.atan2(rise, shiftZ);
+    const apexAngleZ = Math.acos(shiftZ / (radiusZ + lift));
     return {
       opcode: OP.VAULT,
       hx,
@@ -258,10 +258,10 @@ const BakeIR = (() => {
     });
   }
 
-  function vaultDomeParams(half, rise, thickness, foot) {
+  function vaultDomeParams(half, rise, thickness, foot, lift) {
     const shift = (rise * rise - half * half) / (2 * half);
     const radius = half + shift;
-    const apexAngle = Math.atan2(rise, shift);
+    const apexAngle = Math.acos(shift / (radius + lift));
     return {
       opcode: OP.VAULT_DOME,
       half,
@@ -270,7 +270,8 @@ const BakeIR = (() => {
       radius,
       apexAngle,
       thickness,
-      foot
+      foot,
+      lift
     };
   }
 
@@ -281,8 +282,8 @@ const BakeIR = (() => {
   }
 
   function sampleVaultDome(p, res, visit) {
-    sampleArchOutline(p.shift, p.radius, p.apexAngle, res, 0, (r, height) => {
-      if (r < res / 2) return;
+    sampleArchOutline(p.shift, p.radius, p.apexAngle, res, p.lift, (r, height) => {
+      if (r < res / 2 || r > p.half + 1e-4) return;
       const steps = Math.ceil((Math.PI * r) / res);
       for (let i = 0; i <= steps; i++) {
         const a = -Math.PI / 2 + (Math.PI * i) / steps;
@@ -365,7 +366,7 @@ const BakeIR = (() => {
       );
       pushAxes(extra, ir.ax);
     } else if (ir.opcode === OP.VAULT_DOME) {
-      extra.push(ir.half, ir.rise, ir.shift, ir.radius, ir.apexAngle, ir.thickness, ir.foot);
+      extra.push(ir.half, ir.rise, ir.shift, ir.radius, ir.apexAngle, ir.thickness, ir.foot, ir.lift);
       pushAxes(extra, ir.ax);
     } else if (ir.opcode === OP.HEIGHTFIELD) {
       if (ir.sampleHeight?.fill) ir.sampleHeight.fill();

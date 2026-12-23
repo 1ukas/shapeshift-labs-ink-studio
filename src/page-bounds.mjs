@@ -114,10 +114,10 @@ function spread(ax, ay, az, ex, ey, ez) {
   return Math.abs(ax) * ex + Math.abs(ay) * ey + Math.abs(az) * ez;
 }
 
-export function classifyPage(pages, p, view, px, py, reach) {
+export function classifyPage(pages, p, view, px, py, reach, margin = 0) {
   const ex = (pages[p + 3] - pages[p]) / 2, ey = (pages[p + 4] - pages[p + 1]) / 2, ez = (pages[p + 5] - pages[p + 2]) / 2;
   const mx = pages[p] + ex, my = pages[p + 1] + ey, mz = pages[p + 2] + ez;
-  const half = pages[p + 6], slack = half + reach * pages[p + 7], m = CULL_MARGIN;
+  const half = pages[p + 6] + margin, slack = half + reach * pages[p + 7], m = CULL_MARGIN;
   const v0 = view[0], v1 = view[1], v2 = view[2], v4 = view[4], v5 = view[5], v6 = view[6], v8 = view[8], v9 = view[9], v10 = view[10];
   const vx = v0*mx + v4*my + v8*mz + view[12], vy = v1*mx + v5*my + v9*mz + view[13], vz = v2*mx + v6*my + v10*mz + view[14];
   const rz = spread(v2, v6, v10, ex, ey, ez);
@@ -140,6 +140,7 @@ export function createPageBounds({ radii = false } = {}) {
     styles: null,
     coverageStride: 4,
     softMode: 2,
+    margin: 0,
     bounds: null,
     radii: null,
     pages: null,
@@ -157,7 +158,7 @@ export function createPageBounds({ radii = false } = {}) {
   return state;
 }
 
-export function selectVisiblePages({ bounds, pages, view, projection, splatScale = 1, accept, out }) {
+export function selectVisiblePages({ bounds, pages, view, projection, splatScale = 1, margin = 0, accept, out }) {
   const pageData = bounds.pages;
   const pageSlots = pageData.length / PAGE_FIELDS;
   const px = projection[0], py = projection[5];
@@ -168,7 +169,7 @@ export function selectVisiblePages({ bounds, pages, view, projection, splatScale
     if (row < 0 || row >= pageSlots) continue;
     const p = row * PAGE_FIELDS;
     if (pageData[p + 7] < 0) continue;
-    if (classifyPage(pageData, p, view, px, py, reach) === PAGE_OUTSIDE) continue;
+    if (classifyPage(pageData, p, view, px, py, reach, margin) === PAGE_OUTSIDE) continue;
     if (accept && !accept((pageData[p] + pageData[p + 3]) / 2, (pageData[p + 1] + pageData[p + 4]) / 2,
       (pageData[p + 2] + pageData[p + 5]) / 2, pageData[p + 8], reach * pageData[p + 7], row)) continue;
     out[written++] = row;

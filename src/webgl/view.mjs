@@ -114,7 +114,7 @@ function collectRowTransparent(cache, data, count, view, projection, splatScale,
   for (let row = rowStart; row < rowEnd; row++) {
     for (let chunk = row * CHUNKS_PER_ROW, start = chunk * CHUNK, b = chunk * CHUNK_FIELDS, endRow = Math.min(start + TEXTURE_ROW, count); start < endRow; chunk++, b += CHUNK_FIELDS, start += CHUNK) {
       if (bounds[b + 4] < 0 || !bounds[b + 5]) continue;
-      const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3], extent = reach * bounds[b + 4];
+      const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3] + cache.margin, extent = reach * bounds[b + 4];
       const vx = v0*cx + v4*cy + v8*cz + v12, vy = v1*cx + v5*cy + v9*cz + v13, vz = v2*cx + v6*cy + v10*cz + v14;
       const far = margin * (half - vz), slack = half + extent;
       if (vz - slack > 0 || px * (Math.abs(vx) - slack) > far || py * (Math.abs(vy) - slack) > far || chunkVisible && !chunkVisible(cx, cy, cz, half, extent, row)) {
@@ -131,9 +131,9 @@ function collectRowTransparent(cache, data, count, view, projection, splatScale,
         const depthZ = v2*x + v6*y + v10*z + v14;
         const baseRadius = radii[i];
         if (!inside) {
-          const radius = reach * baseRadius;
+          const radius = reach * baseRadius + cache.margin;
           const edge = -depthZ * margin;
-          if (depthZ > 0 || Math.abs((v0*x + v4*y + v8*z + v12) * px) > edge + radius * px ||
+          if (depthZ > cache.margin || Math.abs((v0*x + v4*y + v8*z + v12) * px) > edge + radius * px ||
               Math.abs((v1*x + v5*y + v9*z + v13) * py) > edge + radius * py) {
             continue;
           }
@@ -162,7 +162,7 @@ function collectSpans(cache, data, count, view, projection, splatScale, depth, c
     if (row < frontRows || ri > 0 && row === activeRows[ri - 1]) continue;
     const p = row * PAGE_FIELDS;
     if (pages[p + 7] < 0) continue;
-    const pageClass = classifyPage(pages, p, view, px, py, reach);
+    const pageClass = classifyPage(pages, p, view, px, py, reach, cache.margin);
     if (pageClass === PAGE_OUTSIDE || chunkVisible && !chunkVisible((pages[p] + pages[p + 3]) / 2, (pages[p + 1] + pages[p + 4]) / 2,
       (pages[p + 2] + pages[p + 5]) / 2, pages[p + 8], reach * pages[p + 7], row)) continue;
     const pageInside = pageClass === PAGE_INSIDE;
@@ -184,7 +184,7 @@ function collectSpans(cache, data, count, view, projection, splatScale, depth, c
     }
     for (let chunk = row * CHUNKS_PER_ROW, start = chunk * CHUNK, b = chunk * CHUNK_FIELDS, rowEnd = Math.min(start + TEXTURE_ROW, count); start < rowEnd; chunk++, b += CHUNK_FIELDS, start += CHUNK) {
       if (bounds[b + 4] < 0) continue;
-      const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3], extent = reach * bounds[b + 4];
+      const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3] + cache.margin, extent = reach * bounds[b + 4];
       let vx = 0, vy = 0, vz = 0;
       if (!pageInside) {
         vx = v0*cx + v4*cy + v8*cz + v12; vy = v1*cx + v5*cy + v9*cz + v13; vz = v2*cx + v6*cy + v10*cz + v14;
@@ -218,9 +218,9 @@ function collectSpans(cache, data, count, view, projection, splatScale, depth, c
           const depthZ = v2*x + v6*y + v10*z + v14;
           const baseRadius = radii[i];
           if (!inside) {
-            const radius = reach * baseRadius;
+            const radius = reach * baseRadius + cache.margin;
             const edge = -depthZ * margin;
-            if (depthZ > 0 || Math.abs((v0*x + v4*y + v8*z + v12) * px) > edge + radius * px ||
+            if (depthZ > cache.margin || Math.abs((v0*x + v4*y + v8*z + v12) * px) > edge + radius * px ||
                 Math.abs((v1*x + v5*y + v9*z + v13) * py) > edge + radius * py) {
               continue;
             }
@@ -262,7 +262,7 @@ function projectCulled(cache, data, count, view, projection, splatScale, depth, 
       depth.fill(NaN, start, end);
       continue;
     }
-    const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3], extent = reach * bounds[b + 4];
+    const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3] + cache.margin, extent = reach * bounds[b + 4];
     const vx = v0*cx + v4*cy + v8*cz + v12, vy = v1*cx + v5*cy + v9*cz + v13, vz = v2*cx + v6*cy + v10*cz + v14;
     const far = margin * (half - vz), slack = half + extent;
     if (vz - slack > 0 || px * (Math.abs(vx) - slack) > far || py * (Math.abs(vy) - slack) > far || chunkVisible && !chunkVisible(cx, cy, cz, half, extent, row)) {
@@ -280,9 +280,9 @@ function projectCulled(cache, data, count, view, projection, splatScale, depth, 
       const depthZ = v2*x + v6*y + v10*z + v14;
       const baseRadius = radii[i];
       if (!inside) {
-        const radius = reach * baseRadius;
+        const radius = reach * baseRadius + cache.margin;
         const edge = -depthZ * margin;
-        if (depthZ > 0 || Math.abs((v0*x + v4*y + v8*z + v12) * px) > edge + radius * px ||
+        if (depthZ > cache.margin || Math.abs((v0*x + v4*y + v8*z + v12) * px) > edge + radius * px ||
             Math.abs((v1*x + v5*y + v9*z + v13) * py) > edge + radius * py) {
           depth[i] = NaN;
           continue;
@@ -837,5 +837,11 @@ export function createDepthSorter() {
   }
   sort.updateDynamic = updateDynamic;
   sort.invalidate = () => { chunkCache.data = null; temporal.valid = false; staticCull.valid = false; dynamicCache.valid = false; activeRowsCache.world = null; };
+  sort.setCullMargin = margin => {
+    if (chunkCache.margin === margin) return false;
+    chunkCache.margin = margin;
+    temporal.valid = staticCull.valid = dynamicCache.valid = false;
+    return true;
+  };
   return sort;
 }

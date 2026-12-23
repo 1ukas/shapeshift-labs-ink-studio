@@ -42,7 +42,7 @@ vec4 relightAt(int row) { return texelFetch(u_relight, ivec2(row & 511, row >> 9
 export function splatShaderSources(ascii, sampleCoverage, {
   water = false, airPockets = false, layered = false, atlas = false, portal = false, instances = false,
   contributions = false, masked = false, textured = false, layeredGlass = false, coverageRules, materialStyles = false,
-  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false, surfaceDepth = false, surfaceProject = false, surfaceQuad = false, rebirth = true, bones = true, fine = true, lamps = true
+  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false, surfaceDepth = false, surfaceProject = false, surfaceQuad = false, rebirth = true, bones = true, fine = true, lamps = true, pointWarp
 } = {}) {
   if (footprints && typeof footprintGLSL !== 'string') throw new Error('Footprint shaders need SplatFootprints.glsl');
   const coverageStride = coverageRules?.coverageStride ?? 4;
@@ -160,6 +160,7 @@ uniform highp sampler2D u_surfaceNormals; uniform int u_surfaceNormalCount;
 layout(std140) uniform ShellVis { uvec4 u_shellVis[${SHELL_VIS_VECTORS}]; };
 uniform float u_hasShellVis;
 uniform vec4 u_cutPlane;
+${pointWarp ? `uniform int u_warpFirst;\n${pointWarp.glsl}` : ''}
 ${surfaceDepth ? 'flat out vec4 v_surfacePlane; flat out vec2 v_surfaceAxial;' : ''}
 ${pbr ? 'uniform highp sampler2D u_pbrRows;uniform int u_pbrRowCount;flat out vec4 v_pbrRow,v_pbrPigment;flat out vec3 v_pbrCenter;flat out int v_pbrIndex;' : ''}
 ${gaussianFilter ? `uniform vec4 u_gaussianFilter;
@@ -272,6 +273,10 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   int row = record >> 9, col = (record & 511) << 2; v_ix = float(splatIndex);
   vec4 t0 = texelFetch(u_data, ivec2(col, row), 0);
   vec3 pos = t0.xyz; float alpha = t0.w;
+  ${pointWarp ? `bool isWarped = u_warpFirst >= 0 && splatIndex >= u_warpFirst${instances ? ' && instId == 0' : ''};
+  mat3 warpTurn = mat3(1.0); float warpGrow = 1.0; vec3 warpColor = vec3(-1.0);
+  vec3 spread = vec3(texelFetch(u_data, ivec2(col + 1, row), 0).x, texelFetch(u_data, ivec2(col + 2, row), 0).xz);
+  if (isWarped && !warpPoint(spread.y < min(spread.x, spread.z), texelFetch(u_data, ivec2(col + 3, row), 0).xyz, pos, warpTurn, warpGrow, warpColor)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }` : ''}
   if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0) || (u_gpuCull > 0.5 && alpha < 1.0) || ${instances ? 'instId == 0 && ' : ''}dot(u_cutPlane, vec4(pos, 1.0)) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   ${surfaceDepth ? 'vec4 cachedSurfaceNormal = vec4(0.0); bool hasCachedSurfaceNormal = false;' : ''}
   if (u_hasShellVis > 0.5 && ${instances ? 'instId == 0 && ' : ''}splatIndex < u_surfaceNormalCount) {
@@ -350,6 +355,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   v_footprintStyle=vec2(footprintId,footprintSettings.x);
   ` : ''}
   mat3 cov = mat3(t1.x, t1.y, t1.z,  t1.y, t2.x, t2.y,  t1.z, t2.y, t2.z);
+  ${pointWarp ? 'if (isWarped) cov = warpTurn * cov * transpose(warpTurn) * warpGrow * warpGrow;' : ''}
   ${instances ? `if (instId != 0) {
     int options = int(meta.w);
     if ((options & 2) != 0) {
@@ -394,7 +400,8 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     v_pbrPigment.rgb=vec3(albedo>>16,(albedo>>8)&255,albedo&255)/255.0;
   }
   ` : ''}
-  vec3 color0 = color; mat3 FM = mat3(1.0); v_fk = -1.0; v_lit = 0.0; v_fm = vec4(0.0); v_ft = vec4(0.0);
+  ${pointWarp ? 'if (warpColor.r >= 0.0) color = warpColor;' : ''}
+  vec3 color0 = color; mat3 FM = ${pointWarp ? 'warpTurn' : 'mat3(1.0)'}; v_fk = -1.0; v_lit = 0.0; v_fm = vec4(0.0); v_ft = vec4(0.0);
   ${sampleCoverage ? 'if (!sampleCoverageVisible(kraw, u_sampleWithdrawal)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }' : ''}
   float ph = t3.x, sp = t3.y, rg = t3.z, ex = t3.w, sc = u_scale;
   bool snap = false, stat = splatIndex < u_dyn.x || splatIndex >= u_dyn.y, pv = (flags & 8) != 0, green = (flags & 2) == 0 && color.g - max(color.r, color.b) > 0.06, veg = green || (flags & 6) == 0 && color.b - color.g > 0.15 && color.r - color.g > 0.08, fire = false;   // what grows: green things, and the purple grass

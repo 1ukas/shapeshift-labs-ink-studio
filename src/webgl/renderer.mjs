@@ -250,7 +250,7 @@ function sameValues(a, b) {
   return a?.length === b.length && b.every((value, i) => value === a[i]);
 }
 
-function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfaceAccum = false, surfaceProjectionCapacity = 0, profile }) {
+function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfaceAccum = false, surfaceProjectionCapacity = 0, pointWarp, profile }) {
   const profileBegin = profile?.begin ?? (() => {});
   const profileEnd = profile?.end ?? (() => {});
   const resources = createResources(gl, profile);
@@ -293,7 +293,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const engravingAPI=toolkit.KIT?.engraving;
     const stability=toolkit.ArtStability??toolkit.KIT?.artStability;
     const airflow = toolkit.KIT?.procedural?.airflow, climateAPI = toolkit.KIT?.environmentFrame;
-    pipeline = createSplatPipeline(gl, { specialize, sampleCoverage, coverageRules, stableDetail: stableDetailAPI, cutaway:cutawayAPI?.glsl, airflow, footprintGLSL:footprintAPI?.glsl,screenPrintGLSL:engravingAPI?.print?.glsl, spriteReconstructionGLSL:spriteLOD?.glsl, pbrGLSL:toolkit.KIT?.pbr?.glsl, surfaceProjectionCapacity, profile });
+    pipeline = createSplatPipeline(gl, { specialize, sampleCoverage, coverageRules, stableDetail: stableDetailAPI, cutaway:cutawayAPI?.glsl, airflow, footprintGLSL:footprintAPI?.glsl,screenPrintGLSL:engravingAPI?.print?.glsl, spriteReconstructionGLSL:spriteLOD?.glsl, pbrGLSL:toolkit.KIT?.pbr?.glsl, surfaceProjectionCapacity, pointWarp, profile });
     const lampScratch = {
       u_lamp: new Float32Array(MAX_LAMPS * 4), u_lamps: new Float32Array(MAX_LAMPS),
       u_lampBody: new Float32Array(MAX_LAMPS), u_lampFalloff: new Float32Array(MAX_LAMPS),
@@ -314,7 +314,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       u_proj: null, u_time: 0, u_scale: 1, u_ortho: 0,
       u_motionCadence: false, u_rainWind: null, u_motionWind: false,
       u_effectTimes: effectTimesScratch, u_waterAndRainTime: waterRainTimeScratch, u_effectWind: effectWindScratch,
-      u_emissiveWind: 0, u_arrivalPlane: zero, u_splatPlane: zero, u_cutPlane: zero, u_sampleWithdrawal: 0,
+      u_emissiveWind: 0, u_arrivalPlane: zero, u_splatPlane: zero, u_cutPlane: zero, u_warpFirst: -1, u_sampleWithdrawal: 0,
       u_born: bornScratch, u_detailTexture: null, u_detailGeometry: null,
       u_preserveSceneY: false, u_crisp: 1, u_splatCoverage: 0, u_dilate: 0.15, u_near: 0.1,
       u_gpuCull: 0, u_baseSplat: 0, u_camPos: null, u_cullBackfaces: 0, u_backfaceBias: 0,
@@ -514,6 +514,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       const fogReach = world.fog?.range?.[1];
       const sameFogReach = (a, b) => a === b || (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 0.5);
       const { chunkVisible } = frame;
+      if (sort.setCullMargin(frame.pointWarp?.reach ?? 0)) sorted = null;
       const canReuse = reuseOrder && (!livePages || livePagesVersion !== undefined) && !world.anim?.bones?.length;
       const clock = moving.length ? [time,...rainClocks,...rainWind] : emptyArray;
       const viewport = plan ? [width,height,scale,camera.tangent,camera.clipNear,+camera.ortho] : emptyArray;
@@ -2255,6 +2256,8 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       splatBaseUniforms.u_arrivalPlane = plane;
       splatBaseUniforms.u_splatPlane = clip;
       splatBaseUniforms.u_cutPlane = frame.cutPlane ?? zero;
+      splatBaseUniforms.u_warpFirst = frame.pointWarp?.first ?? -1;
+      if (frame.pointWarp) Object.assign(splatBaseUniforms, frame.pointWarp.uniforms);
       splatBaseUniforms.u_sampleWithdrawal = withdrawal;
       splatBaseUniforms.u_detailTexture = detailTexture;
       splatBaseUniforms.u_detailGeometry = detailGeometry;
@@ -2990,7 +2993,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
   }
 }
 
-export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder = true, resolve = 'auto', surfaceAccum = false, surfaceProjectionCapacity = 0, profile, contextAttributes, input } = {}) {
+export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder = true, resolve = 'auto', surfaceAccum = false, surfaceProjectionCapacity = 0, pointWarp, profile, contextAttributes, input } = {}) {
   if (typeof canvas?.getContext !== 'function')
     throw new TypeError('Ink Studio needs a canvas or OffscreenCanvas');
   if (typeof toolkit?.PixelLook?.glsl !== 'string')
@@ -3001,7 +3004,7 @@ export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder 
     ...contextAttributes, alpha: false, antialias: false, depth: false, stencil: false
   });
   if (!gl) throw new Error('Ink Studio GPU rendering requires WebGL 2');
-  const backendOptions = { specialize, reuseOrder, simpleOnly: resolve === 'simple', surfaceAccum: Boolean(surfaceAccum), surfaceProjectionCapacity, profile };
+  const backendOptions = { specialize, reuseOrder, simpleOnly: resolve === 'simple', surfaceAccum: Boolean(surfaceAccum), surfaceProjectionCapacity, pointWarp, profile };
   let backend = createBackend(gl, toolkit, backendOptions);
   let controls;
   if(input!==undefined&&input!==false) {

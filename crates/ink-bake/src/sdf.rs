@@ -155,6 +155,7 @@ pub enum PrimPayload {
         apex_angle: f32,
         thickness: f32,
         foot: f32,
+        lift: f32,
     },
     Heightfield {
         x0: f32,
@@ -787,9 +788,9 @@ impl Scene {
                         arch_tol: ex[e_off + 20],
                     };
                 }
-                schema::OP_VAULT_DOME if e_len >= 7 => {
-                    if has_axes && e_len >= 16 {
-                        axes = Some(Axes::from_slice(&ex[e_off + 7..e_off + 16]));
+                schema::OP_VAULT_DOME if e_len >= 8 => {
+                    if has_axes && e_len >= 17 {
+                        axes = Some(Axes::from_slice(&ex[e_off + 8..e_off + 17]));
                     }
                     payload = PrimPayload::VaultDome {
                         half: ex[e_off],
@@ -798,6 +799,7 @@ impl Scene {
                         apex_angle: ex[e_off + 4],
                         thickness: ex[e_off + 5],
                         foot: ex[e_off + 6],
+                        lift: ex[e_off + 7],
                     };
                 }
                 schema::OP_HEIGHTFIELD if e_len >= 11 => {
@@ -1864,9 +1866,9 @@ impl Scene {
                     }
                 });
             }
-            PrimPayload::VaultDome { shift, radius, apex_angle, .. } => {
-                Self::sample_arch_outline(shift, radius, apex_angle, res, 0.0, |r, height| {
-                    if r < res * 0.5 {
+            PrimPayload::VaultDome { half, shift, radius, apex_angle, lift, .. } => {
+                Self::sample_arch_outline(shift, radius, apex_angle, res, lift, |r, height| {
+                    if r < res * 0.5 || r > half + 1e-4 {
                         return;
                     }
                     let steps = ((core::f32::consts::PI * r) / res).ceil() as usize;
