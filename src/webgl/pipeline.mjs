@@ -8,7 +8,7 @@ function plainVertex(source) {
     .replace('if (i >= u_azn) break;', 'break;');
 }
 
-export function createSplatPipeline(gl, { ascii, specialize = true, sampleCoverage, coverageRules, stableDetail, cutaway, airflow, footprintGLSL, screenPrintGLSL, spriteReconstructionGLSL, pbrGLSL, surfaceProjectionCapacity = 0, pointWarp, profile } = {}) {
+export function createSplatPipeline(gl, { ascii, specialize = true, sampleCoverage, coverageRules, stableDetail, cutaway, airflow, footprintGLSL, screenPrintGLSL, spriteReconstructionGLSL, pbrGLSL, surfaceProjectionCapacity = 0, surfaceBuffer: defaultSurfaceBuffer = false, pointWarp, profile } = {}) {
   const shaderSources = (ascii, coverage, options) => splatShaderSources(ascii, coverage, { ...options, pointWarp });
   const resources = createResources(gl, profile);
   try {
@@ -25,7 +25,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
     const variants = new Map();
     const surfacePairs = new Map();
     let opaque, plain, plainUnavailable = false, subset, shared, projection;
-    let surfaceQuadProgram, surfaceProjectUnavailable = false, surfaceProjection;
+    let surfaceQuadProgram, surfaceQuadBufferProgram, surfaceProjectUnavailable = false, surfaceProjection;
     let disposed = false;
     const ORDER_BYTES = 256 << 10, SPAN_BYTES = 64 << 10;
     let orderCapacity = ORDER_BYTES, orderCount = 0, hasReferences = false;
@@ -171,18 +171,19 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
       const rebirth = !specialize || features.rebirth !== false;
       const bones = !specialize || features.bones !== false;
       const fine = !specialize || features.fine !== false;
+      const surfaceBuffer = Boolean(features.surfaceBuffer);
       const lamps = true;
       const key = +airPockets + 2 * layered + 4 * atlas + 8 * water + 16 * portal + 32 * instances +
         64 * contributions + 128 * masked + 256 * textured + 512 * layeredGlass + 1024 * materialStyles +
         2048 * environment + 4096 * relighting + 8192 * optical + 16384 * Boolean(features.cutaway) + 32768 * emitterFog + 65536 * footprints + 131072 * engraving + 262144 * Boolean(features.spriteReconstruction) + 524288 * Boolean(features.facingColors) +
         1048576 * ((features.gaussianDegree ?? -1) + 1) + 8388608 * Boolean(features.splatPaint) + 16777216 * Boolean(features.gaussianProxy) + 33554432 * Boolean(features.coverageVote) + 67108864 * Boolean(features.gaussianMaterials) + 134217728 * Boolean(features.surfaceOrder) + 268435456 * Boolean(features.depthMeshProxy) + 536870912 * Boolean(features.marks) + 1073741824 * Boolean(features.coverageFilter) + 2147483648 * Boolean(features.gaussianFilter) + 4294967296 * Boolean(features.pbr) +
         8589934592 * Boolean(features.pbrSpecularSampling) + 17179869184 * Boolean(features.pbrBands) + 34359738368 * Boolean(features.surfaceDepth) +
-        68719476736 * rebirth + 137438953472 * bones + 274877906944 * fine;
+        68719476736 * rebirth + 137438953472 * bones + 274877906944 * fine + 549755813888 * surfaceBuffer;
       const source = () => shaderSources(ascii, sampleCoverage, {
         water, airPockets, layered, atlas, portal, instances,
         pbr: features.pbr ? (features.pbrSpecularSampling ? '#define INK_PBR_FOOTPRINT\n' : '') +
           (features.pbrBands ? '#define INK_PBR_BANDS\n' : '') + pbrGLSL : undefined,
-        contributions, masked, textured, layeredGlass, coverageRules, materialStyles, environment, emitterFog, relighting, optical, stableDetail, airflow, footprints, footprintGLSL, screenPrintGLSL, engraving, marks: features.marks, facingColors: features.facingColors, gaussianDegree: features.gaussianDegree, splatPaint: features.splatPaint, gaussianProxy: features.gaussianProxy, depthMeshProxy: features.depthMeshProxy, gaussianMaterials: features.gaussianMaterials, gaussianFilter: features.gaussianFilter, surfaceOrder: features.surfaceOrder, surfaceDepth: features.surfaceDepth, coverageVote: features.coverageVote, coverageFilter: features.coverageFilter, spriteReconstruction: features.spriteReconstruction ? spriteReconstructionGLSL : undefined, cutaway: features.cutaway ? cutaway : undefined, rebirth, bones, fine, lamps
+        contributions, masked, textured, layeredGlass, coverageRules, materialStyles, environment, emitterFog, relighting, optical, stableDetail, airflow, footprints, footprintGLSL, screenPrintGLSL, engraving, marks: features.marks, facingColors: features.facingColors, gaussianDegree: features.gaussianDegree, splatPaint: features.splatPaint, gaussianProxy: features.gaussianProxy, depthMeshProxy: features.depthMeshProxy, gaussianMaterials: features.gaussianMaterials, gaussianFilter: features.gaussianFilter, surfaceOrder: features.surfaceOrder, surfaceDepth: features.surfaceDepth, surfaceBuffer, coverageVote: features.coverageVote, coverageFilter: features.coverageFilter, spriteReconstruction: features.spriteReconstruction ? spriteReconstructionGLSL : undefined, cutaway: features.cutaway ? cutaway : undefined, rebirth, bones, fine, lamps
       });
       return { key, source };
     }
@@ -195,7 +196,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
         const specs = [];
         const queuedVariants = new Set();
         for (const features of featureList) {
-          const { key, source } = variantSpec(features);
+          const { key, source } = variantSpec(defaultSurfaceBuffer && features.surfaceBuffer === undefined ? { ...features, surfaceBuffer: true } : features);
           if (variants.has(key) || queuedVariants.has(key)) continue;
           queuedVariants.add(key);
           specs.push({ key, ...source() });
@@ -209,19 +210,26 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
         for (const features of surface) {
           const rebirth = !specialize || features?.rebirth !== false;
           const bones = !specialize || features?.bones !== false;
-          const key = +rebirth + 2 * bones;
+          const surfaceBuffer = Boolean(features?.surfaceBuffer ?? defaultSurfaceBuffer);
+          const key = +rebirth + 2 * bones + 4 * surfaceBuffer;
           if (surfacePairs.has(key) || queuedSurface.has(key)) continue;
           queuedSurface.add(key);
-          const shader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceProject: true, rebirth, bones, fine: false, lamps: true });
-          projections.push({ key, ...shader, feedback: surfaceFeedback });
+          const shader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceBuffer, surfaceProject: true, rebirth, bones, fine: false, lamps: true });
+          projections.push({ key, surfaceBuffer, ...shader, feedback: surfaceFeedback });
         }
         if (!projections.length) return;
         try {
-          const quad = surfaceQuadProgram ? null : shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceQuad: true });
-          const programs = resources.programs(quad ? [...projections, quad] : projections);
-          if (quad) surfaceQuadProgram = programs[projections.length];
+          const needPlainQuad = !surfaceQuadProgram && projections.some(item => !item.surfaceBuffer);
+          const needBufferQuad = !surfaceQuadBufferProgram && projections.some(item => item.surfaceBuffer);
+          const extras = [];
+          if (needPlainQuad) extras.push(shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceQuad: true }));
+          if (needBufferQuad) extras.push(shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceBuffer: true, surfaceQuad: true }));
+          const programs = resources.programs([...projections, ...extras]);
+          let cursor = projections.length;
+          if (needPlainQuad) surfaceQuadProgram = programs[cursor++];
+          if (needBufferQuad) surfaceQuadBufferProgram = programs[cursor++];
           for (let i = 0; i < projections.length; i++) {
-            surfacePairs.set(projections[i].key, { project: programs[i], quad: surfaceQuadProgram });
+            surfacePairs.set(projections[i].key, { project: programs[i], quad: projections[i].surfaceBuffer ? surfaceQuadBufferProgram : surfaceQuadProgram });
           }
         } catch (error) {
           if (gl.isContextLost()) throw error;
@@ -288,17 +296,21 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
         if (surfaceProjectUnavailable || ascii) return null;
         const rebirth = !specialize || features?.rebirth !== false;
         const bones = !specialize || features?.bones !== false;
-        const key = +rebirth + 2 * bones;
+        const surfaceBuffer = Boolean(features?.surfaceBuffer);
+        const key = +rebirth + 2 * bones + 4 * surfaceBuffer;
         let pair = surfacePairs.get(key);
         if (!pair) {
           try {
-            if (!surfaceQuadProgram) {
-              const quadShader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceQuad: true });
-              surfaceQuadProgram = resources.program(quadShader.vertex, quadShader.fragment);
+            let quad = surfaceBuffer ? surfaceQuadBufferProgram : surfaceQuadProgram;
+            if (!quad) {
+              const quadShader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceBuffer, surfaceQuad: true });
+              quad = resources.program(quadShader.vertex, quadShader.fragment);
+              if (surfaceBuffer) surfaceQuadBufferProgram = quad;
+              else surfaceQuadProgram = quad;
             }
-            const projShader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceProject: true, rebirth, bones, fine: false, lamps: true });
+            const projShader = shaderSources(undefined, sampleCoverage, { coverageRules, stableDetail, airflow, surfaceDepth: true, surfaceBuffer, surfaceProject: true, rebirth, bones, fine: false, lamps: true });
             const project = resources.program(projShader.vertex, projShader.fragment, surfaceFeedback);
-            pair = { project, quad: surfaceQuadProgram };
+            pair = { project, quad };
             surfacePairs.set(key, pair);
           } catch (error) {
             if (gl.isContextLost()) throw error;

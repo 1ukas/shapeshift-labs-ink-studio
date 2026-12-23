@@ -20,9 +20,15 @@ export function createTargets(gl, resources) {
     gl.bindTexture(gl.TEXTURE_2D, texture);
   };
 
-  function target(colors = 1, { integer = false, floating = false, depth = false, halfColor = false, halfAll = false } = {}) {
+  function target(colors = 1, { integer = false, floating = false, depth = false, halfColor = false, halfAll = false, formats, requireHalfFloat = false } = {}) {
     if (floating && !gl.getExtension('EXT_color_buffer_float'))
       throw new Error('Spatial dither needs WebGL floating-point render attachments');
+    if (requireHalfFloat && (halfAll || halfColor || formats?.includes('rgba16f')) && !supportsHalfFloatFbo)
+      throw new Error('Half-float render targets require EXT_color_buffer_float or EXT_color_buffer_half_float');
+    if (formats?.includes('rgba16f') && !supportsHalfFloatFbo)
+      throw new Error('Half-float render targets require EXT_color_buffer_float or EXT_color_buffer_half_float');
+    if (formats?.includes('rgba32f') && !gl.getExtension('EXT_color_buffer_float'))
+      throw new Error('Float render targets require EXT_color_buffer_float');
     const framebuffer = resources.allocate('Framebuffer');
     const textures = Array.from({ length: colors }, () => resources.texture());
     let depthBuffer = depth ? resources.allocate('Renderbuffer') : null;
@@ -41,6 +47,7 @@ export function createTargets(gl, resources) {
     let w = 0, h = 0;
     return {
       framebuffer, textures,
+      get depthBuffer() { return depthBuffer; },
       get width() { return w; },
       get height() { return h; },
       dispose() {
@@ -62,9 +69,10 @@ export function createTargets(gl, resources) {
         if (w === width && h === height) return;
         for (const [i, texture] of textures.entries()) {
           textureUnit(0, texture);
-          if (integer) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32I, width, height, 0, gl.RGBA_INTEGER, gl.INT, null);
-          else if ((halfAll || halfColor && i === 0) && supportsHalfFloatFbo) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
-          else if (floating) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, height, 0, gl.RGBA, gl.FLOAT, null);
+          const format = formats?.[i];
+          if (format === 'rgba32i' || !format && integer) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32I, width, height, 0, gl.RGBA_INTEGER, gl.INT, null);
+          else if (format === 'rgba16f' || !format && (halfAll || halfColor && i === 0) && supportsHalfFloatFbo) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+          else if (format === 'rgba32f' || !format && floating) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, height, 0, gl.RGBA, gl.FLOAT, null);
           else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
         }
         if (depthBuffer) {
@@ -74,6 +82,37 @@ export function createTargets(gl, resources) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
         if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
           throw new Error('Ink Studio could not build a complete WebGL render target');
+        w = width;
+        h = height;
+      }
+    };
+  }
+
+  function sharedTarget(textures, depthSource) {
+    const framebuffer = resources.allocate('Framebuffer');
+    depthSource.ensureDepth();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    const attachments = textures.map((texture, i) => {
+      const attachment = gl.COLOR_ATTACHMENT0 + i;
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, attachment, gl.TEXTURE_2D, texture, 0);
+      return attachment;
+    });
+    gl.drawBuffers(attachments);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthSource.depthBuffer);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    let w = 0, h = 0;
+    return {
+      framebuffer, textures,
+      get width() { return w; },
+      get height() { return h; },
+      dispose() { resources.free(framebuffer); },
+      resize(width, height) {
+        width = Math.max(1, Math.floor(width));
+        height = Math.max(1, Math.floor(height));
+        if (w === width && h === height) return;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+          throw new Error('Ink Studio could not build a complete shared WebGL render target');
         w = width;
         h = height;
       }
@@ -152,5 +191,5 @@ export function createTargets(gl, resources) {
     return { bind: (at = unit) => textureUnit(at, texture), upload, uploadRows };
   }
 
-  return { target, table, textureUnit, supportsHalfFloatFbo };
+  return { target, sharedTarget, table, textureUnit, supportsHalfFloatFbo };
 }

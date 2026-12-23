@@ -42,7 +42,7 @@ vec4 relightAt(int row) { return texelFetch(u_relight, ivec2(row & 511, row >> 9
 export function splatShaderSources(ascii, sampleCoverage, {
   water = false, airPockets = false, layered = false, atlas = false, portal = false, instances = false,
   contributions = false, masked = false, textured = false, layeredGlass = false, coverageRules, materialStyles = false,
-  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false, surfaceDepth = false, surfaceProject = false, surfaceQuad = false, rebirth = true, bones = true, fine = true, lamps = true, pointWarp
+  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false, surfaceDepth = false, surfaceBuffer = false, surfaceProject = false, surfaceQuad = false, rebirth = true, bones = true, fine = true, lamps = true, pointWarp
 } = {}) {
   if (footprints && typeof footprintGLSL !== 'string') throw new Error('Footprint shaders need SplatFootprints.glsl');
   const coverageStride = coverageRules?.coverageStride ?? 4;
@@ -75,6 +75,7 @@ layout(location=6) in vec4 a_sfMeta;
 out vec2 v_d; out vec3 v_conic; out vec4 v_color; out float v_depth;
 flat out int v_coverage; flat out float v_pageFade;
 flat out vec4 v_surfacePlane; flat out vec2 v_surfaceAxial;
+${surfaceBuffer ? 'flat out vec3 v_surfaceWorldNormal; flat out int v_swatch; flat out int v_selfLit;' : ''}
 flat out float v_ownerDepth;
 out float v_gl; out float v_as; out float v_ast;
 flat out vec4 v_fm; flat out vec4 v_ft; flat out float v_fk; flat out float v_lit; flat out float v_ix;
@@ -90,10 +91,17 @@ void main() {
   v_surfaceAxial = a_sfAxial.xy;
   v_depth = a_sfAxial.z;
   v_lit = a_sfAxial.w;
-  v_gl = a_sfMeta.x;
+  ${surfaceBuffer ? `v_surfaceWorldNormal = a_sfMeta.xyz;
+  int surfaceTag = int(a_sfMeta.w + 0.5);
+  v_swatch = surfaceTag & 255;
+  v_selfLit = (surfaceTag >> 8) & 1;
+  v_gl = float((surfaceTag >> 9) & 1);
+  v_coverage = surfaceTag >> 10;
+  v_as = 0.0;
+  v_ast = 0.0;` : `v_gl = a_sfMeta.x;
   v_coverage = int(a_sfMeta.y);
   v_as = a_sfMeta.z;
-  v_ast = a_sfMeta.w;
+  v_ast = a_sfMeta.w;`}
   v_ownerDepth = 0.0;
   v_fm = vec4(0.0);
   v_ft = vec4(0.0);
@@ -162,6 +170,7 @@ uniform float u_hasShellVis;
 uniform vec4 u_cutPlane;
 ${pointWarp ? `uniform int u_warpFirst;\n${pointWarp.glsl}` : ''}
 ${surfaceDepth ? 'flat out vec4 v_surfacePlane; flat out vec2 v_surfaceAxial;' : ''}
+${surfaceBuffer ? 'flat out vec3 v_surfaceWorldNormal; flat out int v_swatch; flat out int v_selfLit;' : ''}
 ${pbr ? 'uniform highp sampler2D u_pbrRows;uniform int u_pbrRowCount;flat out vec4 v_pbrRow,v_pbrPigment;flat out vec3 v_pbrCenter;flat out int v_pbrIndex;' : ''}
 ${gaussianFilter ? `uniform vec4 u_gaussianFilter;
 flat out vec4 v_gaussianX,v_gaussianY,v_gaussianZ;
@@ -178,7 +187,7 @@ ${ascii ? ascii.vsDecl : ''}// Inked detail (an option, off unless asked for): a
 uniform highp sampler2D u_fine; uniform float u_fineOn;
 // Carried lights (the game's lantern, things on fire): where each is and how far it reaches, how strong, the palette, and for each palette
 // colour the next lighter one of its own family. What is near a light steps up its own colours; nothing is tinted.
-uniform vec4 u_lamp[${MAX_LAMPS}]; uniform float u_lamps[${MAX_LAMPS}]; uniform float u_lampBody[${MAX_LAMPS}]; uniform float u_lampFalloff[${MAX_LAMPS}]; uniform int u_lampN; uniform float u_lampGain; uniform float u_lampSource; uniform vec3 u_lpal[${scenePaletteSize}]; uniform int u_lup[${scenePaletteSize}];
+uniform vec4 u_lamp[${MAX_LAMPS}]; uniform float u_lamps[${MAX_LAMPS}]; uniform float u_lampBody[${MAX_LAMPS}]; uniform float u_lampFalloff[${MAX_LAMPS}]; uniform int u_lampN; uniform float u_lampGain; uniform float u_lampSource; ${surfaceBuffer ? 'uniform highp sampler2D u_splatPalette;' : `uniform vec3 u_lpal[${scenePaletteSize}]; uniform int u_lup[${scenePaletteSize}];`}
 ${lamps ? `layout(std140) uniform LightGrid { uvec4 u_lightCells[${LIGHT_GRID[0] * LIGHT_GRID[1] * LIGHT_GRID[2] / 2}]; }; uniform vec4 u_lightGrid;
 int lightSlot(int c, int k) { uint w = u_lightCells[c >> 1][((c & 1) << 1) | (k >> 2)]; return int((w >> uint((k & 3) << 3)) & 255u); }
 int lightCell(vec3 p) {
@@ -391,7 +400,12 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   }` : ''}
   ${pointWarp ? 'if (warpInk != KEEP) t1.w = float(swatchOf(warpInk));' : ''}
   vec3 color = vec3(mod(t1.w, 256.0), mod(floor(t1.w / 256.0), 256.0), floor(t1.w / 65536.0)) / 255.0;
-  if (u_indexed > 0.5) color = u_lpal[clamp(int(t1.w + 0.5), 0, u_lpal.length() - 1)];
+  ${surfaceBuffer ? `int palLen = textureSize(u_splatPalette, 0).x;
+  int swatch = 0;
+  if (u_indexed > 0.5) {
+    swatch = clamp(int(t1.w + 0.5), 0, palLen - 1);
+    color = texelFetch(u_splatPalette, ivec2(swatch, 0), 0).rgb;
+  }` : 'if (u_indexed > 0.5) color = u_lpal[clamp(int(t1.w + 0.5), 0, u_lpal.length() - 1)];'}
   ${pbr ? `
   v_pbrIndex=splatIndex;
   v_pbrRow=splatIndex>=0&&splatIndex<u_pbrRowCount?texelFetch(u_pbrRows,ivec2(splatIndex&511,splatIndex>>9),0):vec4(0);
@@ -516,9 +530,13 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
       if (d2 < Lq.w * Lq.w) { float dd = sqrt(d2), fa = 1.0 - dd / Lq.w, spread = ${instances ? 'instId == 0 && ' : ''}stat ? min(Lq.w * u_lampSource / max(dd, 1e-4), 1.0) : 0.0, facing = clamp((dot(sn, dl / max(dd, 1e-4)) + spread) / (1.0 + spread), 0.0, 1.0); add += pow(max(fa, 0.0), u_lampFalloff[i]) * facing * u_lamps[i];
         if (dd < u_lampBody[i]) body = clamp(dot(-dl / max(dd, 1e-4), normalize(-(transpose(mat3(u_view)) * u_view[3].xyz) - pos)), 0.0, 1.0); } }
     if (add > 0.0) { float hb = fract(sin(dot(floor(pos.xyz / 0.22), vec3(12.9898, 78.233, 37.719))) * 43758.5453); float lit = add * u_lampGain; float eff = 3.3 * lit / (lit + 1.5); int steps = body >= 0.0 ? min(int(floor(body * 3.0)), 2) : int(floor(eff + (hb - 0.5) * 0.5)); v_lit = clamp(add * 1.8, 0.0, 1.0);
-      if (steps > 0) { int ci = -1; for (int k = 0; k < u_lpal.length(); k++) { vec3 dc = abs(color - u_lpal[k]); if (max(dc.r, max(dc.g, dc.b)) < 0.5 / 255.0) { ci = k; break; } }
+      if (steps > 0) { ${surfaceBuffer ? `int ci = u_indexed > 0.5 ? swatch : -1;
         if (ci >= 0) { if (!stat && body < 0.0) steps = min(steps, 3);
-          for (int k = 0; k < 5; k++) { if (k >= steps) break; ci = clamp(u_lup[ci], 0, u_lpal.length() - 1); } color = u_lpal[ci]; color0 = color; } } } }` : ''}
+          int nextCi = ci;
+          for (int k = 0; k < 5; k++) { if (k >= steps) break; nextCi = clamp(int(texelFetch(u_splatPalette, ivec2(nextCi, 0), 0).a + 0.5), 0, palLen - 1); }
+          if (nextCi != ci) { color = texelFetch(u_splatPalette, ivec2(nextCi, 0), 0).rgb; color0 = color; } }` : `int ci = -1; for (int k = 0; k < u_lpal.length(); k++) { vec3 dc = abs(color - u_lpal[k]); if (max(dc.r, max(dc.g, dc.b)) < 0.5 / 255.0) { ci = k; break; } }
+        if (ci >= 0) { if (!stat && body < 0.0) steps = min(steps, 3);
+          for (int k = 0; k < 5; k++) { if (k >= steps) break; ci = clamp(u_lup[ci], 0, u_lpal.length() - 1); } color = u_lpal[ci]; color0 = color; }`} } } }` : ''}
   bool plain = color == color0 && (kraw & 32768) == 0; float fogk = (flags & 2) == 0 && u_fogp.y > 0.0 && u_fogp.x < 1.0 ? smoothstep(u_fogp.x, 1.0, dn) * u_fogp.y : 0.0;   // (smoothstep from 1 to 1 is undefined: some cards give NaN, a black pixel)
   ${pbr ? 'v_pbrCenter=pos;v_pbrPigment.a=fogk;' : ''}
   ${optical ? `
@@ -606,6 +624,17 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   vec3 viewAxis = vec3(u_view[0].z, u_view[1].z, u_view[2].z);
   vec3 surfaceNormal = ${instances ? 'instId != 0 || ' : ''}splatIndex >= u_surfaceNormalCount ? vec3(0.0)
     : (hasCachedSurfaceNormal ? cachedSurfaceNormal.xyz : texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0).xyz);
+  ${surfaceBuffer ? `vec3 toCam = u_ortho > 0.5 ? viewAxis : u_camPos - pos;
+  vec3 toEye = dot(toCam, toCam) > 1e-12 ? normalize(toCam) : viewAxis;
+  if (dot(surfaceNormal, surfaceNormal) > 0.0) {
+    vec3 worldNormal = abs(determinant(FM)) > 1e-8 ? transpose(inverse(FM)) * surfaceNormal : surfaceNormal;
+    worldNormal = dot(worldNormal, worldNormal) > 1e-12 ? normalize(worldNormal) : toEye;
+    v_surfaceWorldNormal = dot(worldNormal, toEye) < 0.0 ? -worldNormal : worldNormal;
+  } else {
+    v_surfaceWorldNormal = flatSplatNormal(cov, toEye);
+  }
+  v_swatch = swatch;
+  v_selfLit = (flags & 2) != 0 ? 1 : 0;` : ''}
   if (dot(surfaceNormal, surfaceNormal) > 0.0) surfaceNormal = normalize(mat3(u_view) * transpose(inverse(FM)) * surfaceNormal);
   v_surfacePlane = vec4(surfaceNormal, dot(surfaceNormal, cam.xyz));
   v_surfaceAxial = vec2(-cam.z, ${surfaceDepthReach.toFixed(1)} * sqrt(max(dot(viewAxis, cov * viewAxis), 0.0)));` : ''}
@@ -726,7 +755,7 @@ ${surfaceProject ? `
   sfColor = v_color;
   sfPlane = v_surfacePlane;
   sfAxial = vec4(v_surfaceAxial, v_depth, v_lit);
-  sfMeta = vec4(v_gl, float(v_coverage), v_as, v_ast);
+  sfMeta = ${surfaceBuffer ? 'vec4(v_surfaceWorldNormal, float(v_swatch) + float(v_selfLit) * 256.0 + (v_gl > 0.5 ? 512.0 : 0.0) + float(v_coverage) * 1024.0)' : 'vec4(v_gl, float(v_coverage), v_as, v_ast)'};
   gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
 }` : `
 ${ascii ? ascii.vsMain : ''}  gl_Position = vec4(ndc + a_corner * extN, ${opaque ?
@@ -743,6 +772,7 @@ ${spriteReconstruction}` : ''}
 ${footprints ? 'uniform highp sampler2D u_footprintAtlas; uniform float u_footprintColumns; flat in vec4 v_footprintMap; flat in vec2 v_footprintStyle, v_footprintZ; flat in vec4 v_footprintPlane;' : ''}
 in vec2 v_d; in vec3 v_conic; in vec4 v_color; in float v_depth; flat in int v_coverage; flat in float v_pageFade;
 ${surfaceDepth ? 'flat in vec4 v_surfacePlane; flat in vec2 v_surfaceAxial; uniform int u_surfaceDepthPass; uniform float u_surfaceDepthFar, u_surfaceAccum;' : ''}
+${surfaceBuffer ? 'flat in vec3 v_surfaceWorldNormal; flat in int v_swatch; flat in int v_selfLit;' : ''}
 ${gaussianFilter ? 'uniform vec4 u_gaussianFilter; flat in vec4 v_gaussianX,v_gaussianY,v_gaussianZ; flat in float v_gaussianGain;' : ''}
 ${stableDetail ? 'flat in float v_detailGeometry, v_detailTexture;' : ''}
 ${portal ? 'flat in vec3 v_portalDepth; uniform vec4 u_splatPlane, u_portalCoverPlane;' : ''}
@@ -761,7 +791,7 @@ uniform float u_near;
 uniform bool u_geometryDepth;` : ''}
 in float v_gl; in float v_as; in float v_ast;
 ${ascii ? ascii.fsDecl : 'uniform float u_gly;\n'}uniform float u_crisp, u_hard;
-flat in vec4 v_fm; flat in vec4 v_ft; flat in float v_fk; flat in float v_lit; flat in float v_ix; uniform vec3 u_fpal[${scenePaletteSize}]; uniform vec3 u_fog;
+flat in vec4 v_fm; flat in vec4 v_ft; flat in float v_fk; flat in float v_lit; flat in float v_ix; ${surfaceBuffer ? 'uniform highp sampler2D u_splatPalette;' : `uniform vec3 u_fpal[${scenePaletteSize}];`} uniform vec3 u_fog;
 ${materialStyles || pbr || gaussianFilter || opaque ? 'uniform float u_materialGridScale;' : ''}
 ${materialStyles ? `flat in vec4 v_pixelStyle; flat in float v_pixelFog;
 ${materialStyleThreshold}` : opaque ? materialStyleThreshold : ''}
@@ -775,6 +805,7 @@ ${optical ? 'flat in vec4 v_optical; flat in vec3 v_scatterTint, v_reflectTint; 
 layout(location=0) out vec4 o;
 layout(location=1) out vec4 od;
 ${layeredGlass && !water ? 'vec4 oa;' : 'layout(location=2) out vec4 oa;'}
+${surfaceBuffer ? 'layout(location=3) out vec4 on;' : ''}
 ${layeredGlass ? `layout(location=${water ? 3 : 2}) out vec4 o_back;
 layout(location=${water ? 4 : 3}) out vec4 o_through;
 uniform highp sampler2D u_glassBoundary;
@@ -878,6 +909,7 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
   bool continuous = v_coverage == ${continuousMode};
   float surfaceAlpha = continuous ? smoothstep(${continuousLow}, ${continuousHigh.toFixed(2)}, g) : 0.0;
   ${surfaceDepth ? `
+  ${surfaceBuffer ? 'float surfaceAxial = v_surfaceAxial.x;' : ''}
   if (u_surfaceDepthPass > 0) {
     float axial = v_surfaceAxial.x;
     if (dot(v_surfacePlane.xyz, v_surfacePlane.xyz) > 0.0) {
@@ -886,6 +918,7 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
       float facing = dot(v_surfacePlane.xyz, direction);
       if (abs(facing) > 1e-6) axial = clamp((v_surfacePlane.w - dot(v_surfacePlane.xyz, origin)) / facing, axial - v_surfaceAxial.y, axial + v_surfaceAxial.y);
     }
+    ${surfaceBuffer ? 'surfaceAxial = axial;' : ''}
     if (u_surfaceDepthPass == 1) {
       if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.5 : g < v_color.a * ${surfaceDepthCore}) || (u_surfaceAccum < 0.5 && v_depth < 0.0)) discard;
       gl_FragDepth = clamp(axial / u_surfaceDepthFar, 0.0, 1.0);
@@ -1023,7 +1056,7 @@ ${materialStyles ? `
     ivec2 ij = clamp(ivec2(floor(vec2(dot(v_fm.xy, v_d), dot(v_fm.zw, v_d)) * 2.0 + 2.0)), ivec2(0), ivec2(3));
     float f = ij.y == 0 ? v_ft.x : ij.y == 1 ? v_ft.y : ij.y == 2 ? v_ft.z : v_ft.w;
     int ci = int(mod(floor(f / (ij.x == 0 ? 1.0 : ij.x == 1 ? 64.0 : ij.x == 2 ? 4096.0 : 262144.0)), 64.0));
-    vec3 tile = mix(u_fpal[ci], u_fog, v_fk);
+    vec3 tile = mix(${surfaceBuffer ? 'texelFetch(u_splatPalette, ivec2(clamp(ci, 0, textureSize(u_splatPalette, 0).x - 1), 0), 0).rgb' : 'u_fpal[ci]'}, u_fog, v_fk);
     rgb = ${stableDetail ? 'mix(rgb, tile, v_detailTexture)' : 'tile'}; }
 ${facingColors ? 'rgb = facingFragment(rgb, u_fog, u_viewport, u_focal, u_ortho > 0.5);' : ''}
 ${relighting ? 'if (v_relight.w > 0.0) rgb = mix(min(vec3(1.0), rgb * v_relight.xyz), u_fog, v_relight.w - 1.0);' : ''}
@@ -1091,7 +1124,8 @@ ${gaussianMaterials ? gaussianMaterialCoverage : ''}
   if ((u_surfaceDepthPass == 1 || u_surfaceDepthPass == 2) && u_surfaceAccum > 0.5) {
     o = vec4(rgb, 1.0);
     od = v_depth >= 0.0 ? vec4(${gaussianProxy ? '(proxyOwnsDepth ? proxyDepth : '+(cutaway ? 'sectionDepth' : 'v_depth')+')' : cutaway ? 'sectionDepth' : 'v_depth'}, v_gl * 0.5, v_lit, 1.0) : vec4(1.0, v_gl * 0.5, 0.0, 0.0);
-    oa = vec4(v_as, v_ast * 0.25, 0.0, 1.0);
+    oa = ${surfaceBuffer ? 'vec4(max(surfaceAxial, 0.0), float(v_swatch), float(v_selfLit), 1.0)' : 'vec4(v_as, v_ast * 0.25, 0.0, 1.0)'};
+    ${surfaceBuffer ? 'on = vec4(v_surfaceWorldNormal * 0.5 + 0.5, 1.0);' : ''}
     return;
   }` : ''}
   o = vec4(rgb * a, a);
@@ -1110,7 +1144,7 @@ ${gaussianMaterials ? gaussianMaterialCoverage : ''}
     od.r = clamp((axial - u_surfaceRange.x) / (u_surfaceRange.y - u_surfaceRange.x), 0.0, 1.0) * a2;
     return;
   }` : ''}
-  oa = ${water ? 'vec4(mark * a, a)' : 'vec4(v_as * a, v_ast * 0.25 * a, 0.0, a)'};
+  oa = ${surfaceBuffer ? 'o' : water ? 'vec4(mark * a, a)' : 'vec4(v_as * a, v_ast * 0.25 * a, 0.0, a)'};
 }`;
   if (surfaceProject) return { vertex: SPLAT_VS, fragment: '#version 300 es\nvoid main(){}' };
   return { vertex: surfaceQuad ? SPLAT_QUAD_VS : SPLAT_VS, fragment: SPLAT_FS };

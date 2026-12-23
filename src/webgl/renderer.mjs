@@ -250,7 +250,7 @@ function sameValues(a, b) {
   return a?.length === b.length && b.every((value, i) => value === a[i]);
 }
 
-function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfaceAccum = false, surfaceProjectionCapacity = 0, pointWarp, profile }) {
+function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfaceAccum = false, surfaceBuffer = false, surfaceProjectionCapacity = 0, pointWarp, profile }) {
   const profileBegin = profile?.begin ?? (() => {});
   const profileEnd = profile?.end ?? (() => {});
   const resources = createResources(gl, profile);
@@ -283,6 +283,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const spriteLodUnit = 28, meshDepthUnit = 29; // Temporarily borrows the surface emitter shadow slot.
     const pbrUnit = 30;
     const surfaceNormalUnit = 5;
+    const splatPaletteUnit = 6;
     const pageFadeUnit = 17;
     let pageFadeTable, pageFadeSource, pageFadeVersion;
     let shellVisBuffer, shellVisSource, shellVisVersion;
@@ -293,7 +294,8 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const engravingAPI=toolkit.KIT?.engraving;
     const stability=toolkit.ArtStability??toolkit.KIT?.artStability;
     const airflow = toolkit.KIT?.procedural?.airflow, climateAPI = toolkit.KIT?.environmentFrame;
-    pipeline = createSplatPipeline(gl, { specialize, sampleCoverage, coverageRules, stableDetail: stableDetailAPI, cutaway:cutawayAPI?.glsl, airflow, footprintGLSL:footprintAPI?.glsl,screenPrintGLSL:engravingAPI?.print?.glsl, spriteReconstructionGLSL:spriteLOD?.glsl, pbrGLSL:toolkit.KIT?.pbr?.glsl, surfaceProjectionCapacity, pointWarp, profile });
+    const surfaceBufferMode = Boolean(surfaceBuffer);
+    pipeline = createSplatPipeline(gl, { specialize, sampleCoverage, coverageRules, stableDetail: stableDetailAPI, cutaway:cutawayAPI?.glsl, airflow, footprintGLSL:footprintAPI?.glsl,screenPrintGLSL:engravingAPI?.print?.glsl, spriteReconstructionGLSL:spriteLOD?.glsl, pbrGLSL:toolkit.KIT?.pbr?.glsl, surfaceProjectionCapacity, surfaceBuffer: surfaceBufferMode, pointWarp, profile });
     const lampScratch = {
       u_lamp: new Float32Array(MAX_LAMPS * 4), u_lamps: new Float32Array(MAX_LAMPS),
       u_lampBody: new Float32Array(MAX_LAMPS), u_lampFalloff: new Float32Array(MAX_LAMPS),
@@ -391,7 +393,57 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const emptyVao = resources.allocate('VertexArray');
     const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE), maxBuffers = gl.getParameter(gl.MAX_DRAW_BUFFERS);
     const targets = createTargets(gl, resources);
-    const { target, table, textureUnit } = targets;
+    const { target, sharedTarget, table, textureUnit, supportsHalfFloatFbo } = targets;
+    if (surfaceBufferMode) {
+      if (!surfaceAccum) throw new Error('Ink Studio surface buffer requires surfaceAccum: true');
+      const maxAttachments = gl.getParameter(gl.MAX_COLOR_ATTACHMENTS);
+      const maxFragUnits = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS);
+      const maxVertUnits = gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS);
+      if (maxBuffers < 4 || maxAttachments < 4)
+        throw new Error(`Ink Studio surface buffer requires 4 draw buffers and color attachments (device has ${maxBuffers} / ${maxAttachments})`);
+      if (maxFragUnits < 16 || maxVertUnits < 16)
+        throw new Error(`Ink Studio surface buffer requires 16 texture image units per stage (device has ${maxVertUnits} vertex / ${maxFragUnits} fragment)`);
+      if (!supportsHalfFloatFbo)
+        throw new Error('Ink Studio surface buffer requires EXT_color_buffer_float or EXT_color_buffer_half_float');
+    }
+    let splatPaletteTex, splatPaletteRows, splatPaletteLen = -1, splatPaletteHex, splatPaletteLift, splatPaletteDirty = false;
+    function uploadSplatPalette(values, lift) {
+      const len = values.length;
+      if (len > 256) throw new RangeError(`Surface buffer supports at most 256 palette swatches (got ${len})`);
+      if (len > maxSize) throw new RangeError('Palette exceeds the WebGL texture size limit');
+      gl.activeTexture(gl.TEXTURE0 + splatPaletteUnit);
+      splatPaletteTex ??= resources.texture();
+      gl.bindTexture(gl.TEXTURE_2D, splatPaletteTex);
+      let same = len === splatPaletteLen;
+      if (same) {
+        for (let i = 0; i < len; i++) {
+          const nextLift = lift?.[i] ?? i;
+          if (splatPaletteHex[i] !== (values[i] >>> 0) || splatPaletteLift[i] !== nextLift) { same = false; break; }
+        }
+      }
+      if (!same) {
+        if (len !== splatPaletteLen) {
+          splatPaletteRows = new Float32Array(len * 4);
+          splatPaletteHex = new Uint32Array(len);
+          splatPaletteLift = new Int32Array(len);
+        }
+        for (let i = 0; i < len; i++) {
+          const hex = values[i] >>> 0;
+          const nextLift = lift?.[i] ?? i;
+          splatPaletteHex[i] = hex;
+          splatPaletteLift[i] = nextLift;
+          const o = i * 4;
+          splatPaletteRows[o] = (hex >> 16 & 255) / 255;
+          splatPaletteRows[o + 1] = (hex >> 8 & 255) / 255;
+          splatPaletteRows[o + 2] = (hex & 255) / 255;
+          splatPaletteRows[o + 3] = nextLift;
+        }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, len, 1, 0, gl.RGBA, gl.FLOAT, splatPaletteRows);
+        splatPaletteLen = len;
+        splatPaletteDirty = true;
+      }
+    }
+    const splatPaletteUniform = { u_splatPalette: splatPaletteUnit };
     let coverageResolve, lastFilterDefinition, filterSettings;
     let splatPaintPass, coverageVotePass, gaussianMaterialBinding, gaussianMaterialPalette, surfaceOrdering;
     // The material-controls pass uses unit 31 before the splat draw.
@@ -408,6 +460,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const skyPrograms = new Map();
     const canSurfaceAccum = Boolean(surfaceAccum);
     const dryGeometry = target(2), dryContours = target(2), plainOwner = target(), key = target(1, { integer: true });
+    let surfaceGeometry, translucentTarget, surfaceTrans;
     const wetVariants = new Map(), filteredTargets = new Map();
     let halfColor;
     let graphOwnership, normalOwner, wetGeometry, wetContours, waterTexture, packedWater, maskOwner, glassBoundary, dryGlassGeometry, wetGlassGeometry;
@@ -992,6 +1045,10 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
           } else {
             gl.clearBufferfv(gl.COLOR, 0, options.background);
             gl.clearBufferfv(gl.COLOR, 1, clearDepthDefault);
+            if (options.surfaceBuffer && buffer.textures.length > 3) {
+              gl.clearBufferfv(gl.COLOR, 2, zero);
+              gl.clearBufferfv(gl.COLOR, 3, zero);
+            }
           }
           if (options.layeredGlass && !water) {
             const at = buffer.textures.length-2;
@@ -1129,6 +1186,12 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
         const gpuCull = pipeline.gpuCull;
         const tf = options.surfaceTF;
         surfaceNormalTable.bind();
+        if (options.surfaceBuffer && splatPaletteDirty) {
+          // ANGLE Vulkan skips descriptor refresh for texImage2D on an already-bound unit until rebound through null.
+          textureUnit(splatPaletteUnit, null);
+          textureUnit(splatPaletteUnit, splatPaletteTex);
+          splatPaletteDirty = false;
+        }
         if (tf) {
           profileBegin('render.project');
           try {
@@ -1136,6 +1199,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
             tf.project.set(splatBaseUniforms);
             tf.project.set(lampScratch);
             tf.project.set(surfaceDepthUniformScratch);
+            if (options.surfaceBuffer) tf.project.set(splatPaletteUniform);
             projectDrawUniforms.u_focal = focal;
             projectDrawUniforms.u_snap = options.u_snap;
             projectDrawUniforms.u_materialGridScale = options.u_materialGridScale ?? 1;
@@ -1158,6 +1222,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
           quadDrawUniforms.u_hard = options.u_hard;
           quadDrawUniforms.u_fpal = splatBaseUniforms.u_fpal;
           tf.quad.set(quadDrawUniforms);
+          if (options.surfaceBuffer) tf.quad.set(splatPaletteUniform);
           pipeline.drawProjectedSurface();
           if (pipeline.count) {
             gl.useProgram(shader.p);
@@ -1198,6 +1263,11 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
             shader.set(uGapFillPass);
             pipeline.draw();
           }
+        }
+        if (options.surfaceBuffer && options.transBuffer) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, options.transBuffer.framebuffer);
+          gl.viewport(0, 0, width, height);
+          gl.clearBufferfv(gl.COLOR, 2, zero);
         }
         if (pipeline.transparentCount) {
           gl.depthFunc(gl.LEQUAL);
@@ -1634,6 +1704,15 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
         }
       }
       const colored = !temporal && !filter && !spatialMarks && !raw && !finiteCurves && !portableStages && !frameTone && !patterned && !coverage && (frame.colored ?? true);
+      const wantSurfaceGeometry = surfaceBufferMode && canSurfaceAccum && !raw && !waterScene && !layeredGlass && !colored && !reflectionCapture && Boolean(frame.surfaceDepth);
+      if (wantSurfaceGeometry) {
+        if (!surfaceGeometry) {
+          surfaceGeometry = target(4, { formats: ['rgba8', 'rgba8', 'rgba16f', 'rgba8'], requireHalfFloat: true });
+          translucentTarget = target(1, { formats: ['rgba8'] });
+          surfaceTrans = sharedTarget([surfaceGeometry.textures[0], surfaceGeometry.textures[1], translucentTarget.textures[0]], surfaceGeometry);
+        }
+        geometry = surfaceGeometry;
+      }
       const detail = prepareDetail(world, budget);
       const scopedCleanup = !!needsDetailFlags && !!detail?.flags;
       const protectGaps = scopedCleanup && budget.protectsGaps;
@@ -1674,6 +1753,10 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
         }
       }
       geometry.resize(rw, rh);
+      if (geometry === surfaceGeometry) {
+        translucentTarget.resize(rw, rh);
+        surfaceTrans.resize(rw, rh);
+      }
       contours.resize(colored ? width : 1, colored ? height : 1);
       if (liveBoundaryPass) {
         if (!colored) liveBoundaryPass.sampleColor.resize(width*2,height*2);
@@ -2096,9 +2179,12 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       const useSurfaceAccum = canSurfaceAccum && Boolean(frame.surfaceDepth) && !localOrder &&
         plane === zero && !cover && !section && !footprints && !layeredGlass && !proxy && !depthProxy && !wet &&
         !surfaces && !preview && !spriteRows?.length && !emitterFrame?.display &&
-        geometry === dryGeometry && !colored && !drawOwnership && !splatPaint && !paintOnPatterns &&
+        (geometry === dryGeometry || geometry === surfaceGeometry) && !colored && !drawOwnership && !splatPaint && !paintOnPatterns &&
         !materialPalette && !vote && !filter && !liveBoundaryPass && !captureNormals &&
         !frame.order && !tolerance && splatCoverage !== (coverageRules?.softCoverage ?? 2);
+      const surfaceBufferActive = surfaceBufferMode && useSurfaceAccum && geometry === surfaceGeometry;
+      if (surfaceBufferActive && !world.indexedColors)
+        throw new Error('Ink Studio surface buffer requires indexedColors');
       const submitOrder = () => {
         profileBegin('render.cull');
         try {
@@ -2143,6 +2229,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
         opaque: tryOpaque && !surfaces && !preview && !spriteRows?.length && !emitterFrame?.display &&
           !hasGlass(geometryData, world.count),
         surfaceDepth,
+        surfaceBuffer: surfaceBufferActive,
         rebirth: false,
         bones: hasBones,
         fine: hasFine,
@@ -2275,6 +2362,10 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       splatBaseUniforms.u_indexed = +!!world.indexedColors;
       shader.set(splatBaseUniforms);
       shader.set(lampScratch);
+      if (surfaceBufferActive) {
+        uploadSplatPalette(world.pal, activeLamps?.lift);
+        shader.set(splatPaletteUniform);
+      }
       if (surfaceDepth || hasShellVis) {
         profileBegin('render.upload');
         try {
@@ -2318,7 +2409,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
         !(coverage && constraints) && !masked && !engraved && !marks && !materialStyles &&
         !facing && !env?.media && !relighting && !opticalMaterials && !spriteMask &&
         detailGeometry[1] <= detailGeometry[0];
-      const surfaceTF = canSurfaceTF ? pipeline.surfacePrograms({ rebirth: false, bones: hasBones, lamps: hasLamps }) : null;
+      const surfaceTF = canSurfaceTF ? pipeline.surfacePrograms({ rebirth: false, bones: hasBones, lamps: hasLamps, surfaceBuffer: surfaceBufferActive }) : null;
       const previewAPI = toolkit.KIT?.procedural?.lod?.preview;
       if (preview && !previewAPI) throw new TypeError('Scale previews need the Ink Studio KIT');
       const scaleSurfaces = preview ? previewAPI.surfaces(preview, {
@@ -2347,7 +2438,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
           indices, surfaceFrame: { ...surfaceFrame, lighting: undefined } });
         textureUnit(13,glassBoundary.textures[0]);
       }
-      drawGeometry(shader, geometry, rw, rh, { u_idx: 0, u_snap: +(!raw && !colored), u_hard: +opaque, opaqueCount: world.count, surfaceDepth: true, surfaceAccum: useSurfaceAccum,
+      drawGeometry(shader, geometry, rw, rh, { u_idx: 0, u_snap: +(!raw && !colored), u_hard: +opaque, opaqueCount: world.count, surfaceDepth: true, surfaceAccum: useSurfaceAccum, surfaceBuffer: surfaceBufferActive, transBuffer: surfaceBufferActive ? surfaceTrans : null,
         surfaceTF, contourStage: shader.sharedContours && 2,
         u_materialGridScale: samples, background, tangent, proxy, lookGrid:coverage&&[width,height],layeredGlass,surfaces,scaleSurfaces,spriteRows,spriteGrid:[width/rw,height/rh],surfaceFrame }, water, wet, env);
       if (colored)
@@ -2790,6 +2881,16 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
         frame[frameCamera]?.(camera);
         frame[inspectionDepth]?.(world, geometry.textures[1], camera);
         frame.sceneDepth?.(geometry.textures[1]);
+        if (surfaceBufferActive) {
+          frame.surfaceBuffer?.({
+            surface: surfaceGeometry.textures[2],
+            normal: surfaceGeometry.textures[3],
+            translucent: translucentTarget.textures[0],
+            width: rw,
+            height: rh,
+            camera
+          });
+        }
       }
       return spriteCover;
     }
@@ -2993,7 +3094,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
   }
 }
 
-export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder = true, resolve = 'auto', surfaceAccum = false, surfaceProjectionCapacity = 0, pointWarp, profile, contextAttributes, input } = {}) {
+export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder = true, resolve = 'auto', surfaceAccum = false, surfaceBuffer = false, surfaceProjectionCapacity = 0, pointWarp, profile, contextAttributes, input } = {}) {
   if (typeof canvas?.getContext !== 'function')
     throw new TypeError('Ink Studio needs a canvas or OffscreenCanvas');
   if (typeof toolkit?.PixelLook?.glsl !== 'string')
@@ -3004,7 +3105,7 @@ export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder 
     ...contextAttributes, alpha: false, antialias: false, depth: false, stencil: false
   });
   if (!gl) throw new Error('Ink Studio GPU rendering requires WebGL 2');
-  const backendOptions = { specialize, reuseOrder, simpleOnly: resolve === 'simple', surfaceAccum: Boolean(surfaceAccum), surfaceProjectionCapacity, pointWarp, profile };
+  const backendOptions = { specialize, reuseOrder, simpleOnly: resolve === 'simple', surfaceAccum: Boolean(surfaceAccum), surfaceBuffer: Boolean(surfaceBuffer), surfaceProjectionCapacity, pointWarp, profile };
   let backend = createBackend(gl, toolkit, backendOptions);
   let controls;
   if(input!==undefined&&input!==false) {
