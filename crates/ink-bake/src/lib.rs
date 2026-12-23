@@ -1,5 +1,6 @@
 pub mod arena;
 pub mod claims;
+pub mod first_hit;
 pub mod grid;
 pub mod post;
 pub mod schema;
@@ -10,6 +11,7 @@ use std::cell::RefCell;
 
 use arena::Arena;
 use claims::ClaimsState;
+use first_hit::{compute_first_hit, FirstHitPlane, FirstHitScratch};
 use grid::SpatialGrid;
 use post::PostScratch;
 use sdf::{Prim, Scene, INFINITE_SOLID_RADIUS};
@@ -100,6 +102,7 @@ impl PartitionScratch {
 struct EngineState {
     arena: Arena,
     bake: BakeScratch,
+    first_hit: FirstHitScratch,
     scratch: PostScratch,
     part: PartitionScratch,
     level_meta: Vec<u32>,
@@ -112,6 +115,7 @@ impl EngineState {
         Self {
             arena: Arena::new(),
             bake: BakeScratch::new(),
+            first_hit: FirstHitScratch::new(),
             scratch: PostScratch::new(),
             part: PartitionScratch::new(),
             level_meta: Vec::new(),
@@ -204,6 +208,88 @@ pub extern "C" fn bake_out_normals_ptr() -> *const f32 {
 #[no_mangle]
 pub extern "C" fn bake_out_owners_ptr() -> *const u32 {
     with_state(|state| state.bake.out_owners.as_ptr())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn first_hit_map(
+    dir_x: f32,
+    dir_y: f32,
+    dir_z: f32,
+    plane_ox: f32,
+    plane_oy: f32,
+    plane_oz: f32,
+    plane_rx: f32,
+    plane_ry: f32,
+    plane_rz: f32,
+    plane_ux: f32,
+    plane_uy: f32,
+    plane_uz: f32,
+    plane_w: u32,
+    plane_h: u32,
+    max_depth: f32,
+    texel: f32,
+    reg_x0: f32,
+    reg_y0: f32,
+    reg_z0: f32,
+    reg_x1: f32,
+    reg_y1: f32,
+    reg_z1: f32,
+) -> u32 {
+    with_state(|state| {
+        let (Some(scene), Some(noise)) = (state.scene.as_ref(), state.noise.as_ref()) else {
+            state.first_hit.width = 0;
+            state.first_hit.height = 0;
+            state.first_hit.out_len = 0;
+            return 0;
+        };
+        let plane = FirstHitPlane {
+            origin: [plane_ox, plane_oy, plane_oz],
+            right: [plane_rx, plane_ry, plane_rz],
+            up: [plane_ux, plane_uy, plane_uz],
+            dir: [dir_x, dir_y, dir_z],
+            width: plane_w,
+            height: plane_h,
+            max_depth,
+            texel,
+        };
+        compute_first_hit(
+            scene,
+            noise,
+            &mut state.bake,
+            &mut state.arena,
+            &mut state.first_hit,
+            &plane,
+            [reg_x0, reg_y0, reg_z0, reg_x1, reg_y1, reg_z1],
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn first_hit_x0() -> u32 {
+    with_state(|state| state.first_hit.x0)
+}
+
+#[no_mangle]
+pub extern "C" fn first_hit_y0() -> u32 {
+    with_state(|state| state.first_hit.y0)
+}
+
+#[no_mangle]
+pub extern "C" fn first_hit_width() -> u32 {
+    with_state(|state| state.first_hit.width)
+}
+
+#[no_mangle]
+pub extern "C" fn first_hit_height() -> u32 {
+    with_state(|state| state.first_hit.height)
+}
+
+#[no_mangle]
+pub extern "C" fn first_hit_depths_ptr() -> *const f32 {
+    with_state(|state| unsafe {
+        state.arena.out_base_ptr().add(state.first_hit.out_off) as *const f32
+    })
 }
 
 pub fn bake_window(
