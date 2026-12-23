@@ -314,7 +314,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       u_proj: null, u_time: 0, u_scale: 1, u_ortho: 0,
       u_motionCadence: false, u_rainWind: null, u_motionWind: false,
       u_effectTimes: effectTimesScratch, u_waterAndRainTime: waterRainTimeScratch, u_effectWind: effectWindScratch,
-      u_emissiveWind: 0, u_arrivalPlane: zero, u_splatPlane: zero, u_sampleWithdrawal: 0,
+      u_emissiveWind: 0, u_arrivalPlane: zero, u_splatPlane: zero, u_cutPlane: zero, u_sampleWithdrawal: 0,
       u_born: bornScratch, u_detailTexture: null, u_detailGeometry: null,
       u_preserveSceneY: false, u_crisp: 1, u_splatCoverage: 0, u_dilate: 0.15, u_near: 0.1,
       u_gpuCull: 0, u_baseSplat: 0, u_camPos: null, u_cullBackfaces: 0, u_backfaceBias: 0,
@@ -2254,6 +2254,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       splatBaseUniforms.u_emissiveWind = (windResponse?.emissive ?? 0) * Math.hypot(...flex('emissive'));
       splatBaseUniforms.u_arrivalPlane = plane;
       splatBaseUniforms.u_splatPlane = clip;
+      splatBaseUniforms.u_cutPlane = frame.cutPlane ?? zero;
       splatBaseUniforms.u_sampleWithdrawal = withdrawal;
       splatBaseUniforms.u_detailTexture = detailTexture;
       splatBaseUniforms.u_detailGeometry = detailGeometry;
@@ -2785,6 +2786,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       if (!reflectionCapture) {
         frame[frameCamera]?.(camera);
         frame[inspectionDepth]?.(world, geometry.textures[1], camera);
+        frame.sceneDepth?.(geometry.textures[1]);
       }
       return spriteCover;
     }

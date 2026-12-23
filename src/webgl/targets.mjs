@@ -91,7 +91,7 @@ export function createTargets(gl, resources) {
       const next = Math.max(1, Math.ceil(count / stride));
       if (next > maxSize) throw new RangeError('Ink Studio data exceeds the WebGL texture size limit');
       textureUnit(unit, texture);
-      if (next !== rows) {
+      if (sparseAllocation ? next > rows : next !== rows) {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
         rows = next;
         if (!sparseAllocation) dirtyRows = undefined;
@@ -125,7 +125,7 @@ export function createTargets(gl, resources) {
       const next = Math.max(1, Math.ceil(count / stride));
       if (next > maxSize) throw new RangeError('Ink Studio data exceeds the WebGL texture size limit');
       textureUnit(unit, texture);
-      if (next !== rows) {
+      if (next > rows) {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
         rows = next;
       }

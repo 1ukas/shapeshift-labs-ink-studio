@@ -159,6 +159,7 @@ out vec2 v_d; out vec3 v_conic; out vec4 v_color; out float v_depth;
 uniform highp sampler2D u_surfaceNormals; uniform int u_surfaceNormalCount;
 layout(std140) uniform ShellVis { uvec4 u_shellVis[${SHELL_VIS_VECTORS}]; };
 uniform float u_hasShellVis;
+uniform vec4 u_cutPlane;
 ${surfaceDepth ? 'flat out vec4 v_surfacePlane; flat out vec2 v_surfaceAxial;' : ''}
 ${pbr ? 'uniform highp sampler2D u_pbrRows;uniform int u_pbrRowCount;flat out vec4 v_pbrRow,v_pbrPigment;flat out vec3 v_pbrCenter;flat out int v_pbrIndex;' : ''}
 ${gaussianFilter ? `uniform vec4 u_gaussianFilter;
@@ -271,7 +272,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   int row = record >> 9, col = (record & 511) << 2; v_ix = float(splatIndex);
   vec4 t0 = texelFetch(u_data, ivec2(col, row), 0);
   vec3 pos = t0.xyz; float alpha = t0.w;
-  if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0) || (u_gpuCull > 0.5 && alpha < 1.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0) || (u_gpuCull > 0.5 && alpha < 1.0) || dot(u_cutPlane, vec4(pos, 1.0)) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   ${surfaceDepth ? 'vec4 cachedSurfaceNormal = vec4(0.0); bool hasCachedSurfaceNormal = false;' : ''}
   if (u_hasShellVis > 0.5 && ${instances ? 'instId == 0 && ' : ''}splatIndex < u_surfaceNormalCount) {
     vec4 normalRecord = texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0);
