@@ -673,15 +673,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false,
   visibility = false, opaqueDepth = false, surface = false) =>
   camera(ray, local, contours, art, surface) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + (surface ? surfaceIdWgsl : '') + /* wgsl */ `
-${contours || surface ? `const screenDoor = array<f32,16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);` : ''}
-${contours ? `override nativeGrid: bool = false;
+${contours || surface ? `const screenDoor = array<f32,16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
 fn doorOpen(pixel: vec2f, opacity: f32) -> bool {
-  let native = vec2u(pixel * select(.5, 1.0, nativeGrid));
-  return (screenDoor[(native.x & 3u) + ((native.y & 3u) << 2u)] + .5) / 16.0 < opacity;
-}` : surface ? `fn doorOpen(pixel: vec2f, opacity: f32) -> bool {
   let native = vec2u(pixel);
   return (screenDoor[(native.x & 3u) + ((native.y & 3u) << 2u)] + .5) / 16.0 < opacity;
 }` : ''}
+${contours ? 'override nativeGrid: bool = false;' : ''}
 @group(0) @binding(1) var<storage, read> ellipses: array<Ellipse>;
 @group(0) @binding(2) var<storage, read> keys: array<vec4u>;
 struct Footprints {
@@ -811,7 +808,7 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) ->
     sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth,ellipse.opacity,ellipse.shade' : ''}${surface ? ',surfaceDepth,ellipse.opacity,ellipse.normal,ellipse.surfaceId' : ''}${opaqueDepth && ray ? ',eyeDepth' : ''}${pixelArea ? ',area' : ''}${preview || visibility ? ',seed' : ''}${visibility ? ',reference.y' : ''});
 }
 
-${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, @location(2) veil: vec4f, }' : surface ? 'struct Fragment { @location(0) surface: vec4f, @location(1) normal: vec4f, @location(2) translucent: vec4f, @location(3) veil: vec4f, }' : ''}
+${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, @location(2) veil: vec4f, }' : surface ? 'struct Fragment { @location(0) surface: vec4f, @location(1) normal: vec4f, }' : ''}
 ${preview ? 'struct PreviewFragment { @location(0) color: vec4f, @builtin(sample_mask) mask: u32, }' : ''}
 ${opaqueDepth && ray ? 'struct RayFragment { @location(0) color: vec4f, @builtin(frag_depth) depth: f32, }' : ''}
 @fragment
@@ -849,7 +846,7 @@ fn fragment(input: Vertex) -> ${contours || surface ? 'Fragment' : preview ? 'Pr
   }
   var alpha = min(0.99,input.color.a*coverage);
   ${contours || surface ? `
-  let dithered = input.color.a >= 1.0 && input.opacity < 1.0;
+  ${contours ? 'let dithered = input.color.a >= 1.0 && input.opacity < 1.0;' : ''}
   if (input.color.a >= 1.0) {
     let density = input.color.a * coverage;
     alpha = ${surface ? 'select(0.0,1.0,density > .5)' : 'select(.99 * smoothstep(.38,.62,density), select(0.0,1.0,density > .5), nativeGrid)'};
@@ -877,20 +874,15 @@ fn fragment(input: Vertex) -> ${contours || surface ? 'Fragment' : preview ? 'Pr
   ${local ? 'captureLocal(vec2u(input.position.xy),input.rank,max(camera.clip.x,localDepth),input.color.rgb,alpha);' : ''}
   let color = vec4f(input.color.rgb * alpha, alpha);
   ${contours ? `
-  let open = !dithered || doorOpen(input.position.xy,input.opacity);
+  let open = !dithered || doorOpen(input.position.xy * select(.5, 1.0, nativeGrid), input.opacity);
   let solid = select(0.0,alpha,input.color.a >= 1.0 && input.depth >= 0.0 && !dithered);
   let cover = select(alpha,alpha*input.opacity,dithered);
   return Fragment(color*f32(open),vec4f(max(input.depth,0.0)*solid,input.shade*solid,0.0,solid),vec4f(cover-solid,0.0,0.0,cover));
   ` : surface ? `
-  if (dithered && !doorOpen(input.position.xy,input.opacity)) { discard; }
-  let isOpaque = input.color.a >= 1.0;
+  let doorAlpha = select(alpha, input.opacity, input.color.a >= 1.0);
+  if (doorAlpha < 1.0 && !doorOpen(input.position.xy, doorAlpha)) { discard; }
   let packedId = packSurfaceId(input.surfaceId & 255u, (input.surfaceId & 256u) != 0u);
-  return Fragment(
-    select(vec4f(0.0),vec4f(max(input.depth,0.0),0.0,packedId,1.0),isOpaque),
-    select(vec4f(0.0),vec4f(input.normal,0.0,1.0),isOpaque),
-    select(vec4f(input.color.rgb*alpha,alpha),vec4f(0.0,0.0,0.0,1.0),isOpaque),
-    select(vec4f(alpha,0.0,0.0,alpha),vec4f(0.0,0.0,0.0,1.0),isOpaque)
-  );
+  return Fragment(vec4f(max(input.depth, 0.0), 0.0, packedId, 1.0), vec4f(input.normal, 0.0, 1.0));
   ` : opaqueDepth && ray ? 'return RayFragment(color, opaqueClipDepth(eyeDepth));' : 'return color;'}
   `}
 }
