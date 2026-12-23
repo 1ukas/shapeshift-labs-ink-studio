@@ -1,5 +1,3 @@
-import { dispatchShader } from './gaussian-shaders.mjs';
-
 const digitBits = 5;
 const bins = 1 << digitBits;
 const lanes = 128;
@@ -7,9 +5,7 @@ const rows = lanes * 4;
 const words = rows / 32;
 // Seven passes alternate between the sparse source buffer and the draw order.
 const passes = Math.ceil(32 / digitBits);
-const dispatchStride = 3 * 4;
 export const radixInputMinimum = 32768;
-export const radixVisibleMinimum = 8192;
 
 const radixShader = /* wgsl */ `
 struct Stage { shift: u32, sourceCount: u32, padding: vec2u }
@@ -30,19 +26,6 @@ fn blockCount() -> u32 { return (count() + ${rows - 1}u) / ${rows}u; }
 fn rowSize() -> u32 { return arrayLength(&histogram) / ${bins}u; }
 // Depths are positive. Complement the bits for back-to-front order.
 fn digit(depth: u32) -> u32 { return ((~depth) >> stage.shift) & ${bins - 1}u; }
-
-// Sparse source keys are written at their original row positions. For a
-// heavily culled draw, their ellipse indices bring them back into a dense run.
-@compute @workgroup_size(${lanes})
-fn compact(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
-  let first = group.x * ${rows}u;
-  for (var i = lane; i < ${rows}u; i += ${lanes}u) {
-    if (first + i < stage.sourceCount) {
-      let key = source[first + i];
-      if (key.x != 0u) { output[key.w] = key; }
-    }
-  }
-}
 
 @compute @workgroup_size(${lanes})
 fn countBins(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
@@ -145,24 +128,15 @@ export async function createRadixSorter(device) {
   ] });
   const module = device.createShaderModule({ label: 'Gaussian radix sort', code: radixShader });
   const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
-  const [compact, countBins, scanBins, scatter, dispatch] = await Promise.all(['compact', 'countBins', 'scanBins', 'scatter'].map(entryPoint =>
+  const [countBins, scanBins, scatter] = await Promise.all(['countBins', 'scanBins', 'scatter'].map(entryPoint =>
     device.createComputePipelineAsync({ label: 'Gaussian radix ' + entryPoint,
-      layout: pipelineLayout, compute: { module, entryPoint } })).concat(
-    device.createComputePipelineAsync({ label: 'Gaussian radix indirect counts', layout: 'auto',
-      compute: { module: device.createShaderModule({ label: 'Gaussian radix dispatch',
-        code: dispatchShader({ rows, bins, minimum: radixVisibleMinimum }) }), entryPoint: 'main' } })));
+      layout: pipelineLayout, compute: { module, entryPoint } })));
 
-  function buffers(capacity, keys, draw, tiledDispatch, pool) {
+  function buffers(capacity, keys, draw, pool) {
     const { allocate } = pool;
     const seed = allocate('Gaussian radix source', capacity * 16, usage.STORAGE);
     const histogram = allocate('Gaussian radix histogram', (Math.ceil(capacity / rows) + 1) * bins * 4, usage.STORAGE);
     const settings = allocate('Gaussian radix stages', passes * alignment, usage.UNIFORM | usage.COPY_DST);
-    const radixDispatch = allocate('Gaussian radix dispatch arguments', 4 * dispatchStride, usage.STORAGE | usage.INDIRECT);
-    const dispatchGroup = device.createBindGroup({ layout: dispatch.getBindGroupLayout(0),
-      entries: [draw, tiledDispatch, radixDispatch, settings].map((buffer, binding) => ({
-        binding, resource: { buffer, ...(binding === 3 && { size: 16 }) }
-      }))
-    });
     const settingsData = new Uint32Array(settings.size / 4);
     for (let pass = 0; pass < passes; pass++) settingsData[pass * alignment / 4] = pass * digitBits;
     const groups = [[seed, keys], [keys, seed]].map(pair => device.createBindGroup({ layout,
@@ -214,24 +188,17 @@ export async function createRadixSorter(device) {
           entries: [{ binding: 0, resource: { buffer: placements, offset: index * alignment, size: 16 } }]
         });
       },
-      encodeDispatch(pass) {
-        pass.setPipeline(dispatch);
-        pass.setBindGroup(0, dispatchGroup);
-        pass.dispatchWorkgroups(1);
-      },
-      encode(pass) {
-        pass.setPipeline(compact);
-        pass.setBindGroup(0, groups[0], [0]);
-        pass.dispatchWorkgroupsIndirect(radixDispatch, 0);
+      encode(pass, count) {
+        // The input count bounds the visible count. Indirect sizes would cost a validation buffer per dispatch in Chrome.
+        const blocks = Math.ceil(count / rows);
         for (let step = 0; step < passes; step++) {
           pass.setBindGroup(0, groups[step % 2], [step * alignment]);
-          const record = step === 0 ? dispatchStride : 2 * dispatchStride;
           pass.setPipeline(countBins);
-          pass.dispatchWorkgroupsIndirect(radixDispatch, record);
+          pass.dispatchWorkgroups(blocks);
           pass.setPipeline(scanBins);
-          pass.dispatchWorkgroupsIndirect(radixDispatch, 3 * dispatchStride);
+          pass.dispatchWorkgroups(bins);
           pass.setPipeline(scatter);
-          pass.dispatchWorkgroupsIndirect(radixDispatch, record);
+          pass.dispatchWorkgroups(blocks);
         }
       }
     };

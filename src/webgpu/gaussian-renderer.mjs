@@ -3,14 +3,14 @@ import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { createSelectiveDraw, transparencySettings } from './selective-transparency.mjs';
 import { makeCamera } from '../webgl/view.mjs';
 import { opaqueDepthFormat, validateOpaqueDepth } from './opaque-depth.mjs';
-import { createRadixSorter, radixInputMinimum, radixVisibleMinimum } from './gaussian-radix.mjs';
+import { createRadixSorter, radixInputMinimum } from './gaussian-radix.mjs';
 import { createGaussianTiles, gaussianTileSize } from './gaussian-tiles.mjs';
 import { createGaussianVisibility } from './gaussian-visibility.mjs';
 import { createGaussianChunkArena } from './gaussian-chunk-arena.mjs';
 import { decodePackedGaussianChunk, inspectPackedGaussianChunk } from '../gaussian-packed-chunk.mjs';
 import { createGaussianDepthPyramid, gaussianGroupBounds, gaussianGroupBytes } from './gaussian-opaque-cull.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
-import { sortTile, mergeTile, instanceFloats, instanceBinding, pagesBinding, projectionShader, dispatchShader, sortingShader, mergeDepthShader,
+import { sortTile, mergeTile, instanceFloats, instanceBinding, pagesBinding, projectionShader, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
 
 const wordBytes = 4;
@@ -20,7 +20,6 @@ const keyBytes = 4 * wordBytes;
 const drawBytes = 4 * wordBytes;
 export const gaussianChunkBytes = count => count * splatBytes + 4 * wordBytes;
 const instanceTableBytes = count => (Math.max(count, 1) * instanceFloats + 4) * wordBytes;
-const dispatchBytes = 3 * wordBytes;
 const cameraBytes = 24 * wordBytes;
 const timestampCountMax = 8;
 const previewSampleCount = 4;
@@ -168,13 +167,12 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     compute(label, shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, false, radix, false, withSurface)));
   const packedProjects = new Map(), radixProjects = new Map();
   const maxRadixChunks = Math.floor(limits.maxBufferSize / alignment);
-  const [projection, rayProjection, localProjection, localRayProjection, prepare, seed, crossTile, finishTile,
+  const [projection, rayProjection, localProjection, localRayProjection, seed, crossTile, finishTile,
     affineDraw, exactDraw, resolve, selectiveDraw, contourProject, contourDraw, surfaceProject, surfaceDraw, mergeDepth, radix, radixProjection] = await Promise.all([
     projectPipeline('Gaussian project and compact', false, false, false),
     projectPipeline('Gaussian ray bounds and compact', true, false, false),
     projectPipeline('Selective affine projection', false, true, false),
     projectPipeline('Selective ray projection', true, true, false),
-    compute('Gaussian indirect counts', shader('Gaussian dispatch', dispatchShader())),
     compute('Gaussian sort tile', sortModule, 'seed', sorterPipelineLayout),
     compute('Gaussian compare across tiles', sortModule, 'crossTile', sorterPipelineLayout),
     compute('Gaussian finish tile', sortModule, 'finishTile', sorterPipelineLayout),
@@ -212,6 +210,9 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   const chunks = new Map(), atlases = new Map();
   let clothPipeline;
   const emptyAtlas=buffer('Empty Gaussian footprint atlas',(64*8+4)*4,usage.STORAGE);
+  const emptyDraw = buffer('Empty Gaussian draw arguments', drawBytes, usage.COPY_SRC, true);
+  new Uint32Array(emptyDraw.getMappedRange())[0] = 4;
+  emptyDraw.unmap();
   const noInstances = buffer('Empty Gaussian instance table', instanceTableBytes(0), usage.STORAGE);
   const noPages = buffer('Empty Gaussian page selection', 2 * wordBytes, usage.STORAGE);
 
@@ -552,21 +553,17 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
 
   function sortBuffers(capacity, allocate) {
     const stages = stagesFor(capacity);
-    const dispatchCount = Math.log2(capacity / sortTile) + 1;
     const keys = allocate('Gaussian depth order', capacity * keyBytes, usage.STORAGE);
     const draw = allocate('Gaussian draw arguments', drawBytes,
       usage.STORAGE | usage.INDIRECT | usage.COPY_DST | usage.COPY_SRC);
-    const dispatch = allocate('Gaussian sort dispatch arguments', dispatchCount * dispatchBytes, usage.STORAGE | usage.INDIRECT);
     const settings = allocate('Gaussian merge spans', stages.length * alignment, usage.UNIFORM, true);
     const params = new Uint32Array(settings.getMappedRange());
     stages.forEach(({ width, stride }, i) => {
       params.set([width, stride], i * alignment / wordBytes);
     });
     settings.unmap();
-    const sortSteps = stages.map(({ entry, width }, i) => ({
-      pipeline: sorter[entry], offsets: [i * alignment], indirect: Math.log2(width / sortTile) * dispatchBytes, width
-    }));
-    return { capacity, draw, dispatch, stages, sortSteps, keys, prepare: group(prepare, draw, dispatch),
+    const sortSteps = stages.map(({ entry }, i) => ({ pipeline: sorter[entry], offsets: [i * alignment] }));
+    return { capacity, draw, sortSteps, keys,
       sort: group(seed, keys, draw, { buffer: settings, size: 16 }), bindings: new WeakMap(),
       useRadix(count, handles) {
         if (count < radixInputMinimum || handles.length > maxRadixChunks) return null;
@@ -576,7 +573,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         const pool = storage();
         try {
           const prev = this.radix;
-          const next = radix.buffers(room, keys, draw, dispatch, pool);
+          const next = radix.buffers(room, keys, draw, pool);
           if (prev) retired.push({ destroy: () => prev.dispose() });
           return this.radix = next;
         } catch (error) {
@@ -703,7 +700,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   function encodeProjection(encoder, workspace, handles, count, selectPipeline, timing, preview = false, pyramid) {
     const radix = preview ? null : workspace.useRadix(count, handles);
     radix?.prepare(handles, drawnCount);
-    encoder.clearBuffer(workspace.draw);
+    encoder.copyBufferToBuffer(emptyDraw, 0, workspace.draw, 0, drawBytes);
     const visibility = encoder.beginComputePass({ label: 'Project and cull', ...timing });
     let pipeline;
     if (pyramid && workspace.pyramid!==pyramid) {
@@ -750,27 +747,22 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     }
     projectChunks(false);
     if (handles.some(handle => drawnCount(handle) && chunks.get(handle).packed)) projectChunks(true);
-    if (radix) radix.encodeDispatch(visibility);
-    else {
-      visibility.setPipeline(prepare);
-      visibility.setBindGroup(0, workspace.prepare);
-      visibility.dispatchWorkgroups(1);
-    }
     visibility.end();
     return radix;
   }
 
   function encodeSort(encoder, workspace, count, radix, timing) {
     const sort = encoder.beginComputePass({ label: 'Sort visible depths', ...timing });
-    if (radix) radix.encode(sort);
-    const steps = radix ? workspace.sortSteps.length : stageCount(sortCapacity(count));
-    let pipeline;
-    for (let i = 0; i < steps; i++) {
-      const step = workspace.sortSteps[i];
-      if (radix && step.width > radixVisibleMinimum) break;
-      if (step.pipeline !== pipeline) sort.setPipeline(pipeline = step.pipeline);
-      sort.setBindGroup(0, workspace.sort, step.offsets);
-      sort.dispatchWorkgroupsIndirect(workspace.dispatch, step.indirect);
+    if (radix) radix.encode(sort, count);
+    else {
+      const capacity = sortCapacity(count);
+      let pipeline;
+      for (let i = 0; i < stageCount(capacity); i++) {
+        const step = workspace.sortSteps[i];
+        if (step.pipeline !== pipeline) sort.setPipeline(pipeline = step.pipeline);
+        sort.setBindGroup(0, workspace.sort, step.offsets);
+        sort.dispatchWorkgroups(capacity / sortTile);
+      }
     }
     sort.end();
   }
@@ -1219,6 +1211,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     emptyAtlas.destroy();
     tileRaster?.dispose();
     visibilityProbe?.dispose();
+    emptyDraw.destroy();
     noInstances.destroy();
     noPages.destroy();
     work?.destroy();
