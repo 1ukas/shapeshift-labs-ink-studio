@@ -274,9 +274,9 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   vec4 t0 = texelFetch(u_data, ivec2(col, row), 0);
   vec3 pos = t0.xyz; float alpha = t0.w;
   ${pointWarp ? `bool isWarped = u_warpFirst >= 0 && splatIndex >= u_warpFirst${instances ? ' && instId == 0' : ''};
-  mat3 warpTurn = mat3(1.0); float warpGrow = 1.0; vec3 warpColor = vec3(-1.0);
+  mat3 warpTurn = mat3(1.0); float warpGrow = 1.0; int warpInk = KEEP;
   vec3 spread = vec3(texelFetch(u_data, ivec2(col + 1, row), 0).x, texelFetch(u_data, ivec2(col + 2, row), 0).xz);
-  if (isWarped && !warpPoint(spread.y < min(spread.x, spread.z), texelFetch(u_data, ivec2(col + 3, row), 0).xyz, pos, warpTurn, warpGrow, warpColor)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }` : ''}
+  if (isWarped && !warpPoint(spread.y < min(spread.x, spread.z), texelFetch(u_data, ivec2(col + 3, row), 0).xyz, pos, warpTurn, warpGrow, warpInk)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }` : ''}
   if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0) || (u_gpuCull > 0.5 && alpha < 1.0) || ${instances ? 'instId == 0 && ' : ''}dot(u_cutPlane, vec4(pos, 1.0)) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   ${surfaceDepth ? 'vec4 cachedSurfaceNormal = vec4(0.0); bool hasCachedSurfaceNormal = false;' : ''}
   if (u_hasShellVis > 0.5 && ${instances ? 'instId == 0 && ' : ''}splatIndex < u_surfaceNormalCount) {
@@ -389,6 +389,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
       'if (t1.w == swap.x) { t1.w = swap.y; break; }'}
     }
   }` : ''}
+  ${pointWarp ? 'if (warpInk != KEEP) t1.w = float(swatchOf(warpInk));' : ''}
   vec3 color = vec3(mod(t1.w, 256.0), mod(floor(t1.w / 256.0), 256.0), floor(t1.w / 65536.0)) / 255.0;
   if (u_indexed > 0.5) color = u_lpal[clamp(int(t1.w + 0.5), 0, u_lpal.length() - 1)];
   ${pbr ? `
@@ -400,7 +401,6 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     v_pbrPigment.rgb=vec3(albedo>>16,(albedo>>8)&255,albedo&255)/255.0;
   }
   ` : ''}
-  ${pointWarp ? 'if (warpColor.r >= 0.0) color = warpColor;' : ''}
   vec3 color0 = color; mat3 FM = ${pointWarp ? 'warpTurn' : 'mat3(1.0)'}; v_fk = -1.0; v_lit = 0.0; v_fm = vec4(0.0); v_ft = vec4(0.0);
   ${sampleCoverage ? 'if (!sampleCoverageVisible(kraw, u_sampleWithdrawal)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }' : ''}
   float ph = t3.x, sp = t3.y, rg = t3.z, ex = t3.w, sc = u_scale;
