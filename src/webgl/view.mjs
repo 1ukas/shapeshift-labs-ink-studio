@@ -15,6 +15,9 @@ import {
   PAGE_INSIDE,
   createPageBounds,
   refreshRow,
+  refreshRowFromPage,
+  decodeTransRadius,
+  unpackOct22,
   classifyPage,
   acceptsPage,
   acceptsChunk,
@@ -126,11 +129,14 @@ function depthBounds(row, view) {
 
 function collectRowTransparent(cache, source, count, view, projection, splatScale, depth, chunkVisible, backfaces, rowStart, rowEnd, transVisible, styles, coverageStride, softMode, transCount = 0) {
   const { data, packed: isPacked, stride: dStride, f32 } = source;
+  const transByRow = cache.transByRow;
   const v0 = view[0], v1 = view[1], v2 = view[2], v4 = view[4], v5 = view[5], v6 = view[6];
   const v8 = view[8], v9 = view[9], v10 = view[10], v12 = view[12], v13 = view[13], v14 = view[14];
   const px = projection[0], py = projection[5], margin = CULL_MARGIN;
   const reach = CULL_EXTENT_SIGMAS * splatScale, bounds = cache.bounds, radii = cache.radii;
   for (let row = rowStart; row < rowEnd; row++) {
+    const sparseRow = transByRow?.[row];
+    if (transByRow && !sparseRow) continue;
     for (let chunk = row * CHUNKS_PER_ROW, start = chunk * CHUNK, b = chunk * CHUNK_FIELDS, endRow = Math.min(start + TEXTURE_ROW, count); start < endRow; chunk++, b += CHUNK_FIELDS, start += CHUNK) {
       if (bounds[b + 4] < 0 || !bounds[b + 5]) continue;
       const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3] + cache.margin, extent = reach * bounds[b + 4];
@@ -142,6 +148,33 @@ function collectRowTransparent(cache, source, count, view, projection, splatScal
       const end = Math.min(start + CHUNK, count);
       const inside = vz + half < 0 && px * (Math.abs(vx) + half) <= margin * (-vz - half) &&
         py * (Math.abs(vy) + half) <= margin * (-vz - half);
+      if (transByRow) {
+        const cLo = start - row * TEXTURE_ROW;
+        const cHi = end - row * TEXTURE_ROW;
+        const eye = backfaces?.eye;
+        for (let t = 0; t < sparseRow.count; t++) {
+          const code = sparseRow.meta[t];
+          const local = code & 511;
+          if (local < cLo || local >= cHi) continue;
+          const x = sparseRow.xyz[t * 3], y = sparseRow.xyz[t * 3 + 1], z = sparseRow.xyz[t * 3 + 2];
+          const depthZ = v2*x + v6*y + v10*z + v14;
+          const baseRadius = decodeTransRadius(sparseRow.rad[t]);
+          if (!inside) {
+            const radius = reach * baseRadius + cache.margin;
+            const edge = -depthZ * margin;
+            if (depthZ > cache.margin || Math.abs((v0*x + v4*y + v8*z + v12) * px) > edge + radius * px ||
+                Math.abs((v1*x + v5*y + v9*z + v13) * py) > edge + radius * py) continue;
+          }
+          if (eye && (code & 512)) {
+            unpackOct22(code, tmpNormal);
+            if (tmpNormal[0] * (eye[0] - x) + tmpNormal[1] * (eye[1] - y) + tmpNormal[2] * (eye[2] - z) < -splatScale * baseRadius) continue;
+          }
+          const i = row * TEXTURE_ROW + local;
+          depth[i] = depthZ;
+          transVisible[transCount++] = i;
+        }
+        continue;
+      }
       for (let i = start, o = start * dStride; i < end; i++, o += dStride) {
         const alpha = isPacked ? decodeAlpha(data[o + 6], data[o + 7]) : data[o + 3];
         if (alpha <= 0) continue;
@@ -230,6 +263,36 @@ function collectSpans(cache, source, count, view, projection, splatScale, depth,
       if (bounds[b + 5]) {
         const inside = pageInside || vz + half < 0 && px * (Math.abs(vx) + half) <= margin * (-vz - half) &&
           py * (Math.abs(vy) + half) <= margin * (-vz - half);
+        const sparseRow = cache.transByRow?.[row];
+        if (cache.transByRow) {
+          if (!sparseRow) continue;
+          const cLo = start - row * TEXTURE_ROW;
+          const cHi = end - row * TEXTURE_ROW;
+          const eye = backfaces?.eye;
+          for (let t = 0; t < sparseRow.count; t++) {
+            const code = sparseRow.meta[t];
+            const local = code & 511;
+            if (local < cLo || local >= cHi) continue;
+            const x = sparseRow.xyz[t * 3], y = sparseRow.xyz[t * 3 + 1], z = sparseRow.xyz[t * 3 + 2];
+            const depthZ = v2*x + v6*y + v10*z + v14;
+            const baseRadius = decodeTransRadius(sparseRow.rad[t]);
+            if (!inside) {
+              const radius = reach * baseRadius + cache.margin;
+              const edge = -depthZ * margin;
+              if (depthZ > cache.margin || Math.abs((v0*x + v4*y + v8*z + v12) * px) > edge + radius * px ||
+                  Math.abs((v1*x + v5*y + v9*z + v13) * py) > edge + radius * py) continue;
+            }
+            if (eye && (code & 512)) {
+              unpackOct22(code, tmpNormal);
+              if (tmpNormal[0] * (eye[0] - x) + tmpNormal[1] * (eye[1] - y) + tmpNormal[2] * (eye[2] - z) < -splatScale * baseRadius) continue;
+            }
+            const i = row * TEXTURE_ROW + local;
+            depth[i] = depthZ;
+            if (transCount >= transVisible.length) transVisible = grownCopy(buffers, 'transVisible', Int32Array, transCount + 1);
+            transVisible[transCount++] = i;
+          }
+          continue;
+        }
         for (let i = start, o = start * dStride; i < end; i++, o += dStride) {
           const alpha = isPacked ? decodeAlpha(data[o + 6], data[o + 7]) : data[o + 3];
           if (alpha <= 0) continue;
@@ -493,8 +556,15 @@ export function createDepthSorter() {
     const { frontRows, stride } = dynamicCache;
     for (let i = 0; i < dynamicChangedRows.length; i++) if (dynamicChangedRows[i] >= frontRows) return false;
     const { data, count } = world;
-    const chunks = Math.ceil(count / CHUNK);
-    for (const row of dynamicChangedRows) refreshRow(chunkCache, data, row, chunks, styles, coverageStride, softMode);
+    if (chunkCache.transByRow) {
+      for (const row of dynamicChangedRows) {
+        const slice = data.subarray(row * TEXTURE_ROW * SPLAT_WORDS, (row + 1) * TEXTURE_ROW * SPLAT_WORDS);
+        refreshRowFromPage(chunkCache, slice, row, styles, coverageStride, softMode);
+      }
+    } else {
+      const chunks = Math.ceil(count / CHUNK);
+      for (const row of dynamicChangedRows) refreshRow(chunkCache, data, row, chunks, styles, coverageStride, softMode);
+    }
     const dynamicVisible = grown(buffers, 'dynamicVisible', Int32Array, Math.min(frontRows * TEXTURE_ROW, count));
     const dynamicCount = collectRowTransparent(chunkCache, splatSource(data), count, view, projection, splatScale, buffers.depth, chunkVisible,
       backfacesFor(eye && world.renderMetadata, eye, data), 0, frontRows, dynamicVisible, styles, coverageStride, softMode);
@@ -607,8 +677,15 @@ export function createDepthSorter() {
       }
     } else if (staticCullHit) {
       if (hasDynamic) {
-        const chunks = Math.ceil(count / CHUNK);
-        for (const row of dynamicChangedRows) refreshRow(chunkCache, data, row, chunks, styles, coverageStride, softMode);
+        if (chunkCache.transByRow) {
+          for (const row of dynamicChangedRows) {
+            const slice = data.subarray(row * TEXTURE_ROW * SPLAT_WORDS, (row + 1) * TEXTURE_ROW * SPLAT_WORDS);
+            refreshRowFromPage(chunkCache, slice, row, styles, coverageStride, softMode);
+          }
+        } else {
+          const chunks = Math.ceil(count / CHUNK);
+          for (const row of dynamicChangedRows) refreshRow(chunkCache, data, row, chunks, styles, coverageStride, softMode);
+        }
       }
       spanCount = staticCull.spanCount;
       sort.visibleCount = staticCull.spanSplatCount;
@@ -641,7 +718,10 @@ export function createDepthSorter() {
         activeRowsCache.frontRows = frontRows;
         activeRowsCache.activeRowCount = activeRowCount;
       }
-      chunkCache.refresh(data, count, changedRows, activeRows, activeRowCount, styles, coverageStride, softMode, dynamicChangedRows, !reuseActiveRows);
+      if (!world.readPage) {
+        chunkCache.transByRow = null;
+        chunkCache.refresh(data, count, changedRows, activeRows, activeRowCount, styles, coverageStride, softMode, dynamicChangedRows, !reuseActiveRows);
+      }
       const metadata = cullBackfaces && eye && world.renderMetadata;
       if (gpuCull) {
         const maxSpans = activeRowCount * CHUNKS_PER_ROW + 1;
@@ -880,6 +960,29 @@ export function createDepthSorter() {
     return order.length === kept * stride ? order : order.subarray(0,kept * stride);
   }
   sort.updateDynamic = updateDynamic;
+  sort.ensurePageCache = (count, styles, coverageStride, softMode) => {
+    const chunks = Math.ceil(count / CHUNK);
+    const rows = Math.ceil(chunks / CHUNKS_PER_ROW);
+    if (chunkCache.count === count && chunkCache.transByRow && chunkCache.pages?.length === rows * PAGE_FIELDS &&
+        chunkCache.styles === styles && chunkCache.coverageStride === coverageStride && chunkCache.softMode === softMode) {
+      return false;
+    }
+    chunkCache.count = count;
+    chunkCache.styles = styles;
+    chunkCache.coverageStride = coverageStride;
+    chunkCache.softMode = softMode;
+    chunkCache.radii = null;
+    chunkCache.bounds = new Float32Array(chunks * CHUNK_FIELDS);
+    chunkCache.pages = new Float64Array(rows * PAGE_FIELDS);
+    for (let p = 7; p < chunkCache.pages.length; p += PAGE_FIELDS) chunkCache.pages[p] = -1;
+    chunkCache.transByRow = new Array(rows).fill(null);
+    temporal.valid = staticCull.valid = dynamicCache.valid = false;
+    return true;
+  };
+  sort.ingestPage = (row, pageData, styles, coverageStride, softMode) => {
+    if (!chunkCache.transByRow || row < 0 || row >= chunkCache.transByRow.length) return;
+    refreshRowFromPage(chunkCache, pageData, row, styles, coverageStride, softMode);
+  };
   sort.invalidate = () => { chunkCache.data = null; temporal.valid = false; staticCull.valid = false; dynamicCache.valid = false; activeRowsCache.world = null; };
   sort.setCullMargin = margin => {
     if (chunkCache.margin === margin) return false;

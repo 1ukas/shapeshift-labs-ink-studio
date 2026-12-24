@@ -45,6 +45,7 @@ import { createViewerInput } from './viewer-input.mjs';
 const zero = new Float32Array(4);
 const empty = new Float32Array(0);
 const emptySpans = new Int32Array(0);
+const DEAD_SHELL_ROWS = new Uint32Array(512 * 8);
 const depthClearOne = new Float32Array([1]);
 const clearDepthDefault = new Float32Array([1, 0, 0, 1]);
 const clearOnes = new Float32Array([1, 1, 1, 1]);
@@ -1945,15 +1946,60 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       const disabledViewColors = Number(frame.facingColors === false) | (Number(frame.directionalColors === false) << 1);
       profileBegin('render.upload');
       try {
+        const usePageStream = Boolean(world.readPage && surfaceBufferMode);
+        const frontRows = Math.ceil((world.front ?? 0) / 512);
+        const ingestPage = usePageStream ? (row, pageData) => {
+          sort.ingestPage(row, pageData, world.materialPixelStyles ?? null, coverageRules?.coverageStride ?? 4, coverageRules?.softCoverage ?? 2);
+        } : null;
+        if (usePageStream) {
+          sort.ensurePageCache(world.count, world.materialPixelStyles ?? null, coverageRules?.coverageStride ?? 4, coverageRules?.softCoverage ?? 2);
+        }
         if (group) {
           instanceDraw ??= createInstanceDraw(table,data,maxSize);
-          plan = instanceDraw.bind(group, world, geometryDirty, !sharedPool && lastInstances !== group, geometryData);
+          plan = instanceDraw.bind(group, world, geometryDirty, !sharedPool && lastInstances !== group, geometryData, ingestPage);
         } else if(engraved){
           if(!engravingAPI)throw new Error('Engraving needs the Ink Studio KIT');
           engravingBinding??=createEngravingBinding(engravingAPI);
           const attached=engravingBinding(world,geometryData,geometryDirty,frame.engravingLight??[-.45,.8,.55]);
           data.upload(attached.data,attached.data.length,attached.changedRows);engravingUniforms=attached.uniforms;
-        }else data.upload(geometryData, world.count * (surfaceBufferMode ? 8 : 16), geometryDirty, Boolean(world.livePages));
+        } else if (usePageStream) {
+          const rows = new Set(dirty ?? []);
+          if (isNew && !sharedPool) {
+            for (let r = 0; r < frontRows; r++) rows.add(r);
+            for (const r of world.livePages) rows.add(r);
+          }
+          const chunks = [];
+          const uploadedPages = [];
+          const pageWords = 512 * 8;
+          for (const row of rows) {
+            if (row < frontRows) {
+              const offset = row * pageWords;
+              const slice = geometryData.subarray(offset, offset + pageWords);
+              chunks.push({ row, values: slice, offset: 0, length: pageWords });
+              ingestPage(row, slice);
+            } else {
+              const pageData = world.readPage(row);
+              if (!pageData) continue;
+              chunks.push({ row, values: pageData, offset: 0, length: pageWords });
+              ingestPage(row, pageData);
+              uploadedPages.push(row);
+            }
+          }
+          data.uploadRows(world.count * 8, chunks);
+          if (uploadedPages.length) world.releaseUploadedPages?.(uploadedPages);
+        } else data.upload(geometryData, world.count * (surfaceBufferMode ? 8 : 16), geometryDirty, Boolean(world.livePages));
+        if (usePageStream) {
+          const zeroes = world.takePendingZeroes?.() ?? emptyArray;
+          if (zeroes.length) {
+            data.bind();
+            for (const { page, offset, count } of zeroes) {
+              if (count > 0) {
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, offset * 2, page, count * 2, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, DEAD_SHELL_ROWS.subarray(0, count * 8));
+              }
+              world.releasePageSlots?.(page);
+            }
+          }
+        }
         if (!raw && disabledViewColors !== 3 && facingAPI && world.surfaceData) {
           if (!facingPlans.has(world)) facingPlans.set(world, facingAPI.table(world,
             (settings, ramp) => facingSurface.prepareFacing(settings, world.pal, world.paletteRoles, ramp),
@@ -3105,7 +3151,55 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       inspection ??= createInspection(gl, { api, program, resources, target, textureUnit, fullscreen, maxSize, viewportLimit });
       inspection(world, frame, settings, width, height, output, presentGrid);
     }
-    return { render: presentFrame, precompile(options) { pipeline.precompile(options); }, get visibleSplats() { return sort.visibleCount; }, dispose() {
+    function readPages(pages) {
+      if (!pages?.length) return Promise.resolve(new Map());
+      const pageWords = 512 * 8;
+      const pageBytes = pageWords * 4;
+      const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+      const prevPack = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+      const fbo = gl.createFramebuffer();
+      const pbo = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, pages.length * pageBytes, gl.STREAM_READ);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, data.texture, 0);
+      gl.readBuffer(gl.COLOR_ATTACHMENT0);
+      for (let i = 0; i < pages.length; i++) {
+        gl.readPixels(0, pages[i], 1024, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, i * pageBytes);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPack);
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      return new Promise((resolve, reject) => {
+        const cleanup = () => {
+          gl.deleteSync(sync);
+          gl.deleteBuffer(pbo);
+          gl.deleteFramebuffer(fbo);
+        };
+        const poll = () => {
+          if (gl.isContextLost()) { cleanup(); reject(new Error('WebGL context lost')); return; }
+          if (gl.getSyncParameter(sync, gl.SYNC_STATUS) === gl.SIGNALED) {
+            const all = new Uint32Array(pages.length * pageWords);
+            const curPack = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+            gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, all);
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, curPack);
+            cleanup();
+            const out = new Map();
+            for (let i = 0; i < pages.length; i++) {
+              out.set(pages[i], all.slice(i * pageWords, (i + 1) * pageWords));
+            }
+            resolve(out);
+            return;
+          }
+          requestAnimationFrame(poll);
+        };
+        requestAnimationFrame(poll);
+      });
+    }
+
+    return { render: presentFrame, readPages, precompile(options) { pipeline.precompile(options); }, get visibleSplats() { return sort.visibleCount; }, dispose() {
       for (const pipeline of surfacePipelines) pipeline?.dispose();
       for (const pipeline of brickPipelines.values()) pipeline.dispose();
       depthMeshPass?.dispose();
@@ -3150,9 +3244,10 @@ export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder 
   canvas.addEventListener?.('webglcontextlost', lose);
   function validateWorld(world, frame) {
     const isPacked = world?.data instanceof Uint32Array;
+    const isPageBacked = typeof world?.readPage === 'function';
     const stride = isPacked ? 8 : 16;
     if ((!(world?.data instanceof Float32Array) && !(surfaceBuffer && isPacked)) || !Number.isSafeInteger(world.count) ||
-        world.count < 0 || world.count * stride > world.data.length || !world.pal?.length)
+        world.count < 0 || (!isPageBacked && world.count * stride > world.data.length) || !world.pal?.length)
       throw new TypeError('Render expects a world with packed splats, a count, and a palette');
     if (world.fine && world.fine.length < world.count * 12 || world.pix && world.pix.length < world.count * 8)
       throw new RangeError('Ink Studio material data is shorter than the splat count');
@@ -3185,6 +3280,7 @@ export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder 
   const api = {
     ...(controls&&{input:controls}),
     get visibleSplats() { return backend?.visibleSplats ?? 0; },
+    readPages: pages => backend?.readPages ? backend.readPages(pages) : Promise.resolve(new Map()),
     describeFrame(world, frame = {}) {
       const contract = toolkit.KIT?.renderContract;
       if (!contract) throw new Error('Frame descriptions need the Ink Studio KIT');
