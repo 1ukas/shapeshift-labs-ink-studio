@@ -4,6 +4,7 @@ import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsWGSL, tileFrameWGSL } from '../splat-tiles.mjs';
 import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
+import { surfaceGroupSplats } from './gaussian-surface-order.mjs';
 
 export const sortTile = 256;
 export const opaqueDepthTile = 4;
@@ -27,7 +28,12 @@ const discRimDensity = 0.25;
 const discRimDepthPixels = 0.5;
 
 const tileIdBit = 512;
-const tileKeyBit = '0x80000000u';
+const pageGroups = pageSplats / surfaceGroupSplats;
+const tieShift = 10;
+const tieBits = 32 - tieShift;
+const tieReach = 1e-5;
+// Turns per metre, oblique so that neighbours on a grid never share a tie.
+const tieDirection = [0.271, 0.317, 0.233];
 
 export const surfaceIdWgsl = /* wgsl */ `
 fn packSurfaceId(index: u32, selfLit: bool) -> f32 {
@@ -98,7 +104,7 @@ struct Ellipse {
   ${ray ? "rayX: vec4f, rayY: vec4f, rayZ: vec4f," : ""}
   ${local ? "localDepth: vec4f," : ""}
   ${contours ? 'nativeCenter: vec2f, nativeX: vec2f, nativeY: vec2f, opacity: f32, shade: f32,' : ''}
-  ${surface ? 'normal: vec2f, surfaceId: u32, opacity: f32, planeReach: f32,' : ''}
+  ${surface ? 'normal: vec2f, surfaceId: u32, opacity: f32, planeReach: f32, depth: f32,' : ''}
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 `;
@@ -272,7 +278,7 @@ struct Instances {
 }
 struct Pages {
   count: u32,
-  list: array<u32>,
+  list: array<${surface ? 'vec2u' : 'u32'}>,
 }
 @group(0) @binding(${instanceBinding(adapter, cullOpaque)}) var<storage, read> instances: Instances;
 @group(0) @binding(${pagesBinding(adapter, cullOpaque)}) var<storage, read> pages: Pages;
@@ -373,6 +379,54 @@ fn loadPoint(index: u32) -> Point {
 }`}
 `;
 
+const surfaceTargets = /* wgsl */ `
+struct Kept { tiles: u32, discs: u32 }
+@group(0) @binding(3) var<storage, read_write> groups: array<Kept>;
+@group(1) @binding(0) var<uniform> placement: vec4u;
+var<workgroup> kept: array<atomic<u32>, 8>;
+fn keptBefore(kind: u32, end: u32) -> u32 {
+  var count = 0u;
+  for (var word = 0u; word * 32u < end; word++) {
+    let bits = min(32u, end - word * 32u);
+    count += countOneBits(atomicLoad(&kept[kind * 4u + word]) & (0xffffffffu >> (32u - bits)));
+  }
+  return count;
+}
+`;
+
+// Each workgroup fills its own range of ellipses in source order, tiles from the front and discs from the back.
+const surfaceMain = adapter => /* wgsl */ `
+@compute @workgroup_size(${surfaceGroupSplats})
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3u) {
+  identity = select(chunk.identity, instances.identity, instances.identity.w > 0u);
+  let hasPages = pages.count > 0u;
+  var ellipse: Ellipse;
+  if (id.x < select(identity.z, pages.count, hasPages)) {
+    var source = id.x;
+    if (hasPages) { source = pages.list[id.x / ${pageSplats}u].x * ${pageSplats}u + id.x % ${pageSplats}u; }
+    if (source < identity.z) {
+      var point = loadPoint(source, identity.x == ${0x080000}u);
+      surfaceIndex = point.color & 255u;
+      surfaceSelfLit = point.selfLit;
+      ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
+      let xyz = (camera.view * vec4f(point.pos, 1.0)).xyz;
+      ellipse = project(point, xyz, -xyz.z);
+    }
+  }
+  let isVisible = ellipse.alpha > 0.0;
+  let kind = select(1u, 0u, (ellipse.surfaceId & ${tileIdBit}u) != 0u);
+  if (isVisible) { atomicOr(&kept[kind * 4u + lane / 32u], 1u << (lane % 32u)); }
+  workgroupBarrier();
+  var index = placement.x + group.x;
+  if (hasPages) { index = pages.list[group.x / ${pageGroups}u].y * ${pageGroups}u + group.x % ${pageGroups}u; }
+  if (lane == 0u) { groups[index] = Kept(keptBefore(0u, ${surfaceGroupSplats}u), keptBefore(1u, ${surfaceGroupSplats}u)); }
+  if (isVisible) {
+    let rank = keptBefore(kind, lane);
+    ellipses[index * ${surfaceGroupSplats}u + select(rank, ${surfaceGroupSplats - 1}u - rank, kind == 1u)] = ellipse;
+  }
+}
+`;
+
 export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false,
   cullOpaque = false, surface = false) =>
   camera(ray, local, contours, art, surface) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + (surface || adapter?.surface ? surfaceNormalWgsl : '') + (surface ? surfaceIdWgsl + tileFrameWGSL + closeJointsWGSL + splatRecordWGSL : '') + /* wgsl */ `
@@ -396,6 +450,10 @@ struct SurfacePoint {
   isTile: bool,
   selfLit: bool,
   made: vec3f,
+  tie: u32,
+}
+fn tieOf(position: vec3f) -> u32 {
+  return u32(fract(dot(position, vec3f(${tieDirection.join(', ')}))) * ${2 ** tieBits - 1}.0);
 }
 fn unpackPoint(raw: Point, page: u32, isRubble: bool) -> SurfacePoint {
   let w3 = raw.w0.w;
@@ -418,7 +476,7 @@ fn unpackPoint(raw: Point, page: u32, isRubble: bool) -> SurfacePoint {
     normal = select(vec3f(0.0), basis[2], hasNormal);
     cov = recCov(basis, s);
   }
-  return SurfacePoint(pos, recAlpha(w6, w7), cov, basis, s, normal, recColor(w6), recOpacity(w7), w7, recShell(w7), page, hasNormal, (w7 & REC_FLAG_TILE) != 0u, (w7 & REC_FLAG_EMISSIVE) != 0u, made);
+  return SurfacePoint(pos, recAlpha(w6, w7), cov, basis, s, normal, recColor(w6), recOpacity(w7), w7, recShell(w7), page, hasNormal, (w7 & REC_FLAG_TILE) != 0u, (w7 & REC_FLAG_EMISSIVE) != 0u, made, tieOf(pos));
 }
 fn isTile(point: SurfacePoint) -> bool { return point.isTile; }
 fn covarianceOf(point: SurfacePoint) -> mat3x3f { return point.cov; }` : `struct Point {
@@ -440,17 +498,19 @@ ${adapter?.shader ?? ''}
 ${packed ? packedPointReader : instanceReader(adapter, cullOpaque, surface)}
 @group(0) @binding(1) var<storage, read> chunk: Chunk;
 @group(0) @binding(2) var<storage, read_write> ellipses: array<Ellipse>;
-@group(0) @binding(3) var<storage, read_write> keys: array<vec4u>;
+${surface ? surfaceTargets : `@group(0) @binding(3) var<storage, read_write> keys: array<vec4u>;
 ${radix ? '@group(1) @binding(0) var<uniform> sourceOffset: vec4u;' : ''}
-@group(0) @binding(4) var<storage, read_write> draw: array<atomic<u32>, 8>;
+@group(0) @binding(4) var<storage, read_write> draw: array<atomic<u32>, 4>;
 var<workgroup> visible: atomic<u32>;
-${surface ? 'var<workgroup> visibleTiles: atomic<u32>;' : ''}
-var<workgroup> first: u32;
+var<workgroup> first: u32;`}
 var<private> identity: vec4u;
 var<private> opacity: f32 = 1.0;
 ${surface || adapter?.surface ? 'var<private> surfaceIndex: u32 = 0u;\nvar<private> surfaceSelfLit: bool = false;' : ''}
 
-${surface ? `fn projectTile(point: SurfacePoint, xyz: vec3f, depth: f32) -> Ellipse {
+${surface ? `fn packedSurfaceId(point: SurfacePoint) -> u32 {
+  return (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit) | (point.tie << ${tieShift}u);
+}
+fn projectTile(point: SurfacePoint, xyz: vec3f, depth: f32) -> Ellipse {
   var ellipse: Ellipse;
   let focal = camera.viewport.z;
   let viewport = camera.viewport.xy;
@@ -466,7 +526,7 @@ ${surface ? `fn projectTile(point: SurfacePoint, xyz: vec3f, depth: f32) -> Elli
       any(abs(xyz.xy) * focal - depth * viewport > reach * sqrt(focal * focal + viewport * viewport))) { return ellipse; }
   let along = turn * u * halves.x;
   return Ellipse(xyz.xy, vec2f(depth, halves.y), along.xy, bitcast<u32>(along.z), point.alpha,
-    packNormal(n), (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit) | ${tileIdBit}u, opacity, 0.0);
+    packNormal(n), packedSurfaceId(point) | ${tileIdBit}u, opacity, 0.0, depth);
 }` : ''}
 
 fn project(point: ${surface ? 'SurfacePoint' : 'Point'}, xyz: vec3f, depth: f32) -> Ellipse {
@@ -595,13 +655,12 @@ fn project(point: ${surface ? 'SurfacePoint' : 'Point'}, xyz: vec3f, depth: f32)
   } else {
     normal = packNormal(surfaceNormal(covariance, toEye));
   }
-  let surfaceId = (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit);
   ` : ''}
   return Ellipse(center, reach * sqrt(major) * axis,
-    reach * sqrt(minor) * vec2f(-axis.y, axis.x), rgb, alpha${ray ? ',vec4f(0),vec4f(0),vec4f(0)' : ''}${local ? ',depthModel' : ''}${contours ? ',nativeCenter,nativeX,nativeY,opacity,shade' : ''}${surface ? ',normal,surfaceId,opacity,planeReach' : ''});
+    reach * sqrt(minor) * vec2f(-axis.y, axis.x), rgb, alpha${ray ? ',vec4f(0),vec4f(0),vec4f(0)' : ''}${local ? ',depthModel' : ''}${contours ? ',nativeCenter,nativeX,nativeY,opacity,shade' : ''}${surface ? ',normal,packedSurfaceId(point),opacity,planeReach,depth' : ''});
 }
 
-@compute @workgroup_size(${lanes})
+${surface ? surfaceMain(adapter) : `@compute @workgroup_size(${lanes})
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32${cullOpaque ? ', @builtin(workgroup_id) group: vec3u' : ''}) {
   ${cullOpaque ? `
   if (lane == 0u) { rejected = u32(hidden(group.x)); }
@@ -610,7 +669,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     return;
   }
   ` : ''}
-  if (lane == 0u) { atomicStore(&visible, 0u);${surface ? ' atomicStore(&visibleTiles, 0u);' : ''} }
+  if (lane == 0u) { atomicStore(&visible, 0u); }
   workgroupBarrier();
   identity = ${packed ? 'chunk.identity' : 'select(chunk.identity, instances.identity, instances.identity.w > 0u)'};
   ${packed ? '' : `
@@ -623,40 +682,27 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (id.x < ${packed ? 'identity.z' : 'drawn'}) {
     ${packed ? '' : `if (hasPages) { source = pages.list[id.x / ${pageSplats}u] * ${pageSplats}u + id.x % ${pageSplats}u; }`}
     if (${packed ? 'true' : 'source < identity.z'}) {
-      ${surface ? `var point = loadPoint(source, identity.x == ${0x080000}u);
-      surfaceIndex = point.color & 255u;
-      surfaceSelfLit = point.selfLit;
+      var point = loadPoint(${packed ? 'id.x' : 'source'});
       ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
-      let xyz = (camera.view * vec4f(point.pos, 1.0)).xyz;` : `var point = loadPoint(${packed ? 'id.x' : 'source'});
-      ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
-      let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;`}
+      let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
       depth = -xyz.z;
       ellipse = project(point, xyz, depth);
     }
   }
   var offset = 0u;
-  var order = bitcast<u32>(depth);
-  if (ellipse.alpha > 0.0) {
-    offset = atomicAdd(&visible, 1u);
-    ${surface ? `if ((ellipse.surfaceId & ${tileIdBit}u) != 0u) {
-      atomicAdd(&visibleTiles, 1u);
-      order = bitcast<u32>(max(depth, camera.clip.x)) | ${tileKeyBit};
-    }` : ''}
-  }
+  if (ellipse.alpha > 0.0) { offset = atomicAdd(&visible, 1u); }
   workgroupBarrier();
   if (lane == 0u) {
     let size = atomicLoad(&visible);
     if (size > 0u) { first = atomicAdd(&draw[1], size); }
-    ${surface ? `let tiles = atomicLoad(&visibleTiles);
-    if (tiles > 0u) { atomicAdd(&draw[5], tiles); }` : ''}
   }
   workgroupBarrier();
   if (ellipse.alpha > 0.0) {
     let slot = first + offset;
     ellipses[slot] = ellipse;
-    keys[${radix ? 'sourceOffset.x + id.x' : 'slot'}] = vec4u(order, identity.x, ${packed ? 'id.x' : 'source'}, slot);
+    keys[${radix ? 'sourceOffset.x + id.x' : 'slot'}] = vec4u(bitcast<u32>(depth), identity.x, ${packed ? 'id.x' : 'source'}, slot);
   }${radix ? ` else if (id.x < ${packed ? 'identity.z' : 'drawn'}) { keys[sourceOffset.x + id.x] = vec4u(0u); }` : ''}
-}
+}`}
 `;
 
 const depthOrder = /* wgsl */ `
@@ -742,10 +788,10 @@ export const mergeTile = lanes * keysPerLane;
 export const mergeDepthShader = depthOrder + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> scenery: array<vec4u>;
 @group(0) @binding(1) var<storage, read> moving: array<vec4u>;
-@group(0) @binding(2) var<storage, read> sceneryDraw: array<u32, 8>;
-@group(0) @binding(3) var<storage, read> movingDraw: array<u32, 8>;
+@group(0) @binding(2) var<storage, read> sceneryDraw: array<u32, 4>;
+@group(0) @binding(3) var<storage, read> movingDraw: array<u32, 4>;
 @group(0) @binding(4) var<storage, read_write> merged: array<vec4u>;
-@group(0) @binding(5) var<storage, read_write> draw: array<vec4u, 2>;
+@group(0) @binding(5) var<storage, read_write> draw: vec4u;
 @group(0) @binding(6) var<uniform> offsets: vec4u;
 
 @compute @workgroup_size(${lanes})
@@ -753,10 +799,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let left = sceneryDraw[1];
   let right = movingDraw[1];
   let total = left + right;
-  if (id.x == 0u) {
-    draw[0] = vec4u(4u, total, 0u, 0u);
-    draw[1] = vec4u(4u, sceneryDraw[5] + movingDraw[5], 0u, 0u);
-  }
+  if (id.x == 0u) { draw = vec4u(4u, total, 0u, 0u); }
   let start = id.x * ${keysPerLane}u;
   if (start >= total) { return; }
 
@@ -795,7 +838,7 @@ fn doorOpen(pixel: vec2f, opacity: f32) -> bool {
 }` : ''}
 ${contours ? 'override nativeGrid: bool = false;' : ''}
 @group(0) @binding(1) var<storage, read> ellipses: array<Ellipse>;
-@group(0) @binding(2) var<storage, read> keys: array<vec4u>;
+@group(0) @binding(2) var<storage, read> ${surface ? 'order: array<u32>' : 'keys: array<vec4u>'};
 struct Footprints {
   parameters: array<vec4f, 128>,
   distance: array<f32>,
@@ -861,6 +904,11 @@ fn discDistance(pixel: vec2f, plane: vec4f, depth: f32, reach: f32) -> f32 {
 }
 fn viewTurn() -> mat3x3f { return mat3x3f(camera.view[0].xyz, camera.view[1].xyz, camera.view[2].xyz); }
 
+// Splats at one depth overlap like shingles along a fixed direction, the same from every eye and in every page order.
+fn nearnessOf(distance: f32, surfaceId: u32) -> f32 {
+  return camera.clip.x / distance * (1.0 + ${tieReach / 2 ** tieBits} * f32(surfaceId >> ${tieShift}u));
+}
+
 struct TileVertex {
   @builtin(position) position: vec4f,
   @location(0) chart: vec2f,
@@ -872,7 +920,7 @@ struct TileVertex {
 }
 @vertex
 fn tileVertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) -> TileVertex {
-  let tile = ellipses[keys[rank].w];
+  let tile = ellipses[order[rank]];
   let along = vec3f(tile.axisY, bitcast<f32>(tile.rgb));
   let halves = vec2f(length(along), tile.axisX.y);
   let u = along / halves.x;
@@ -897,16 +945,15 @@ fn tileFragment(input: TileVertex) -> TileFragment {
   let pixelsBehind = select(0.0, ${TILE_GAP_DEPTH_PIXELS}.0, any(beyond > vec2f(0.0)));
   let packedId = packSurfaceId(input.surfaceId & 255u, (input.surfaceId & 256u) != 0u);
   return TileFragment(vec4f(input.distance, 0.0, packedId, 1.0), vec4f(input.normal, 0.0, 1.0),
-    camera.clip.x / (input.distance * (1.0 + pixelsBehind / camera.viewport.z)));
+    nearnessOf(input.distance * (1.0 + pixelsBehind / camera.viewport.z), input.surfaceId));
 }` : ''}
 
 @vertex
 fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) -> Vertex {
-  let instance = ${visibility ? 'draw[1] - 1u - rank' : 'rank'};
-  let slot = keys[instance].w;
+  ${surface ? 'let slot = order[arrayLength(&order) - 1u - rank];' : `let instance = ${visibility ? 'draw[1] - 1u - rank' : 'rank'};
+  let slot = keys[instance].w;`}
   let ellipse = ellipses[slot];
   let uv = vec2f(f32(id & 1u), f32(id >> 1u)) * 2.0 - 1.0;
-  ${surface ? `if ((keys[instance].x & ${tileKeyBit}) != 0u) { return Vertex(); }` : ''}
   ${contours ? `
   let center = select(ellipse.center, ellipse.nativeCenter, nativeGrid);
   let axisX = select(ellipse.axisX, ellipse.nativeX, nativeGrid);
@@ -969,7 +1016,7 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) ->
   let depth = clamp((bitcast<f32>(keys[instance].x) - camera.art.y) / camera.art.z, 0.0, 1.0);
   let contourDepth = select(depth,-1.0,(ellipse.rgb >> 31u) != 0u);
   ` : surface ? `
-  let surfaceDepth = bitcast<f32>(keys[instance].x);
+  let surfaceDepth = ellipse.depth;
   let face = viewTurn() * unpackNormal(ellipse.normal);
   let pixelsPerUnit = camera.viewport.z / select(1.0, surfaceDepth, camera.viewport.w == 0.0);
   let plane = vec4f(face, dot(face, vec3f(center / pixelsPerUnit, -surfaceDepth)));
@@ -1062,7 +1109,7 @@ fn fragment(input: Vertex) -> ${contours || surface ? 'Fragment' : preview ? 'Pr
   let isRim = input.color.a >= 1.0 && coverage < ${discCoreDensity};
   let pixelSize = select(1.0, distance, camera.viewport.w == 0.0) / camera.viewport.z;
   let sortDistance = distance + select(0.0, ${discRimDepthPixels} * pixelSize, isRim);
-  return Fragment(vec4f(distance, 0.0, packedId, 1.0), vec4f(input.normal, 0.0, 1.0), camera.clip.x / sortDistance);
+  return Fragment(vec4f(distance, 0.0, packedId, 1.0), vec4f(input.normal, 0.0, 1.0), nearnessOf(sortDistance, input.surfaceId));
   ` : opaqueDepth && ray ? 'return RayFragment(color, opaqueClipDepth(eyeDepth));' : 'return color;'}
   `}
 }
