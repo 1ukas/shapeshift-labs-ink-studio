@@ -9,6 +9,15 @@ const AXIS_LANES = 2 ** (SCHEMA.tileCounts.bisections / BISECT_PHASES);
 const DIVIDE_LANES = 2 * AXIS_LANES;
 export const COUNTERS = ['faces', 'patches', 'next', 'samples', 'touching', 'mixed', 'tiles', 'overflow'];
 
+const FLOAT_STEP = 2 ** -23;
+const SCAN_STEP = Math.fround(SCHEMA.tileLayout.scanStep);
+// A shader may round a division either way, so the largest size that Rust scans in n steps is worked out here.
+const scanLimits = Array.from({ length: SCHEMA.tileCounts.maxScan + 1 }, (_, steps) => {
+  let size = Math.fround(steps * SCAN_STEP * (1 + 4 * FLOAT_STEP));
+  while (Math.fround(size / SCAN_STEP) > steps) size = Math.fround(size * (1 - FLOAT_STEP / 2));
+  return `${size}f`;
+}).join(', ');
+
 const counterNames = COUNTERS.map((name, i) => `const COUNT_${name.toUpperCase()}: u32 = ${i}u;`).join('\n');
 const faceKinds = Object.entries(FACE).map(([name, kind]) => `const FACE_${name}: u32 = ${kind}u;`).join('\n');
 
@@ -49,6 +58,7 @@ const HIDDEN: u32 = 0u;
 const OPEN: u32 = 1u;
 const SHOWN: u32 = 0x80000000u;
 const EMISSIVE: u32 = 0x1000000u;
+const SKIP_STEP: u32 = 0x100u;
 const UNUSED: u32 = 0xffffffffu;
 const NO_CHANGE: u32 = 0u;
 const SPLAT_WORDS: u32 = 20u;
@@ -56,6 +66,7 @@ const NO_EDGE: f32 = 1e9;
 const AXIS_LANES: u32 = ${AXIS_LANES}u;
 const EDGE_PROBES: u32 = 20u;
 const PI: f32 = 3.14159265;
+const SCAN_LIMITS = array<f32, MAX_SCAN + 1u>(${scanLimits});
 
 struct Source { root: u32, shape: u32, kind: u32, item: u32, i: u32, n: u32, j: u32, m: u32 }
 struct Face {
@@ -244,29 +255,54 @@ fn partsOf(face: u32, half: f32) -> u32 {
   return max(1u, u32(ceil(half / largest - 1e-3)));
 }
 
+struct Part { middle: f32, half: f32 }
+
+fn quotient(a: f32, b: f32) -> f32 {
+  let near = a / b;
+  return near + fma(-near, b, a) / b;
+}
+
+// The last digit decides which side of a nearly square patch is longer, so the parts are rounded like Rust's.
+fn partAt(half: f32, parts: u32, i: u32) -> Part {
+  let step = rounded(quotient(2.0 * half, f32(parts)));
+  let low = rounded(rounded(f32(i) * step) - half);
+  let high = rounded(rounded(f32(i + 1u) * step) - half);
+  return Part((low + high) * 0.5, (high - low) * 0.5);
+}
+
 fn cutStrip(index: u32) {
   let face = faces[index];
   faces[index].shade = shadeOf(prims[face.prim].layer, face.center, face.normal);
   let parts = partsOf(index, face.halfU);
-  let half = face.halfU / f32(parts);
-  for (var i = 0u; i < parts; i++) { emit(index, f32(2u * i + 1u) * half - face.halfU, 0.0, half, face.halfV); }
+  for (var i = 0u; i < parts; i++) {
+    let part = partAt(face.halfU, parts, i);
+    emit(index, part.middle, 0.0, part.half, face.halfV);
+  }
 }
 
 fn cutPatch(index: u32) {
   let strip = patches[index];
   let parts = partsOf(strip.face, strip.halfV);
-  let half = strip.halfV / f32(parts);
-  for (var i = 0u; i < parts; i++) { emit(strip.face, strip.a, f32(2u * i + 1u) * half - strip.halfV, strip.halfU, half); }
+  for (var i = 0u; i < parts; i++) {
+    let part = partAt(strip.halfV, parts, i);
+    emit(strip.face, strip.a, part.middle, strip.halfU, part.half);
+  }
 }
 
-fn stepsOf(rect: Patch) -> vec2u {
-  return clamp(vec2u(ceil(vec2f(rect.halfU, rect.halfV) * 2.0 / SCAN_STEP)), vec2u(2u), vec2u(MAX_SCAN));
+fn stepsAcross(size: f32) -> u32 {
+  let nearest = min(u32(round(size / SCAN_STEP)), MAX_SCAN);
+  return clamp(nearest + select(0u, 1u, size > SCAN_LIMITS[nearest]), 2u, MAX_SCAN);
+}
+
+fn stepsOf(rect: Patch) -> vec2u { return vec2u(stepsAcross(rect.halfU * 2.0), stepsAcross(rect.halfV * 2.0)); }
+
+fn scannedHalf(rect: Patch) -> vec2f {
+  let half = vec2f(rect.halfU, rect.halfV);
+  return max(half - EDGE_INSET, half * 0.6);
 }
 
 fn placeOf(rect: Patch, step: vec2u) -> vec2f {
-  let half = vec2f(rect.halfU, rect.halfV);
-  let inner = max(half - EDGE_INSET, half * 0.6);
-  return (vec2f(step) / vec2f(stepsOf(rect)) * 2.0 - 1.0) * inner;
+  return (vec2f(step) / vec2f(stepsOf(rect)) * 2.0 - 1.0) * scannedHalf(rect);
 }
 
 // A patch that finds the sample buffer full waits for the next round.
@@ -343,11 +379,18 @@ fn lookAt(face: u32, a: f32, b: f32) -> u32 {
 
 fn differs(a: u32, b: u32) -> bool { return a != HIDDEN && b != HIDDEN && a != b; }
 
+// The sight cannot change before the nearest surface, so the scan of a row passes over the steps up to it.
+fn skippedSteps(rect: Patch, hit: Hit) -> u32 {
+  if (hit.own == NONE) { return 0u; }
+  let step = 2.0 * scannedHalf(rect).y / f32(stepsOf(rect).y);
+  return u32(max(abs(hit.distance) - ON_SURFACE, 0.0) / step);
+}
+
 fn lookAtSample(index: u32) {
   if (samples[index] == UNUSED) { return; }
   let spot = spotOf(samples[index]);
   let look = lookAtField(faces[spot.face].prim, spot.at);
-  sights[index] = look.sight;
+  sights[index] = look.sight | (SKIP_STEP * skippedSteps(patches[samples[index] >> 10u], look.hit));
   if (look.isTouching) { touching[atomicAdd(&counters[COUNT_TOUCHING], 1u)] = index; }
 }
 
@@ -391,8 +434,14 @@ fn judgePatch(index: u32) {
   for (var i = 0u; i <= steps.x; i++) {
     var rowSight = HIDDEN;
     var rowStep = 0u;
-    for (var j = 0u; j <= steps.y; j++) {
-      let sight = sights[rect.firstSample + i * (steps.y + 1u) + j];
+    var skipped = 0u;
+    for (var j = 0u; j <= steps.y; j += 1u + skipped) {
+      var sight = sights[rect.firstSample + i * (steps.y + 1u) + j];
+      skipped = 0u;
+      if (sight < SHOWN) {
+        skipped = sight / SKIP_STEP;
+        sight %= SKIP_STEP;
+      }
       if (sight == HIDDEN) { continue; }
       if (tone == HIDDEN && sight != OPEN) { tone = sight; }
       if (first == HIDDEN) { first = sight; }

@@ -1,58 +1,26 @@
+import { sineWgsl } from './sine.wgsl.mjs';
+
 export const shadeWgsl = /* wgsl */ `
 const MATERIAL_EMISSIVE: u32 = 1u;
 const MATERIAL_SKIP: u32 = 2u;
 
 struct Ramp { first: u32, count: u32 }
 
-// The hash below needs every step rounded like Rust. The unknown zero keeps the compiler from fusing steps.
+// The hash below needs its inputs and every step rounded like Rust. The unknown zero keeps the compiler from fusing steps.
 fn rounded(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ params.zero); }
 
-fn highProduct(a: u32, b: u32) -> u32 {
-  let low = (a & 0xffffu) * (b & 0xffffu);
-  let left = (a >> 16u) * (b & 0xffffu);
-  let right = (a & 0xffffu) * (b >> 16u);
-  let middle = (low >> 16u) + (left & 0xffffu) + (right & 0xffffu);
-  return (a >> 16u) * (b >> 16u) + (left >> 16u) + (right >> 16u) + (middle >> 16u);
-}
-
-// Turns are counted in 1/2^32 with integers, since float range reduction loses the digits the hash is made of.
-fn sine(x: f32) -> f32 {
-  let bits = bitcast<u32>(x);
-  let exponent = (bits >> 23u) & 0xffu;
-  if (exponent < 119u) { return x - x * x * x / 6.0; }
-  let mantissa = (bits & 0x7fffffu) | 0x800000u;
-  let shift = 150u - exponent;
-  let carried = highProduct(mantissa, 0x9391054au);
-  let fraction = mantissa * 0x28be60dbu + carried;
-  let whole = highProduct(mantissa, 0x28be60dbu) + select(0u, 1u, fraction < carried);
-  var turn = fraction;
-  if (shift > 0u) { turn = (fraction >> shift) | (whole << (32u - shift)); }
-  var angle = turn << 2u;
-  if (((turn >> 30u) & 1u) == 1u) { angle = ~angle; }
-  let square = highProduct(angle, angle);
-  var sum = 1u;
-  sum = 122u - highProduct(square, sum);
-  sum = 7728u - highProduct(square, sum);
-  sum = 344545u - highProduct(square, sum);
-  sum = 10053990u - highProduct(square, sum);
-  sum = 171138612u - highProduct(square, sum);
-  sum = 1387197337u - highProduct(square, sum);
-  sum = 3373259426u - highProduct(square, sum);
-  let value = f32(highProduct(angle, sum)) / 2147483648.0;
-  return select(value, -value, ((turn >> 31u) ^ (bits >> 31u)) == 1u);
-}
-
+${sineWgsl}
 fn hash(argument: f32) -> f32 {
   let scaled = rounded(sine(argument) * 43758.5453);
   return scaled - floor(scaled);
 }
 
 fn hash2(a: f32, b: f32) -> f32 {
-  return hash(rounded(rounded(a * 127.1) + rounded(b * 311.7)));
+  return hash(rounded(rounded(rounded(a) * 127.1) + rounded(rounded(b) * 311.7)));
 }
 
 fn hash3(at: vec3f) -> f32 {
-  return hash(rounded(rounded(rounded(at.x * 127.1) + rounded(at.y * 311.7)) + rounded(at.z * 74.7)));
+  return hash(rounded(rounded(rounded(rounded(at.x) * 127.1) + rounded(rounded(at.y) * 311.7)) + rounded(rounded(at.z) * 74.7)));
 }
 
 fn kitNoise(at: vec3f) -> f32 {
