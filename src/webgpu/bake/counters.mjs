@@ -1,7 +1,7 @@
 export const COUNTERS = [
   'faces', 'patches', 'next', 'samples', 'touching', 'mixed', 'tiles',
   'batch', 'candidates', 'settled', 'dabs', 'reaches', 'open',
-  'splats', 'overflow'
+  'splats', 'coarse', 'overflow'
 ];
 export const LISTS = ['faces', 'patches', 'tiles', 'dabs', 'splats'];
 

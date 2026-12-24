@@ -1,19 +1,20 @@
 import { splatRecordWGSL, splatRecordWriterWGSL } from '../../splat-record-wgsl.mjs';
 import { COUNTERS, LISTS, countersWgsl } from './counters.mjs';
 import { fieldWgsl } from './field.wgsl.mjs';
+import { createLevelTiles, levelMemory } from './level-tiles.mjs';
 import { ROW_WORDS } from './sample-rows.mjs';
 import { BATCH, HASH_SLOTS, samplesWgsl } from './samples.wgsl.mjs';
 import { prepareScene } from './scene.mjs';
 import { SCHEMA, schemaWgsl } from './schema.mjs';
 import { shadeWgsl } from './shade.wgsl.mjs';
-import { createStage } from './stage.mjs';
+import { createStage, layOut, mapValues } from './stage.mjs';
 import { DIVIDE_GROUPS, tilesWgsl } from './tiles.wgsl.mjs';
 
 const ROUNDS_PER_SUBMIT = 32;
 const MOST_SUBMITS = 16;
 const PARAM_BYTES = 256;
 const HALO = 1;
-const BINDING_ALIGNMENT = 256;
+const SAMPLES_PER_PART = 3 << 20;
 
 const TILE_KERNELS = {
   advance: [0, 11],
@@ -42,19 +43,7 @@ const SAMPLE_KERNELS = {
 };
 const SAMPLE_BATCH = ['placeSamples', 'approachOwnShape', 'settleSamples', 'dropClaimed'];
 
-export const DEFAULT_CAPACITY = { faces: 1 << 19, patches: 1 << 20, samples: 1 << 23, tiles: 1 << 19, dabs: 7 << 19, splats: 5 << 19 };
-
-const mapValues = (object, map) => Object.fromEntries(Object.entries(object).map(([name, value]) => [name, map(value)]));
-
-function layOut(sizes) {
-  let offset = 0;
-  const ranges = mapValues(sizes, size => {
-    const range = { offset, size };
-    offset += Math.ceil(size / BINDING_ALIGNMENT) * BINDING_ALIGNMENT;
-    return range;
-  });
-  return { ranges, size: offset };
-}
+export const DEFAULT_CAPACITY = { faces: 1 << 19, patches: 1 << 20, samples: 1 << 23, tiles: 1 << 19, dabs: 7 << 19, splats: 7 << 19 };
 
 function writeParams(scene, bounds, capacity, { sampleCount, rowCount }) {
   const { offsets, grids, light, hasSun, pathCount, paletteCount, maskCount, sources, sourceWords } = scene;
@@ -81,10 +70,24 @@ function writeParams(scene, bounds, capacity, { sampleCount, rowCount }) {
   return words;
 }
 
-// The rows of the shapes that reach into the bounds, numbered through so that a sample's number is its place in Rust's order.
-function rowsWithin({ samples: { rows, spans }, boxes }, bounds) {
+function spansWithin({ samples: { spans }, boxes }, bounds) {
   const reaches = box => [0, 1, 2].every(i => box[i] <= bounds[i + 3] + HALO && box[i + 3] >= bounds[i] - HALO);
-  const near = spans.filter(({ root }) => reaches(boxes[root]));
+  return spans.filter(({ root }) => reaches(boxes[root]));
+}
+
+// About how many samples lie inside the bounds, as if every shape spread them evenly through its box.
+function samplesWithin({ samples: { spans }, boxes }, bounds) {
+  return spans.reduce((sum, { root, samples }) => {
+    const box = boxes[root];
+    const shares = [0, 1, 2].map(i => Math.max(0, Math.min(box[i + 3], bounds[i + 3]) - Math.max(box[i], bounds[i])) / Math.max(box[i + 3] - box[i], 1e-6));
+    return sum + samples * shares[0] * shares[1] * shares[2];
+  }, 0);
+}
+
+// The rows of the shapes that reach into the bounds, numbered through so that a sample's number is its place in Rust's order.
+function rowsWithin(scene, bounds) {
+  const { rows } = scene.samples;
+  const near = spansWithin(scene, bounds);
   const words = new Uint32Array(near.reduce((sum, { first, end }) => sum + end - first, 0) * ROW_WORDS);
   let at = 0;
   let sampleCount = 0;
@@ -96,6 +99,24 @@ function rowsWithin({ samples: { rows, spans }, boxes }, bounds) {
     }
   }
   return { words, sampleCount, rowCount: at / ROW_WORDS };
+}
+
+class NoRoomError extends Error {}
+
+const wholeGrid = grid => ({ low: [0, 0, 0], high: [grid.columns, grid.layers, grid.rows] });
+
+function boundsOf(grid, { low, high }) {
+  const corner = at => [grid.x0, grid.y0, grid.z0].map((start, axis) => start + at[axis] * grid.tileSize);
+  return [...corner(low), ...corner(high)];
+}
+
+function halve({ low, high }) {
+  const sizes = high.map((end, axis) => end - low[axis]);
+  const axis = sizes.indexOf(Math.max(...sizes));
+  if (sizes[axis] < 2) return null;
+  const middle = low[axis] + (sizes[axis] >> 1);
+  const swap = corner => corner.with(axis, middle);
+  return [{ low, high: swap(high) }, { low: swap(low), high }];
 }
 
 export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
@@ -111,14 +132,14 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
   const tiles = allocate('tiles', capacity.tiles * 24);
   const heads = allocate('dab heads', HASH_SLOTS * 4, STORAGE | COPY_DST);
   const counters = allocate('counters', COUNTERS.length * 4, STORAGE | COPY_DST | COPY_SRC);
-  const splats = allocate('splats', capacity.splats * SCHEMA.splatBytes, STORAGE | COPY_SRC);
-  const owners = allocate('owners', capacity.splats * 4, STORAGE | COPY_SRC);
+  const splats = allocate('splats', capacity.splats * SCHEMA.splatBytes, STORAGE | COPY_SRC | COPY_DST);
+  const owners = allocate('owners', capacity.splats * 4, STORAGE | COPY_SRC | COPY_DST);
   const report = allocate('report', COUNTERS.length * 4, COPY_DST | MAP_READ);
-  // The two stages run one after the other, so they work in the same memory.
+  // The stages run one after the other, so they work in the same memory.
   const tileWork = layOut({ faces: capacity.faces * 80, patches: capacity.patches * 24, next: capacity.patches * 24, mixed: capacity.patches * 24,
     samples: capacity.samples * 4, sights: capacity.samples * 4, touching: capacity.samples * 4 });
   const sampleWork = layOut({ candidates: BATCH * 32, settled: BATCH * 32, dabs: capacity.dabs * 32, links: capacity.dabs * 4, states: capacity.dabs * 4 });
-  const memory = allocate('working memory', Math.max(tileWork.size, sampleWork.size));
+  const memory = allocate('working memory', Math.max(tileWork.size, sampleWork.size, levelMemory(capacity.splats).size), STORAGE | COPY_SRC);
   const [forTiles, forSamples] = [tileWork, sampleWork].map(({ ranges }) => mapValues(ranges, range => ({ buffer: memory, ...range })));
   const owned = [params, tiles, heads, counters, splats, owners, report, memory];
 
@@ -139,12 +160,13 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     return { ...scene, buffers: { prims, world }, tileGroups, dispose: () => buffers.forEach(buffer => buffer.destroy()) };
   }
 
-  async function submit(label, timestampWrites, encodePass, encodeBefore) {
+  async function submit(label, timestampWrites, encodePass, encodeBefore, encodeAfter) {
     const encoder = device.createCommandEncoder({ label });
     encodeBefore?.(encoder);
     const pass = encoder.beginComputePass({ label, timestampWrites });
     encodePass(pass);
     pass.end();
+    encodeAfter?.(encoder);
     encoder.copyBufferToBuffer(counters, 0, report, 0, report.size);
     device.queue.submit([encoder.finish()]);
     await report.mapAsync(GPUMapMode.READ);
@@ -153,10 +175,12 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     const state = Object.fromEntries(COUNTERS.map((name, i) => [name, values[i]]));
     if (state.overflow) {
       const full = LISTS.filter((_, bit) => state.overflow & (1 << bit));
-      throw new Error(`GPU bake: no room for all ${full.join(' and ')}. Bake a smaller part of the level.`);
+      throw new NoRoomError(`GPU bake: no room for all ${full.join(' and ')}`);
     }
     return state;
   }
+
+  const levelTiles = await createLevelTiles(device, { capacity: capacity.splats, memory, counters, splats, owners, submit });
 
   // Repeats a pass of many rounds until nothing is left to do.
   async function submitRounds(label, left, timestampWrites, encodePass, encodeBefore) {
@@ -224,5 +248,38 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     return { count: state.splats, splats, owners, submits: sampleSubmits + tileSubmits + 2, state, sampleCount: sizes.sampleCount };
   }
 
-  return { load, bake, dispose: () => owned.forEach(buffer => buffer.destroy()) };
+  // Bakes everything inside bounds and hands it out by the tiles of `grid`: runs of splats per tile and level, and bounds per page.
+  async function bakeTiles(scene, bounds, grid, { timestampWrites } = {}) {
+    const { count } = await bake(scene, bounds, { timestampWrites });
+    return { splats, owners, ...await levelTiles.arrange(grid, count, { timestampWrites }) };
+  }
+
+  // Bakes a whole level in as few parts as fit into the buffers. `take` has to copy each part before its promise resolves.
+  async function bakeLevel(scene, grid, take) {
+    const parts = [wholeGrid(grid)];
+    while (parts.length) {
+      const part = parts.pop();
+      const bounds = boundsOf(grid, part);
+      const halves = halve(part);
+      if (halves && samplesWithin(scene, bounds) > SAMPLES_PER_PART) {
+        parts.push(...halves);
+        continue;
+      }
+      try {
+        const baked = await bakeTiles(scene, bounds, grid);
+        await take(baked);
+        baked.bounds?.destroy();
+      } catch (error) {
+        if (!(error instanceof NoRoomError) || !halves) throw error;
+        parts.push(...halves);
+      }
+    }
+  }
+
+  function dispose() {
+    levelTiles.dispose();
+    owned.forEach(buffer => buffer.destroy());
+  }
+
+  return { load, bake, bakeTiles, bakeLevel, dispose };
 }
