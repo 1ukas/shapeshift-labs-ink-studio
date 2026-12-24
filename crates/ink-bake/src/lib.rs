@@ -71,9 +71,11 @@ struct PartitionScratch {
     owner_touched: Vec<u32>,
     owner_ids: Vec<u32>,
     tile_meta: Vec<u32>,
+    page_bounds: Vec<f64>,
     lod_records: Vec<post::LevelRecord>,
     tile_lod_counts: Vec<u32>,
     tile_owner_spans: Vec<(u32, u32)>,
+    tile_bounds_spans: Vec<(u32, u32)>,
 }
 
 impl PartitionScratch {
@@ -91,9 +93,11 @@ impl PartitionScratch {
             owner_touched: Vec::new(),
             owner_ids: Vec::new(),
             tile_meta: Vec::new(),
+            page_bounds: Vec::new(),
             lod_records: Vec::new(),
             tile_lod_counts: Vec::new(),
             tile_owner_spans: Vec::new(),
+            tile_bounds_spans: Vec::new(),
         }
     }
 }
@@ -105,6 +109,7 @@ struct EngineState {
     scratch: PostScratch,
     part: PartitionScratch,
     level_meta: Vec<u32>,
+    level_bounds: Vec<f64>,
     scene: Option<Scene>,
     noise: Option<BuilderNoise>,
 }
@@ -118,6 +123,7 @@ impl EngineState {
             scratch: PostScratch::new(),
             part: PartitionScratch::new(),
             level_meta: Vec::new(),
+            level_bounds: Vec::new(),
             scene: None,
             noise: None,
         }
@@ -664,6 +670,7 @@ pub extern "C" fn post_process(
             &mut state.arena,
             &mut state.scratch,
             &mut state.level_meta,
+            &mut state.level_bounds,
         )
     })
 }
@@ -674,6 +681,11 @@ pub extern "C" fn post_level_meta_ptr() -> *const u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn post_bounds_ptr() -> *const f64 {
+    with_state(|state| state.level_bounds.as_ptr())
+}
+
+#[no_mangle]
 pub extern "C" fn part_tile_meta_ptr() -> *const u32 {
     with_state(|state| state.part.tile_meta.as_ptr())
 }
@@ -681,6 +693,11 @@ pub extern "C" fn part_tile_meta_ptr() -> *const u32 {
 #[no_mangle]
 pub extern "C" fn part_owner_ids_ptr() -> *const u32 {
     with_state(|state| state.part.owner_ids.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn part_bounds_ptr() -> *const f64 {
+    with_state(|state| state.part.page_bounds.as_ptr())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -714,6 +731,7 @@ pub extern "C" fn partition_baked_tiles(
         let n = state.bake.out.owners.len();
         state.part.tile_meta.clear();
         state.part.owner_ids.clear();
+        state.part.page_bounds.clear();
         state.arena.reset_out();
         if n == 0 {
             return 0;
@@ -836,6 +854,7 @@ pub extern "C" fn partition_baked_tiles(
         state.part.lod_records.clear();
         state.part.tile_lod_counts.clear();
         state.part.tile_owner_spans.clear();
+        state.part.tile_bounds_spans.clear();
         let gen_lods = coarse_levels != 0;
 
         for d in 0..pop_count {
@@ -875,11 +894,13 @@ pub extern "C" fn partition_baked_tiles(
             let owners_slice = &mut state.part.part_owners[start..start + count];
 
             post::order_spatially(data_slice, owners_slice, count, &mut state.scratch);
+            let (b_off, b_len) = post::compute_page_bounds_into(data_slice, count, &mut state.part.page_bounds);
+            state.part.tile_bounds_spans.push((b_off as u32, b_len as u32));
 
             let mut lod_count = 0u32;
             if gen_lods && t != sky_id {
                 for (&voxel, &voxel_f64) in schema::LOD_VOXELS.iter().zip(schema::LOD_VOXELS_F64.iter()) {
-                    if let Some(rec) = post::coarsen(
+                    if let Some(mut rec) = post::coarsen(
                         data_slice,
                         owners_slice,
                         count,
@@ -888,6 +909,13 @@ pub extern "C" fn partition_baked_tiles(
                         &mut state.arena,
                         &mut state.scratch,
                     ) {
+                        let lod_base = state.arena.out_base_ptr();
+                        let l_data = unsafe {
+                            std::slice::from_raw_parts(lod_base.add(rec.data_off) as *const u32, rec.count * stride)
+                        };
+                        let (lb_off, lb_len) = post::compute_page_bounds_into(l_data, rec.count, &mut state.part.page_bounds);
+                        rec.bounds_off = lb_off;
+                        rec.bounds_len = lb_len;
                         state.part.lod_records.push(rec);
                         lod_count += 1;
                     }
@@ -906,6 +934,7 @@ pub extern "C" fn partition_baked_tiles(
             let start = state.part.tile_offsets[d] as usize;
             let count = state.part.tile_counts[d];
             let (owner_off, owner_len) = state.part.tile_owner_spans[d];
+            let (b_off, b_len) = state.part.tile_bounds_spans[d];
             let lod_count = state.part.tile_lod_counts[d];
             unsafe {
                 state.part.tile_meta.push(t);
@@ -914,6 +943,8 @@ pub extern "C" fn partition_baked_tiles(
                 state.part.tile_meta.push(base_owners_ptr.add(start) as usize as u32);
                 state.part.tile_meta.push(owner_off);
                 state.part.tile_meta.push(owner_len);
+                state.part.tile_meta.push(b_off);
+                state.part.tile_meta.push(b_len);
                 state.part.tile_meta.push(lod_count);
                 for _ in 0..lod_count {
                     let rec = &state.part.lod_records[lod_cursor];
@@ -922,6 +953,8 @@ pub extern "C" fn partition_baked_tiles(
                     state.part.tile_meta.push(rec.count as u32);
                     state.part.tile_meta.push(lod_base.add(rec.data_off) as usize as u32);
                     state.part.tile_meta.push(lod_base.add(rec.owners_off) as usize as u32);
+                    state.part.tile_meta.push(rec.bounds_off as u32);
+                    state.part.tile_meta.push(rec.bounds_len as u32);
                 }
             }
         }

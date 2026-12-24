@@ -14,12 +14,177 @@ const MAX_ALPHA: f64 = 0.99;
 const FACING_STEPS: f32 = 2.0;
 const FACING_BITS: u32 = 10;
 const LIKE_A_SQUARE: f64 = 0.04;
+const PAGE_SPLATS: usize = 512;
+const CHUNK_SPLATS: usize = 64;
+const CHUNKS_PER_PAGE: usize = PAGE_SPLATS / CHUNK_SPLATS;
+pub const PAGE_BOUNDS_FIELDS: usize = 18;
+const PAGE_BOX: usize = 9;
+const PAGE_SIGMA: usize = 15;
+const PAGE_KINDS: usize = 8;
 
 pub struct LevelRecord {
     pub voxel_bits: u32,
     pub count: usize,
     pub data_off: usize,
     pub owners_off: usize,
+    pub bounds_off: usize,
+    pub bounds_len: usize,
+}
+
+#[inline]
+pub fn compute_page_bounds_into(data: &[u32], count: usize, out: &mut Vec<f64>) -> (usize, usize) {
+    let start = out.len();
+    if count == 0 {
+        return (start, 0);
+    }
+    let pages = count.div_ceil(PAGE_SPLATS);
+    let chunks = count.div_ceil(CHUNK_SPLATS);
+    out.resize(start + pages * PAGE_BOUNDS_FIELDS, 0.0);
+    let mut cb = [[0.0f64; 13]; CHUNKS_PER_PAGE];
+    for page in 0..pages {
+        let first_chunk = page * CHUNKS_PER_PAGE;
+        let last_chunk = (first_chunk + CHUNKS_PER_PAGE).min(chunks);
+        let chunk_count = last_chunk - first_chunk;
+        for ci in 0..chunk_count {
+            let chunk = first_chunk + ci;
+            let c_start = chunk * CHUNK_SPLATS;
+            let c_end = (c_start + CHUNK_SPLATS).min(count);
+            let mut lx = f64::INFINITY;
+            let mut ly = f64::INFINITY;
+            let mut lz = f64::INFINITY;
+            let mut hx = f64::NEG_INFINITY;
+            let mut hy = f64::NEG_INFINITY;
+            let mut hz = f64::NEG_INFINITY;
+            let mut xx = 0.0f64;
+            let mut yy = 0.0f64;
+            let mut zz = 0.0f64;
+            let mut trace = 0.0f64;
+            let mut live = false;
+            let mut trans = 0.0f64;
+            let mut opaque = 0.0f64;
+            for i in c_start..c_end {
+                let o = i * SPLAT_WORDS;
+                let w6 = data[o + 6];
+                let w7 = data[o + 7];
+                let alpha = decode_alpha(w6, w7) as f64;
+                if !(alpha > 0.0) {
+                    continue;
+                }
+                let s = decode_scales(data[o + 4], data[o + 5]);
+                let div = if is_tile(w7) { 3.0 } else { 1.0 };
+                let s0 = (s[0] as f64) * (s[0] as f64) / div;
+                let s1 = (s[1] as f64) * (s[1] as f64) / div;
+                let s2 = (s[2] as f64) * (s[2] as f64) / div;
+                let t = s0 + s1 + s2;
+                let (u, v, n) = decode_basis(data[o + 3], data[o + 4]);
+                let cxx = s0 * (u[0] as f64).powi(2) + s1 * (v[0] as f64).powi(2) + s2 * (n[0] as f64).powi(2);
+                let cyy = s0 * (u[1] as f64).powi(2) + s1 * (v[1] as f64).powi(2) + s2 * (n[1] as f64).powi(2);
+                let czz = s0 * (u[2] as f64).powi(2) + s1 * (v[2] as f64).powi(2) + s2 * (n[2] as f64).powi(2);
+                let alpha_blend = (w7 & schema::REC_OPACITY_MASK) < schema::REC_OPACITY_MASK;
+                live = true;
+                if alpha < 1.0 || alpha_blend {
+                    trans = 1.0;
+                } else {
+                    opaque = 1.0;
+                }
+                let x = f32::from_bits(data[o]) as f64;
+                let y = f32::from_bits(data[o + 1]) as f64;
+                let z = f32::from_bits(data[o + 2]) as f64;
+                if x < lx { lx = x; }
+                if x > hx { hx = x; }
+                if y < ly { ly = y; }
+                if y > hy { hy = y; }
+                if z < lz { lz = z; }
+                if z > hz { hz = z; }
+                if cxx > xx { xx = cxx; }
+                if cyy > yy { yy = cyy; }
+                if czz > zz { zz = czz; }
+                if t > trace { trace = t; }
+            }
+            if !live {
+                cb[ci] = [0.0; 13];
+                cb[ci][4] = -1.0;
+            } else {
+                let ex = (hx - lx) * 0.5;
+                let ey = (hy - ly) * 0.5;
+                let ez = (hz - lz) * 0.5;
+                cb[ci] = [
+                    (lx + hx) * 0.5,
+                    (ly + hy) * 0.5,
+                    (lz + hz) * 0.5,
+                    ((hx - lx).powi(2) + (hy - ly).powi(2) + (hz - lz).powi(2)).sqrt() * 0.5,
+                    trace.sqrt(),
+                    trans,
+                    opaque,
+                    ex,
+                    ey,
+                    ez,
+                    xx.sqrt(),
+                    yy.sqrt(),
+                    zz.sqrt(),
+                ];
+            }
+        }
+        let p = start + page * PAGE_BOUNDS_FIELDS;
+        let mut lx = f64::INFINITY;
+        let mut ly = f64::INFINITY;
+        let mut lz = f64::INFINITY;
+        let mut hx = f64::NEG_INFINITY;
+        let mut hy = f64::NEG_INFINITY;
+        let mut hz = f64::NEG_INFINITY;
+        let mut half = 0.0f64;
+        let mut trace = -1.0f64;
+        let mut has_trans = 0u32;
+        let mut has_opaque = 0u32;
+        let mut all_live_opaque = 1u32;
+        for ci in 0..chunk_count {
+            let b = &cb[ci];
+            if b[4] < 0.0 {
+                all_live_opaque = 0;
+                continue;
+            }
+            if b[5] != 0.0 { has_trans = 1; }
+            if b[6] != 0.0 { has_opaque = 1; } else { all_live_opaque = 0; }
+            if b[0] < lx { lx = b[0]; }
+            if b[0] > hx { hx = b[0]; }
+            if b[1] < ly { ly = b[1]; }
+            if b[1] > hy { hy = b[1]; }
+            if b[2] < lz { lz = b[2]; }
+            if b[2] > hz { hz = b[2]; }
+            if b[3] > half { half = b[3]; }
+            if b[4] > trace { trace = b[4]; }
+        }
+        out[p + 7] = trace;
+        out[p + PAGE_KINDS] = (has_trans | (has_opaque << 1) | (all_live_opaque << 2)) as f64;
+        if trace < 0.0 {
+            continue;
+        }
+        for axis in 0..3 {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            let mut sigma = 0.0f64;
+            for ci in 0..chunk_count {
+                let b = &cb[ci];
+                if b[4] < 0.0 { continue; }
+                lo = lo.min(b[axis] - b[7 + axis]);
+                hi = hi.max(b[axis] + b[7 + axis]);
+                sigma = sigma.max(b[10 + axis]);
+            }
+            out[p + PAGE_BOX + axis] = lo;
+            out[p + PAGE_BOX + 3 + axis] = hi;
+            out[p + PAGE_SIGMA + axis] = sigma;
+        }
+        let max_abs = (-lx).max(hx).max(-ly).max(hy).max(-lz).max(hz).max(half);
+        let pad = 1e-6 * (1.0 + max_abs);
+        out[p] = lx;
+        out[p + 1] = ly;
+        out[p + 2] = lz;
+        out[p + 3] = hx;
+        out[p + 4] = hy;
+        out[p + 5] = hz;
+        out[p + 6] = half + pad;
+    }
+    (start, pages * PAGE_BOUNDS_FIELDS)
 }
 
 pub struct PostScratch {
@@ -532,6 +697,8 @@ pub fn coarsen(
         count: group_count,
         data_off,
         owners_off,
+        bounds_off: 0,
+        bounds_len: 0,
     })
 }
 
@@ -568,18 +735,29 @@ pub fn post_process(
     arena: &mut Arena,
     scratch: &mut PostScratch,
     out_meta: &mut Vec<u32>,
+    out_bounds: &mut Vec<f64>,
 ) -> u32 {
     out_meta.clear();
+    out_bounds.clear();
     let records = post_process_records(data, owners, count, generate_lods, arena, scratch);
     let produced = records.len() as u32;
     let base = arena.out_base_ptr();
-    out_meta.reserve(records.len() * 4);
+    let (base_bounds_off, base_bounds_len) = compute_page_bounds_into(data, count, out_bounds);
+    out_meta.reserve(2 + records.len() * 6);
+    out_meta.push(base_bounds_off as u32);
+    out_meta.push(base_bounds_len as u32);
     for rec in records {
+        let l_data = unsafe {
+            std::slice::from_raw_parts(base.add(rec.data_off) as *const u32, rec.count * SPLAT_WORDS)
+        };
+        let (b_off, b_len) = compute_page_bounds_into(l_data, rec.count, out_bounds);
         unsafe {
             out_meta.push(rec.voxel_bits);
             out_meta.push(rec.count as u32);
             out_meta.push(base.add(rec.data_off) as usize as u32);
             out_meta.push(base.add(rec.owners_off) as usize as u32);
+            out_meta.push(b_off as u32);
+            out_meta.push(b_len as u32);
         }
     }
     produced
