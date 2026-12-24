@@ -1,6 +1,7 @@
 import { SCHEMA } from './schema.mjs';
-import { buildSearchGrid } from './search-grid.mjs';
+import { buildSearchGrid, orderedLayers } from './search-grid.mjs';
 import { noiseTables } from './noise-tables.mjs';
+import { sampleRows } from './sample-rows.mjs';
 
 const { opcodes: OP, primFlags: FLAG } = SCHEMA;
 const OP_NAMES = Object.fromEntries(Object.entries(OP).map(([name, op]) => [op, name]));
@@ -63,7 +64,7 @@ function readPrims(ir) {
     prims.push({
       op: meta[m], flags: meta[m + 1], layer: meta[m + 2], owner: meta[m + 3], mat: meta[m + 4],
       extra: meta[m + 5], extraCount: meta[m + 6], group: meta[m + 7],
-      center: floats.subarray(f, f + 3), radius: floats[f + 3], res: floats[f + 4], k: floats[f + 5],
+      center: floats.subarray(f, f + 3), radius: floats[f + 3], res: floats[f + 4], k: floats[f + 5], maxThickness: floats[f + 6],
       bump: floats.subarray(f + 7, f + 10), box: floats.subarray(f + 10, f + 16), reach: floats[f + 16]
     });
   }
@@ -279,14 +280,22 @@ function addFaces(root, shapeIndex, flip, { prims, extras }, sources) {
   }
 }
 
+const isShown = ({ mat }, ir) => mat > 0 && (ir.materials[(mat - 1) * SCHEMA.materialStride + 2] & MATERIAL_SKIP) === 0;
+
 function faceSources(ir, prims) {
   const sources = [];
   for (let index = 0; index < ir.primCount; index++) {
     const prim = prims[index];
-    if (!prim.mat || ir.materials[(prim.mat - 1) * SCHEMA.materialStride + 2] & MATERIAL_SKIP || !isTiled(prim, prims)) continue;
+    if (!isShown(prim, ir) || !isTiled(prim, prims)) continue;
     addFaces(index, index, prim.flags & FLAG.NEG ? FLIPPED : 0, { prims, extras: ir.extras }, sources);
   }
   return Uint32Array.from(sources);
+}
+
+// Which of two samples stays depends on the order in which Rust visits the shapes.
+function sampledPrims(ir, prims) {
+  return orderedLayers(ir.layers, prims).flatMap(({ positives, negatives }) => [...positives, ...negatives])
+    .filter(index => isShown(prims[index], ir) && !isTiled(prims[index], prims));
 }
 
 function packPrims(prims) {
@@ -310,6 +319,8 @@ function packPrims(prims) {
     floats[at + 31] = prim.bump[1];
     floats.set(prim.shape, at + 32);
     floats[at + 36] = prim.bump[2];
+    floats[at + 37] = prim.flags & FLAG.HAS_MAX_THICKNESS ? prim.maxThickness : ENDLESS;
+    floats[at + 38] = prim.reach;
   });
   return words;
 }
@@ -356,6 +367,8 @@ export function prepareScene(packed) {
     prims: packPrims(prims),
     sources: faceSources(ir, prims),
     sourceWords: SOURCE_WORDS,
+    samples: sampleRows(sampledPrims(ir, prims), prims, ir.extras),
+    boxes: prims.map(prim => prim.world),
     world: words,
     offsets,
     grids: { near, sky },

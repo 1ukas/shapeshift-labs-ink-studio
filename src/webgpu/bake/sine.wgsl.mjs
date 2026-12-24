@@ -64,14 +64,27 @@ fn nearestFloat(value: vec2u) -> f32 {
   return bitcast<f32>(bitcast<u32>(f32(kept + select(0u, 1u, isUp))) - ((23u + empty) << 23u));
 }
 
-fn sine(x: f32) -> f32 {
-  let bits = bitcast<u32>(x);
-  let exponent = (bits >> 23u) & 0xffu;
-  if (exponent < 119u) { return x - x * x * x / 6.0; }
-  let turns = turnsOf((bits & 0x7fffffu) | 0x800000u, 150u - exponent);
+fn sineOfTurns(turns: vec2u) -> f32 {
   var angle = vec2u((turns.x << 2u) | (turns.y >> 30u), turns.y << 2u);
   if (((turns.x >> 30u) & 1u) == 1u) { angle = ~angle; }
   let value = nearestFloat(quarterSine(angle));
-  return select(value, -value, ((turns.x >> 31u) ^ (bits >> 31u)) == 1u);
+  return select(value, -value, (turns.x >> 31u) == 1u);
+}
+
+fn turnsIn(x: f32) -> vec2u {
+  let bits = bitcast<u32>(x);
+  return turnsOf((bits & 0x7fffffu) | 0x800000u, 150u - ((bits >> 23u) & 0xffu));
+}
+
+fn sine(x: f32) -> f32 {
+  if (abs(x) < 0.00390625) { return x - x * x * x / 6.0; }
+  let value = sineOfTurns(turnsIn(x));
+  return select(value, -value, x < 0.0);
+}
+
+fn cosine(x: f32) -> f32 {
+  if (abs(x) < 0.00390625) { return 1.0 - x * x * 0.5; }
+  let turns = turnsIn(x);
+  return sineOfTurns(vec2u(turns.x + 0x40000000u, turns.y));
 }
 `;

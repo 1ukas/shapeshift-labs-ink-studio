@@ -4,6 +4,11 @@ export const shadeWgsl = /* wgsl */ `
 const MATERIAL_EMISSIVE: u32 = 1u;
 const MATERIAL_SKIP: u32 = 2u;
 
+const HIDDEN: u32 = 0u;
+const SHOWN: u32 = 0x80000000u;
+const EMISSIVE: u32 = 0x1000000u;
+const UNKNOWN_SHADE: f32 = -1e9;
+
 struct Ramp { first: u32, count: u32 }
 
 // The hash below needs its inputs and every step rounded like Rust. The unknown zero keeps the compiler from fusing steps.
@@ -199,4 +204,43 @@ fn shadeOf(layer: u32, at: vec3f, normal: vec3f) -> f32 {
   let light = openSky(layer, at, normal) * (params.ambient + params.sky * (0.5 + 0.5 * normal.y)) + sunlight;
   return light + params.wobble * (noise(vec3f(at.x * 3.1 + 7.0, at.y * 3.1, at.z * 3.1)) - 0.5);
 }
+
+fn materialOf(id: u32) -> u32 { return params.materials + (id - 1u) * MATERIAL_STRIDE; }
+
+fn isPainted(prim: u32) -> bool {
+  let mat = prims[prim].mat;
+  return mat != 0u && world[materialOf(mat) + 1u] > 0u;
+}
+
+fn sourceOf(hit: Hit) -> u32 {
+  if (hit.ownNegative != NONE && isPainted(hit.ownNegative)) { return hit.ownNegative; }
+  return hit.own;
+}
+
+fn shownMaterial(source: u32, at: vec3f) -> u32 {
+  let mat = cutMaterial(source, at);
+  if (mat == 0u) { return NONE; }
+  let material = materialOf(mat);
+  if (world[material + 1u] == 0u || (world[material + 2u] & MATERIAL_SKIP) != 0u) { return NONE; }
+  return material;
+}
+
+fn paintedBy(hit: Hit, at: vec3f) -> u32 { return shownMaterial(sourceOf(hit), at); }
+
+// The flat shade is that of a whole face, which holds for materials without a pattern.
+fn toneOf(layer: u32, material: u32, at: vec3f, normal: vec3f, flatShade: f32) -> u32 {
+  let ramp = rampOf(layer, material, at, normal);
+  if (ramp.count == 0u) { return HIDDEN; }
+  let isEmissive = (world[material + 2u] & MATERIAL_EMISSIVE) != 0u;
+  var shade = flatShade;
+  if (isEmissive) { shade = f(material + 7u); }
+  else if (world[material + 3u] != PAT_FLAT || flatShade == UNKNOWN_SHADE) { shade = shadeOf(layer, at, normal); }
+  let index = u32(clamp(floor(shade * f32(ramp.count)), 0.0, f32(ramp.count - 1u)));
+  let colour = u32(f(ramp.first + index));
+  var tone = SHOWN | select(0u, EMISSIVE, isEmissive);
+  if (colour < params.paletteCount) { tone |= world[params.palette + colour]; }
+  return tone;
+}
+
+fn emissiveFlag(tone: u32) -> u32 { return select(0u, REC_FLAG_EMISSIVE, (tone & EMISSIVE) != 0u); }
 `;

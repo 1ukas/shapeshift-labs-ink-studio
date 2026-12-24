@@ -21,7 +21,7 @@ struct Prim {
   lo: vec3f, bumpAmp: f32,
   hi: vec3f, bumpFreq: f32,
   shape: vec4f,
-  bumpPhase: f32, padA: f32, padB: f32, padC: f32,
+  bumpPhase: f32, maxThickness: f32, reach: f32, padA: f32,
 }
 
 struct Grid { origin: vec3f, inverseCell: f32, dims: vec3i, bricks: u32, cells: u32, items: u32, padA: u32, padB: u32 }
@@ -36,7 +36,8 @@ struct Params {
   materials: u32, materialFloats: u32, palette: u32, paths: u32,
   maskPolys: u32, maskVerts: u32, noiseOrder: u32, noiseValues: u32,
   pathCount: u32, paletteCount: u32, maskCount: u32, sourceCount: u32,
-  faceCapacity: u32, tileCapacity: u32, touchCapacity: u32, padA: u32,
+  faceCapacity: u32, tileCapacity: u32, splatCapacity: u32, dabCapacity: u32,
+  sampleCount: u32, rowCount: u32, fat: f32, padA: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -125,19 +126,23 @@ fn vaultDome(e: u32, at: vec3f) -> f32 {
   return max(max(max(-arch, arch - f(e + 5u)), -at.y - foot), max(radial - f(e), -at.x - foot));
 }
 
-fn heightAt(e: u32, x: f32, z: f32) -> f32 {
-  let pits = u32(f(e + 6u));
-  let firstPit = e + HEIGHTFIELD_FLOATS;
-  for (var pit = firstPit; pit < firstPit + pits * 4u; pit += 4u) {
-    if (x >= f(pit) && x <= f(pit + 1u) && z >= f(pit + 2u) && z <= f(pit + 3u)) { return f(e + 5u); }
+fn isInPit(e: u32, x: f32, z: f32) -> bool {
+  let first = e + HEIGHTFIELD_FLOATS;
+  for (var pit = first; pit < first + u32(f(e + 6u)) * 4u; pit += 4u) {
+    if (x >= f(pit) && x <= f(pit + 1u) && z >= f(pit + 2u) && z <= f(pit + 3u)) { return true; }
   }
+  return false;
+}
+
+fn heightAt(e: u32, x: f32, z: f32) -> f32 {
+  if (isInPit(e, x, z)) { return f(e + 5u); }
   let size = vec2f(f(e + 3u), f(e + 4u));
   if (size.x < 2.0 || size.y < 2.0) { return 0.0; }
   let at = clamp((vec2f(x, z) - vec2f(f(e), f(e + 1u))) / f(e + 2u), vec2f(0.0), size - 1.001);
   let cell = floor(at);
   let t = at - cell;
   let columns = u32(size.x);
-  let i = firstPit + pits * 4u + u32(cell.y) * columns + u32(cell.x);
+  let i = e + HEIGHTFIELD_FLOATS + u32(f(e + 6u)) * 4u + u32(cell.y) * columns + u32(cell.x);
   return mix(mix(f(i), f(i + 1u), t.x), mix(f(i + columns), f(i + columns + 1u), t.x), t.y);
 }
 
@@ -250,7 +255,8 @@ fn isWorthEvaluating(prim: u32, at: vec3f, limit: f32) -> bool {
   return prims[prim].op == OP_BOX || !exceeds(prim, at, limit);
 }
 
-struct Hit { distance: f32, own: u32, ownNegative: u32 }
+// The rival is the nearest other shape, or -FAR where a hollow is about as near as the surface.
+struct Hit { distance: f32, own: u32, ownNegative: u32, rival: f32 }
 struct Run { first: u32, positives: u32, negatives: u32 }
 
 fn runAt(item: u32) -> Run {
@@ -271,8 +277,10 @@ fn cellItems(grid: Grid, at: vec3f) -> vec2u {
   return vec2u(world[index], world[index + 1u]) + grid.items;
 }
 
-fn runDistance(run: Run, at: vec3f) -> Hit {
-  var hit = Hit(FAR, NONE, NONE);
+// A rival is found when it is less than the margin farther than the surface.
+fn runDistance(run: Run, at: vec3f, margin: f32) -> Hit {
+  var hit = Hit(FAR, NONE, NONE, FAR);
+  var nearest = FAR;
   var group = NONE;
   var blend = 0.0;
   var groupDistance = FAR;
@@ -291,12 +299,15 @@ fn runDistance(run: Run, at: vec3f) -> Hit {
     }
     var limit = min(min(groupDistance, hit.distance), FIELD_LIMIT);
     if (isNegative) { limit = -hit.distance; } else if (blend > 0.0) { limit = groupDistance + blend; }
-    if (!isWorthEvaluating(prim, at, limit)) { continue; }
+    if (!isWorthEvaluating(prim, at, limit + margin)) { continue; }
     let distance = shapeDistance(prim, at);
     if (isNegative) {
+      if (-distance >= hit.distance - margin) { hit.rival = -FAR; }
       if (-distance > hit.distance) { hit.distance = -distance; hit.ownNegative = prim; }
       continue;
     }
+    hit.rival = min(hit.rival, max(nearest, distance));
+    nearest = min(nearest, distance);
     if (distance < groupDistance) { groupOwn = prim; }
     if (blend > 0.0 && groupDistance < ENDLESS) {
       let h = max(blend - abs(groupDistance - distance), 0.0) / blend;
@@ -310,15 +321,17 @@ fn runDistance(run: Run, at: vec3f) -> Hit {
   return hit;
 }
 
-fn fieldIn(items: vec2u, layer: u32, at: vec3f) -> Hit {
+fn fieldWithin(items: vec2u, layer: u32, at: vec3f, margin: f32) -> Hit {
   var item = items.x;
   while (item < items.y) {
     let run = runAt(item);
-    if (world[item] == layer) { return runDistance(run, at); }
+    if (world[item] == layer) { return runDistance(run, at, margin); }
     item = runEnd(run);
   }
-  return Hit(FIELD_LIMIT, NONE, NONE);
+  return Hit(FIELD_LIMIT, NONE, NONE, FAR);
 }
+
+fn fieldIn(items: vec2u, layer: u32, at: vec3f) -> Hit { return fieldWithin(items, layer, at, 0.0); }
 
 fn nearField(layer: u32, at: vec3f) -> f32 { return fieldIn(cellItems(params.near, at), layer, at).distance; }
 fn skyField(layer: u32, at: vec3f) -> f32 { return fieldIn(cellItems(params.far, at), layer, at).distance; }
@@ -331,7 +344,7 @@ fn isClaimed(layer: u32, at: vec3f, normal: vec3f) -> bool {
   while (item < items.y) {
     let run = runAt(item);
     let isProbing = isTouched || world[item] == layer;
-    let distance = runDistance(run, select(at, probe, isProbing)).distance;
+    let distance = runDistance(run, select(at, probe, isProbing), 0.0).distance;
     if (distance < select(-CLAIM_TOUCH, -CLAIM_HALF_PROBE, isProbing)) { return true; }
     isTouched = !isProbing && distance < CLAIM_HALF_PROBE;
     if (!isTouched) { item = runEnd(run); }

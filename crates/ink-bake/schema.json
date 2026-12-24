@@ -121,10 +121,6 @@
   "shading": {
     "aoR": 0.14,
     "aoK": 1.5,
-    "tileFlag": 8192,
-    "jointFlag": 16384,
-    "emissiveFlag": 32,
-    "solidAlpha": 3,
     "edgeProbe": 0.1,
     "ledgeStep": 0.09,
     "ledgeOut": 0.07,

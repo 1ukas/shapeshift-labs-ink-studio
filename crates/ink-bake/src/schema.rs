@@ -119,10 +119,6 @@ pub mod tile_counts {
 pub mod shading {
     pub const AO_R: f32 = 0.14;
     pub const AO_K: f32 = 1.5;
-    pub const TILE_FLAG: f32 = 8192.0;
-    pub const JOINT_FLAG: f32 = 16384.0;
-    pub const EMISSIVE_FLAG: f32 = 32.0;
-    pub const SOLID_ALPHA: f32 = 3.0;
     pub const EDGE_PROBE: f32 = 0.1;
     pub const LEDGE_STEP: f32 = 0.09;
     pub const LEDGE_OUT: f32 = 0.07;

@@ -1,6 +1,14 @@
 export const SCHEMA = {
   "magic": 1229867842,
   "version": 2,
+  "splatBytes": 32,
+  "lodVoxels": [
+    0.1,
+    0.2,
+    0.4,
+    0.8,
+    1.2
+  ],
   "splatStride": 8,
   "headerStride": 20,
   "layerStride": 4,
@@ -103,6 +111,7 @@ const CLAIM_DAB_CELL: f32 = 0.7;
 const CLAIM_DAB_NORMAL_DOT: f32 = 0.9;
 const CLAIM_DAB_REACH_FACTOR: f32 = 0.75;
 const CLAIM_CLAIM_CELL: f32 = 4.0;
+const REC_ALPHA_SOLID: f32 = 3.0;
 const LARGEST_HALF: f32 = 0.65;
 const LARGEST_LEVEL_HALF: f32 = 0.3;
 const SMALLEST_HALF: f32 = 0.002;
@@ -116,10 +125,6 @@ const MAX_SCAN: u32 = 26u;
 const BISECTIONS: u32 = 10u;
 const AO_R: f32 = 0.14;
 const AO_K: f32 = 1.5;
-const TILE_FLAG: f32 = 8192.0;
-const JOINT_FLAG: f32 = 16384.0;
-const EMISSIVE_FLAG: f32 = 32.0;
-const SOLID_ALPHA: f32 = 3.0;
 const EDGE_PROBE: f32 = 0.1;
 const LEDGE_STEP: f32 = 0.09;
 const LEDGE_OUT: f32 = 0.07;

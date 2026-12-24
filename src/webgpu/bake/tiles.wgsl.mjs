@@ -1,13 +1,11 @@
 import { FACE, FLIPPED } from './scene.mjs';
 import { SCHEMA } from './schema.mjs';
+import { overEach } from './stage.mjs';
 
-const LANES = 256;
-export const GROUPS = 1024;
 export const DIVIDE_GROUPS = 4096;
 const BISECT_PHASES = 2;
 const AXIS_LANES = 2 ** (SCHEMA.tileCounts.bisections / BISECT_PHASES);
 const DIVIDE_LANES = 2 * AXIS_LANES;
-export const COUNTERS = ['faces', 'patches', 'next', 'samples', 'touching', 'mixed', 'tiles', 'overflow'];
 
 const FLOAT_STEP = 2 ** -23;
 const SCAN_STEP = Math.fround(SCHEMA.tileLayout.scanStep);
@@ -18,17 +16,7 @@ const scanLimits = Array.from({ length: SCHEMA.tileCounts.maxScan + 1 }, (_, ste
   return `${size}f`;
 }).join(', ');
 
-const counterNames = COUNTERS.map((name, i) => `const COUNT_${name.toUpperCase()}: u32 = ${i}u;`).join('\n');
 const faceKinds = Object.entries(FACE).map(([name, kind]) => `const FACE_${name}: u32 = ${kind}u;`).join('\n');
-
-// Chrome spends 0.35 ms on every indirect dispatch, so each pass runs the same lanes and they stride through its list.
-const overEach = (kernel, item, count) => /* wgsl */ `
-@compute @workgroup_size(${LANES})
-fn ${kernel}(@builtin(global_invocation_id) id: vec3u) {
-  let count = ${count};
-  for (var index = id.x; index < count; index += ${LANES * GROUPS}u) { ${item}(index); }
-}
-`;
 
 const kernels = [
   overEach('openFaces', 'openFace', 'params.sourceCount'),
@@ -42,26 +30,18 @@ const kernels = [
 ].join('');
 
 export const tilesWgsl = /* wgsl */ `
-${counterNames}
 ${faceKinds}
 const FACE_FLIPPED: u32 = ${FLIPPED}u;
-const OVERFLOW_FACES: u32 = 1u;
-const OVERFLOW_PATCHES: u32 = 2u;
-const OVERFLOW_TILES: u32 = 4u;
 
 const JOINT_NONE: u32 = 0u;
 const JOINT_CLOSED: u32 = 1u;
 const JOINT_SIDE: u32 = 2u;
 const JOINT_COURSE: u32 = 3u;
 
-const HIDDEN: u32 = 0u;
 const OPEN: u32 = 1u;
-const SHOWN: u32 = 0x80000000u;
-const EMISSIVE: u32 = 0x1000000u;
 const SKIP_STEP: u32 = 0x100u;
 const UNUSED: u32 = 0xffffffffu;
 const NO_CHANGE: u32 = 0u;
-const SPLAT_WORDS: u32 = 20u;
 const NO_EDGE: f32 = 1e9;
 const AXIS_LANES: u32 = ${AXIS_LANES}u;
 const EDGE_PROBES: u32 = 20u;
@@ -89,11 +69,9 @@ struct Tile { face: u32, a: f32, b: f32, halfU: f32, halfV: f32, tone: u32 }
 @group(0) @binding(8) var<storage, read_write> touching: array<u32>;
 @group(0) @binding(9) var<storage, read_write> mixed: array<Mixed>;
 @group(0) @binding(10) var<storage, read_write> tiles: array<Tile>;
-@group(0) @binding(11) var<storage, read_write> counters: array<atomic<u32>, ${COUNTERS.length}>;
 @group(0) @binding(12) var<storage, read> sources: array<Source>;
-@group(0) @binding(13) var<storage, read_write> splats: array<f32>;
-
-fn overflow(kind: u32) { atomicOr(&counters[COUNT_OVERFLOW], kind); }
+@group(0) @binding(13) var<storage, read_write> splats: array<array<u32, 8>>;
+@group(0) @binding(14) var<storage, read_write> owners: array<u32>;
 
 @compute @workgroup_size(1)
 fn advance() {
@@ -234,9 +212,8 @@ fn isDropped(face: u32, a: f32, b: f32, halfU: f32, halfV: f32) -> bool {
 
 fn emit(face: u32, a: f32, b: f32, halfU: f32, halfV: f32) {
   if (isDropped(face, a, b, halfU, halfV)) { return; }
-  let slot = atomicAdd(&counters[COUNT_NEXT], 1u);
-  if (slot >= params.patchCapacity) { overflow(OVERFLOW_PATCHES); return; }
-  next[slot] = Patch(face, a, b, halfU, halfV, 0u);
+  let slot = takeSlot(COUNT_NEXT, params.patchCapacity, OVERFLOW_PATCHES);
+  if (slot.isFree) { next[slot.index] = Patch(face, a, b, halfU, halfV, 0u); }
 }
 
 fn openFace(index: u32) {
@@ -245,9 +222,8 @@ fn openFace(index: u32) {
   let face = faceOf(source);
   let reach = abs(face.u * face.halfU) + abs(face.v * face.halfV);
   if (face.halfU < SMALLEST_HALF || face.halfV < SMALLEST_HALF || any(face.center + reach < params.lo) || any(face.center - reach > params.hi)) { return; }
-  let slot = atomicAdd(&counters[COUNT_FACES], 1u);
-  if (slot >= params.faceCapacity) { overflow(OVERFLOW_FACES); return; }
-  faces[slot] = face;
+  let slot = takeSlot(COUNT_FACES, params.faceCapacity, OVERFLOW_FACES);
+  if (slot.isFree) { faces[slot.index] = face; }
 }
 
 fn partsOf(face: u32, half: f32) -> u32 {
@@ -339,35 +315,13 @@ fn lookAtField(prim: u32, at: vec3f) -> Look {
   return Look(HIDDEN, hit.distance >= -ON_SURFACE && owner == prim, hit);
 }
 
-fn materialOf(id: u32) -> u32 { return params.materials + (id - 1u) * MATERIAL_STRIDE; }
-
-fn isPainted(prim: u32) -> bool {
-  let mat = prims[prim].mat;
-  return mat != 0u && world[materialOf(mat) + 1u] > 0u;
-}
-
 fn paint(face: u32, hit: Hit, at: vec3f) -> u32 {
   let layer = prims[faces[face].prim].layer;
   let normal = faces[face].normal;
   if (isClaimed(layer, at, normal)) { return HIDDEN; }
-  var source = hit.own;
-  if (hit.ownNegative != NONE && isPainted(hit.ownNegative)) { source = hit.ownNegative; }
-  let mat = cutMaterial(source, at);
-  if (mat == 0u) { return HIDDEN; }
-  let material = materialOf(mat);
-  let flags = world[material + 2u];
-  if (world[material + 1u] == 0u || (flags & MATERIAL_SKIP) != 0u) { return HIDDEN; }
-  let ramp = rampOf(layer, material, at, normal);
-  if (ramp.count == 0u) { return HIDDEN; }
-  let isEmissive = (flags & MATERIAL_EMISSIVE) != 0u;
-  var shade = faces[face].shade;
-  if (isEmissive) { shade = f(material + 7u); }
-  else if (world[material + 3u] != PAT_FLAT) { shade = shadeOf(layer, at, normal); }
-  let index = u32(clamp(floor(shade * f32(ramp.count)), 0.0, f32(ramp.count - 1u)));
-  let colour = u32(f(ramp.first + index));
-  var tone = SHOWN | select(0u, EMISSIVE, isEmissive);
-  if (colour < params.paletteCount) { tone |= world[params.palette + colour]; }
-  return tone;
+  let material = paintedBy(hit, at);
+  if (material == NONE) { return HIDDEN; }
+  return toneOf(layer, material, at, normal, faces[face].shade);
 }
 
 fn lookAt(face: u32, a: f32, b: f32) -> u32 {
@@ -404,9 +358,8 @@ fn paintSample(entry: u32) {
 fn layOne(face: u32, a: f32, b: f32, halfU: f32, halfV: f32, tone: u32) {
   let center = pointOn(face, a, b);
   if (center.x < params.lo.x || center.x >= params.hi.x || center.z < params.lo.z || center.z >= params.hi.z) { return; }
-  let slot = atomicAdd(&counters[COUNT_TILES], 1u);
-  if (slot >= params.tileCapacity) { overflow(OVERFLOW_TILES); return; }
-  tiles[slot] = Tile(face, a, b, halfU, halfV, tone);
+  let slot = takeSlot(COUNT_TILES, params.tileCapacity, OVERFLOW_TILES);
+  if (slot.isFree) { tiles[slot.index] = Tile(face, a, b, halfU, halfV, tone); }
 }
 
 fn lay(rect: Patch, tone: u32) {
@@ -583,19 +536,10 @@ fn packTile(index: u32) {
   let tile = tiles[index];
   let face = faces[tile.face];
   let center = pointOn(tile.face, tile.a, tile.b);
-  let u = face.u * (tile.halfU * tile.halfU / 3.0);
-  let v = face.v * (tile.halfV * tile.halfV / 3.0);
-  let spread = mat3x3f(
-    u * face.u.x + v * face.v.x,
-    u * face.u.y + v * face.v.y,
-    u * face.u.z + v * face.v.z);
-  let kind = TILE_FLAG + JOINT_FLAG * f32(face.joint) + select(0.0, EMISSIVE_FLAG, (tile.tone & EMISSIVE) != 0u);
-  let splat = array<f32, SPLAT_WORDS>(
-    center.x, center.y, center.z, SOLID_ALPHA,
-    spread[0].x, spread[0].y, spread[0].z, f32(tile.tone & 0xffffffu),
-    spread[1].y, spread[1].z, spread[2].z, kind,
-    0.0, 0.0, 0.0, 0.0,
-    face.normal.x, face.normal.y, face.normal.z, bitcast<f32>(prims[face.prim].owner));
-  for (var i = 0u; i < SPLAT_WORDS; i++) { splats[index * SPLAT_WORDS + i] = splat[i]; }
+  let flags = REC_FLAG_TILE | REC_FLAG_HAS_NORMAL | (face.joint << REC_JOINT_SHIFT) | emissiveFlag(tile.tone);
+  let slot = takeSlot(COUNT_SPLATS, params.splatCapacity, OVERFLOW_SPLATS);
+  if (!slot.isFree) { return; }
+  splats[slot.index] = recPack(center, mat3x3f(face.u, face.v, face.normal), vec3f(tile.halfU, tile.halfV, 0.0), tile.tone, REC_ALPHA_SOLID, flags);
+  owners[slot.index] = prims[face.prim].owner;
 }
 ${kernels}`;
