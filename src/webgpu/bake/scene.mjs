@@ -388,8 +388,7 @@ export function writeTablePlaces(words, { offsets, pathCount, paletteCount, mask
   ], 40);
 }
 
-export function prepareScene(packed) {
-  const shapes = readShapes(packed);
+export function prepareScene(shapes) {
   const { ir, prims } = shapes;
   const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
   const sampled = sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape]));

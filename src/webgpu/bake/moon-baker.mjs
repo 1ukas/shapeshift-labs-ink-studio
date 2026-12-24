@@ -23,7 +23,7 @@ export async function createMoonBaker(device) {
   const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
   const stage = await createStage(device, 'Moon bake', moonWgsl, KERNELS);
 
-  // Traces the first hit of every moon ray into a new texture. `scene` comes from prepareMoonCasters.
+  // Traces the first hit of every moon ray into a new texture. `scene` is one that the tile baker has loaded.
   async function bake(scene, frame, aimed = aimCasters(scene.casters, frame)) {
     const { width, height } = frame;
     const stride = Math.ceil(width / ROW_TEXELS) * ROW_TEXELS;
@@ -40,7 +40,7 @@ export async function createMoonBaker(device) {
     const planeBuffer = upload('plane', plane, UNIFORM);
     const depths = allocate('depths', stride * height * 4, STORAGE | COPY_SRC);
     const buffers = [
-      upload('params', params, UNIFORM), upload('shapes', scene.prims), upload('world', scene.world),
+      upload('params', params, UNIFORM), scene.buffers.prims, scene.buffers.world,
       upload('casters', aimed.words), upload('members', scene.members), depths, planeBuffer
     ];
     const groups = stage.bind(buffers);
@@ -63,7 +63,7 @@ export async function createMoonBaker(device) {
       device.queue.submit([encoder.finish()]);
       await device.queue.onSubmittedWorkDone();
     }
-    buffers.forEach(buffer => buffer.destroy());
+    buffers.filter(buffer => !Object.values(scene.buffers).includes(buffer)).forEach(buffer => buffer.destroy());
     return texture;
   }
 

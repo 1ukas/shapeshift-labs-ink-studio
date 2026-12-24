@@ -1,4 +1,4 @@
-import { boxInWorld, packShapes, readShapes } from './scene.mjs';
+import { boxInWorld } from './scene.mjs';
 import { orderedLayers } from './search-grid.mjs';
 import { SCHEMA } from './schema.mjs';
 
@@ -83,9 +83,7 @@ function meltingGroups(positives, prims) {
 }
 
 // What throws a moon shadow: the shapes of a level, each with the shapes cut out of it and the box it lies in.
-export function prepareMoonCasters(packed, regions) {
-  const shapes = readShapes(packed);
-  const { ir, prims } = shapes;
+export function prepareMoonCasters({ ir, prims }, regions) {
   const { extras, materials } = ir;
   const level = regions.reduce(joined);
   const words = [];
@@ -138,7 +136,7 @@ export function prepareMoonCasters(packed, regions) {
       else add(CASTER.MARCHED, group[0], group.map(index => reachOf(prims[index])).reduce(joined), level, { positives: group, tools });
     }
   }
-  return { ...packShapes(shapes), casters: packCasters(words), members: Uint32Array.from(members) };
+  return { casters: packCasters(words), members: Uint32Array.from(members) };
 }
 
 function packCasters(casters) {
