@@ -22,7 +22,7 @@ const HEIGHTFIELD_SLOPE = 0.7;
 const LOOSE_SLOPE = 0.5;
 const ENDLESS = 1e9;
 const NEAR_REACH = 0.1;
-const SKY_REACH = 0.43;
+const LEAST_SKY_REACH = 0.43;
 const NEAR_CELL = 0.5;
 const SKY_CELL = 1;
 
@@ -341,6 +341,9 @@ function joinWords(parts) {
 // A shape with broken numbers has no box and leaves no splats in Rust either.
 const hasPlace = ({ world }) => world[0] <= world[3];
 
+// The farthest from the surface that a sample still starts its way to it.
+const farthestStart = shapes => shapes.reduce((most, { res, bump, reach }) => Math.max(most, res * 0.7 + bump[0] + reach), LEAST_SKY_REACH);
+
 export function prepareScene(packed) {
   const ir = openIr(packed);
   const prims = readPrims(ir);
@@ -349,7 +352,8 @@ export function prepareScene(packed) {
   for (const prim of prims.slice(ir.primCount)) bound(prim, prims);
   for (const prim of prims.slice(0, ir.primCount)) bound(prim, prims);
   const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
-  const sky = buildSearchGrid(ir.layers, prims, SKY_REACH, SKY_CELL);
+  const sampled = sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape]));
+  const sky = buildSearchGrid(ir.layers, prims, farthestStart(sampled.map(shape => prims[shape])), SKY_CELL);
   const { words, offsets } = joinWords({
     floats: ir.extras,
     derived: Float32Array.from(derived),
@@ -371,7 +375,7 @@ export function prepareScene(packed) {
     prims: packPrims(prims),
     sources: faceSources(ir, prims),
     sourceWords: SOURCE_WORDS,
-    samples: sampleRows(sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape])), prims, ir.extras),
+    samples: sampleRows(sampled, prims, ir.extras),
     boxes: prims.map(prim => prim.world),
     world: words,
     offsets,
