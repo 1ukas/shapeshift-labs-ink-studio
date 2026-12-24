@@ -19,6 +19,9 @@ use sdf::{Material, Prim, Scene, INFINITE_SOLID_RADIUS};
 use shade::{shade_and_pack, BuilderNoise, Splats};
 use tiles::{is_tiled, TileBaker};
 
+// How far `near` reaches beyond the window itself.
+pub const INFLUENCE_MARGIN: f32 = 4.0;
+
 #[derive(Clone, Copy)]
 pub struct BakeWindow {
     pub mode: u32,
@@ -450,7 +453,10 @@ pub fn bake_window(
                     grids: &state.layer_grids[..active_count],
                     layers: &mut state.claims.layers,
                     current,
-                    keep: window_keep,
+                    bounds: (window_mode == 1).then(|| {
+                        let m = INFLUENCE_MARGIN;
+                        [nx0 + m, ny0 + m, nz0 + m, nx1 - m, ny1 - m, nz1 - m]
+                    }),
                 };
                 baker.bake(pi, &mut state.out);
                 continue;

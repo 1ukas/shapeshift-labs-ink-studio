@@ -12,7 +12,7 @@ import { waterGLSL } from './water-optics.mjs';
 import { environmentMediaGLSL,environmentMediaSource } from './environment-shaders.mjs';
 import { coverageSource, policyUniforms, maskUniforms, maskVaryings, maskFragment, maskVertex, ownerMaskWrite } from './contribution-shaders.mjs';
 
-import { SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, tileFrameGLSL } from '../splat-tiles.mjs';
+import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsGLSL, tileFrameGLSL } from '../splat-tiles.mjs';
 
 export const scenePaletteSize = 64;
 export const MAX_LAMPS = 64;
@@ -272,7 +272,7 @@ void projectGrid(vec2 ndc, vec3 screenCov, bool continuous, bool snap, vec2 view
   conic = vec4(vec3(C, -B, A) / det, 1.0);
 }
 ` : ''}
-${surfaceBuffer ? tileFrameGLSL + (surfaceProject ? '' : placeTileGlsl) : ''}
+${surfaceBuffer ? tileFrameGLSL + closeJointsGLSL + (surfaceProject ? '' : placeTileGlsl) : ''}
 ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMeta;\n' : ''}void main(){
   ${surfaceProject ? 'sfBounds = sfConic = sfColor = sfPlane = sfAxial = sfMeta = vec4(0.0);' : ''}
   ${sharedContours ? `
@@ -541,8 +541,9 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     vec3 outward = ${instances ? 'instId != 0 || ' : ''}splatIndex >= u_surfaceNormalCount ? toEye
       : FM * (hasCachedSurfaceNormal ? cachedSurfaceNormal.xyz : texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0).xyz);
     TileFrame tile = tileFrame(cov, outward);
+    tile.halves = closeJoints((kraw / ${SPLAT_JOINT}) & 3, tile.u, tile.v, tile.halves, length(cam.xyz));
     float facing = dot(tile.n, toEye);
-    if (u_cullBackfaces > 0.5 && facing <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+    if (tile.halves.x <= 0.0 || (u_cullBackfaces > 0.5 && facing <= 0.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
     v_surfaceWorldNormal = facing < 0.0 ? -tile.n : tile.n;
     v_swatch = swatch;
     v_selfLit = (flags & 2) != 0${pointWarp ? ' || isSelfLitInk(warpInk)' : ''} ? 1 : 0;

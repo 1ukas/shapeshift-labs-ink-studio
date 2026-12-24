@@ -4,7 +4,7 @@ use crate::claims::LayerGrid;
 use crate::grid::SpatialGrid;
 use crate::schema;
 use crate::sdf::{Prim, PrimPayload, Scene};
-use crate::shade::{pack_tile, ramp_tone, shade_of, BuilderNoise, Splats, Tone};
+use crate::shade::{open_sky, pack_tile, shade_of, tile_tone, BuilderNoise, Splats, Tone};
 use crate::{is_claimed, painted_by};
 
 const LARGEST_HALF: f32 = 0.65;
@@ -22,6 +22,15 @@ const LIKE_A_SQUARE: f32 = 0.02;
 
 type Vec3 = [f32; 3];
 
+// What a tile does with the joint beside it once the camera is far away.
+#[derive(Clone, Copy)]
+pub enum Joint {
+    None = 0,
+    Closed = 1,
+    Side = 2,
+    Course = 3,
+}
+
 #[derive(Clone, Copy)]
 pub struct Patch {
     pub c: Vec3,
@@ -30,6 +39,7 @@ pub struct Patch {
     pub n: Vec3,
     pub hu: f32,
     pub hv: f32,
+    pub joint: Joint,
 }
 
 impl Patch {
@@ -69,10 +79,11 @@ impl Patch {
         [self.part(axis, -half, at), self.part(axis, at, half)]
     }
 
-    fn is_outside(&self, [x0, z0, x1, z1]: [f32; 4]) -> bool {
-        let reach = |i: usize| (self.u[i] * self.hu).abs() + (self.v[i] * self.hv).abs();
-        let (rx, rz) = (reach(0), reach(2));
-        self.c[0] + rx < x0 || self.c[0] - rx >= x1 || self.c[2] + rz < z0 || self.c[2] - rz >= z1
+    fn is_outside(&self, bounds: [f32; 6]) -> bool {
+        (0..3).any(|i| {
+            let reach = (self.u[i] * self.hu).abs() + (self.v[i] * self.hv).abs();
+            self.c[i] + reach < bounds[i] || self.c[i] - reach > bounds[i + 3]
+        })
     }
 }
 
@@ -102,30 +113,39 @@ fn faces_of(scene: &Scene, p: &Prim, faces: &mut Vec<Patch>) {
     let dir = |v: Vec3| p.axes.map_or(v, |ax| ax.to_world_dir(v[0], v[1], v[2]));
     let placed = |c: Vec3, u: Vec3, v: Vec3, n: Vec3, hu: f32, hv: f32| {
         let d = dir(c);
-        Patch { c: std::array::from_fn(|i| p.bc[i] + d[i]), u: dir(u), v: dir(v), n: dir(n), hu, hv }
+        Patch { c: std::array::from_fn(|i| p.bc[i] + d[i]), u: dir(u), v: dir(v), n: dir(n), hu, hv, joint: Joint::None }
     };
     match p.payload {
         PrimPayload::Box { hx, hy, hz, rd } => {
             let half = [hx, hy, hz];
+            let is_stone = (p.flags & schema::FLAG_STONE) != 0;
+            let side_joint = if is_stone { Joint::Side } else { Joint::None };
+            let joint_of = |axis: usize, side: f32| match axis {
+                2 if is_stone => Joint::Closed,
+                0 if (p.flags & if side > 0.0 { schema::FLAG_PIER_HIGH } else { schema::FLAG_PIER_LOW }) != 0 => Joint::Course,
+                _ => side_joint,
+            };
             let unit = |axis: usize, k: f32| -> Vec3 { std::array::from_fn(|i| if i == axis { k } else { 0.0 }) };
             for a in 0..3 {
                 let (b, c) = ((a + 1) % 3, (a + 2) % 3);
                 for side in [-1.0f32, 1.0] {
-                    faces.push(placed(unit(a, side * half[a]), unit(b, 1.0), unit(c, 1.0), unit(a, side), half[b] - rd, half[c] - rd));
+                    let face = placed(unit(a, side * half[a]), unit(b, 1.0), unit(c, 1.0), unit(a, side), half[b] - rd, half[c] - rd);
+                    faces.push(Patch { joint: joint_of(a, side), ..face });
                 }
                 if rd == 0.0 {
                     continue;
                 }
                 for (sb, sc) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
                     let across = |kb: f32, kc: f32| -> Vec3 { std::array::from_fn(|i| if i == b { kb } else if i == c { kc } else { 0.0 }) };
-                    faces.push(placed(
+                    let chamfer = placed(
                         across(sb * (half[b] - rd * 0.5), sc * (half[c] - rd * 0.5)),
                         unit(a, 1.0),
                         across(-sb * FRAC_1_SQRT_2, sc * FRAC_1_SQRT_2),
                         across(sb * FRAC_1_SQRT_2, sc * FRAC_1_SQRT_2),
                         half[a] - rd * 0.5,
                         rd * FRAC_1_SQRT_2,
-                    ));
+                    );
+                    faces.push(Patch { joint: side_joint, ..chamfer });
                 }
             }
         }
@@ -206,6 +226,7 @@ fn tube_faces(scene: &Scene, segment: usize, faces: &mut Vec<Patch>) {
             n,
             hu: along,
             hv: across,
+            joint: Joint::None,
         }
     };
     let (r0, widening) = (t.r0[segment], t.rdiff[segment]);
@@ -283,7 +304,7 @@ pub struct TileBaker<'a> {
     pub grids: &'a [SpatialGrid],
     pub layers: &'a mut LayerGrid,
     pub current: usize,
-    pub keep: Option<[f32; 4]>,
+    pub bounds: Option<[f32; 6]>,
 }
 
 impl TileBaker<'_> {
@@ -298,17 +319,18 @@ impl TileBaker<'_> {
     }
 
     fn bake_face(&mut self, index: usize, smallest: f32, face: Patch, out: &mut Splats) {
-        let shade = shade_of(self.scene, self.noise, face.c, face.n, 1.0);
+        let sky = open_sky(self.scene, &self.grids[self.current], self.noise, face.c, face.n);
+        let shade = shade_of(self.scene, self.noise, face.c, face.n, sky);
         let largest = if face.n[1] > 0.9 { LARGEST_LEVEL_HALF } else { LARGEST_HALF };
         let mut open = vec![face];
         while let Some(patch) = open.pop() {
-            if patch.hu < SMALLEST_HALF || patch.hv < SMALLEST_HALF || self.keep.is_some_and(|keep| patch.is_outside(keep)) {
+            if patch.hu < SMALLEST_HALF || patch.hv < SMALLEST_HALF || self.bounds.is_some_and(|bounds| patch.is_outside(bounds)) {
                 continue;
             }
-            if patch.half(patch.longer_axis()) > largest {
-                let axis = patch.longer_axis();
-                let half = patch.half(axis);
-                let count = (half / largest - 1e-3).ceil();
+            let axis = patch.longer_axis();
+            let half = patch.half(axis);
+            let count = (half / largest - 1e-3).ceil();
+            if count > 1.0 {
                 let step = 2.0 * half / count;
                 open.extend((0..count as usize).map(|i| patch.part(axis, i as f32 * step - half, (i + 1) as f32 * step - half)));
                 continue;
@@ -348,8 +370,8 @@ impl TileBaker<'_> {
             }
             return;
         }
-        let [x, _, z] = patch.c;
-        if self.keep.is_none_or(|[x0, z0, x1, z1]| x >= x0 && x < x1 && z >= z0 && z < z1) {
+        let is_inside = |[x0, _, z0, x1, _, z1]: [f32; 6]| patch.c[0] >= x0 && patch.c[0] < x1 && patch.c[2] >= z0 && patch.c[2] < z1;
+        if self.bounds.is_none_or(is_inside) {
             pack_tile(tone, &patch, self.scene.prims[index].owner_id, out);
         }
     }
@@ -375,7 +397,7 @@ impl TileBaker<'_> {
             return Sight::Hidden(0.0);
         }
         painted_by(self.scene, self.noise, &hit, at)
-            .and_then(|(_, mat)| ramp_tone(self.scene, mat, at, shade))
+            .and_then(|(_, mat)| tile_tone(self.scene, &self.grids[self.current], self.noise, mat, at, patch.n, shade))
             .map_or(Sight::Hidden(0.0), Sight::Shown)
     }
 

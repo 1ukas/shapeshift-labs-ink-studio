@@ -2,7 +2,7 @@ import { captureTransparency } from './selective-transparency.mjs';
 import { pixelAreaShader } from './gaussian-pixel-area.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
-import { SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, tileFrameWGSL } from '../splat-tiles.mjs';
+import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsWGSL, tileFrameWGSL } from '../splat-tiles.mjs';
 
 export const sortTile = 256;
 export const opaqueDepthTile = 4;
@@ -326,7 +326,7 @@ fn loadPoint(index: u32) -> Point {
 
 export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false,
   cullOpaque = false, surface = false) =>
-  camera(ray, local, contours, art, surface) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + (surface || adapter?.surface ? surfaceNormalWgsl : '') + (surface ? surfaceIdWgsl + tileFrameWGSL : '') + /* wgsl */ `
+  camera(ray, local, contours, art, surface) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + (surface || adapter?.surface ? surfaceNormalWgsl : '') + (surface ? surfaceIdWgsl + tileFrameWGSL + closeJointsWGSL : '') + /* wgsl */ `
 struct Point {
   position: vec4f,
   covariance0: vec4f,
@@ -364,9 +364,10 @@ fn projectTile(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let focal = camera.viewport.z;
   let viewport = camera.viewport.xy;
   let turn = mat3x3f(camera.view[0].xyz, camera.view[1].xyz, camera.view[2].xyz);
-  let tile = tileFrame(covarianceOf(point), -(xyz * turn));
+  var tile = tileFrame(covarianceOf(point), -(xyz * turn));
+  tile.halves = closeJoints((u32(point.covariance1.w) / ${SPLAT_JOINT}u) & 3u, tile.u, tile.v, tile.halves, length(xyz));
   let reach = length(tile.halves);
-  if (point.position.w * opacity < ${gaussianOpacityCutoff} || depth + reach < camera.clip.x || depth - reach > camera.clip.y ||
+  if (reach <= 0.0 || point.position.w * opacity < ${gaussianOpacityCutoff} || depth + reach < camera.clip.x || depth - reach > camera.clip.y ||
       any(abs(xyz.xy) * focal - depth * viewport > reach * sqrt(focal * focal + viewport * viewport))) { return ellipse; }
   let along = turn * tile.u * tile.halves.x;
   return Ellipse(xyz.xy, vec2f(depth, tile.halves.y), along.xy, bitcast<u32>(along.z), point.position.w,

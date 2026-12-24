@@ -31,7 +31,8 @@ const BAKE_SCHEMA = Object.freeze({
     WALL: 3,
     MEADOW: 4,
     SAND: 5,
-    CRACKED: 6
+    CRACKED: 6,
+    AGED: 7
   }),
   primFlags: Object.freeze({
     NEG: 1,
@@ -41,7 +42,10 @@ const BAKE_SCHEMA = Object.freeze({
     HAS_BUMP: 16,
     NO_SHADOW_CAST: 32,
     HAS_MAX_THICKNESS: 64,
-    TILE: 128
+    TILE: 128,
+    STONE: 256,
+    PIER_LOW: 512,
+    PIER_HIGH: 1024
   }),
   surfaceClaims: Object.freeze({
     touch: 0.005,

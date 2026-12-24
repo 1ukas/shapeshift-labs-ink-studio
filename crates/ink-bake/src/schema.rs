@@ -31,6 +31,7 @@ pub const PAT_WALL: u32 = 3;
 pub const PAT_MEADOW: u32 = 4;
 pub const PAT_SAND: u32 = 5;
 pub const PAT_CRACKED: u32 = 6;
+pub const PAT_AGED: u32 = 7;
 
 pub const FLAG_NEG: u32 = 1;
 pub const FLAG_WHOLE: u32 = 2;
@@ -40,6 +41,9 @@ pub const FLAG_HAS_BUMP: u32 = 16;
 pub const FLAG_NO_SHADOW_CAST: u32 = 32;
 pub const FLAG_HAS_MAX_THICKNESS: u32 = 64;
 pub const FLAG_TILE: u32 = 128;
+pub const FLAG_STONE: u32 = 256;
+pub const FLAG_PIER_LOW: u32 = 512;
+pub const FLAG_PIER_HIGH: u32 = 1024;
 
 pub const CLAIM_TOUCH: f32 = 0.005;
 pub const CLAIM_PROBE: f32 = 0.04;
