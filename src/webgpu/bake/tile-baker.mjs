@@ -4,7 +4,6 @@ import { fieldWgsl } from './field.wgsl.mjs';
 import { createLevelTiles, levelMemory } from './level-tiles.mjs';
 import { ROW_WORDS } from './sample-rows.mjs';
 import { BATCH, HASH_SLOTS, samplesWgsl } from './samples.wgsl.mjs';
-import { prepareScene } from './scene.mjs';
 import { SCHEMA, schemaWgsl } from './schema.mjs';
 import { shadeWgsl } from './shade.wgsl.mjs';
 import { createStage, layOut, mapValues } from './stage.mjs';
@@ -14,7 +13,7 @@ const ROUNDS_PER_SUBMIT = 32;
 const MOST_SUBMITS = 16;
 const PARAM_BYTES = 256;
 const HALO = 1;
-const SAMPLES_PER_PART = 3 << 20;
+const SAMPLES_PER_DAB = 0.85;
 
 const TILE_KERNELS = {
   advance: [0, 11],
@@ -148,15 +147,16 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     return buffer;
   }
 
-  function load(packed) {
-    const scene = prepareScene(packed);
+  // Takes what `prepareScene` made of a level. `opacities` lists an opacity from 0 to 255 for every owner.
+  function load(scene, { opacities = null } = {}) {
+    const fade = opacities && upload('owner opacities', opacities);
     const buffers = [upload('shapes', scene.prims), upload('world', scene.world), upload('face sources', scene.sources)];
     const [prims, world, sources] = buffers;
     const { faces, patches, next, samples, sights, touching, mixed } = forTiles;
     const tileGroups = [[patches, next], [next, patches]].map(lists => tileStage.bind(
       [params, prims, world, faces, ...lists, samples, sights, touching, mixed, tiles, counters, sources, splats, owners]
     ));
-    return { ...scene, buffers: { prims, world }, tileGroups, dispose: () => buffers.forEach(buffer => buffer.destroy()) };
+    return { ...scene, buffers: { prims, world }, opacities: fade, tileGroups, dispose: () => [...buffers, fade].forEach(buffer => buffer?.destroy()) };
   }
 
   async function submit(label, timestampWrites, encodePass, encodeBefore, encodeAfter) {
@@ -250,25 +250,23 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
   // Bakes everything inside bounds and hands it out by the tiles of `grid`: runs of splats per tile and level, and bounds per page.
   async function bakeTiles(scene, bounds, grid, { timestampWrites } = {}) {
     const { count } = await bake(scene, bounds, { timestampWrites });
-    return { splats, owners, ...await levelTiles.arrange(grid, count, { timestampWrites }) };
+    return { splats, owners, ...await levelTiles.arrange(grid, count, { opacities: scene.opacities, timestampWrites }) };
   }
 
-  // Bakes a whole level in as few parts as fit into the buffers. `take` has to copy each part before its promise resolves.
-  async function bakeLevel(scene, grid, take) {
-    const parts = [wholeGrid(grid)];
-    const level = boundsOf(grid, parts[0]);
+  // Bakes a level, or a box of its tiles, in as few parts as fit into the buffers. `take` has to copy each part before its promise resolves.
+  async function bakeLevel(scene, grid, take, box = wholeGrid(grid)) {
+    const parts = [box];
+    const level = boundsOf(grid, wholeGrid(grid));
     while (parts.length) {
       const part = parts.pop();
       const bounds = boundsOf(grid, part);
       const halves = halve(part);
-      if (halves && samplesWithin(scene, bounds, level) > SAMPLES_PER_PART) {
+      if (halves && samplesWithin(scene, bounds, level) > capacity.dabs * SAMPLES_PER_DAB) {
         parts.push(...halves);
         continue;
       }
       try {
-        const baked = await bakeTiles(scene, bounds, grid);
-        await take(baked);
-        baked.bounds?.destroy();
+        await take(await bakeTiles(scene, bounds, grid));
       } catch (error) {
         if (!(error instanceof NoRoomError) || !halves) throw error;
         parts.push(...halves);

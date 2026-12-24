@@ -516,6 +516,22 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     return data.byteLength;
   }
 
+  function openRange(handle, offsetSplats, countSplats) {
+    assertOpen();
+    const slot = chunks.get(handle);
+    if (!slot || slot.packed || slot.cloth || slot.instances || offsetSplats < 0 || countSplats < 1 || offsetSplats + countSplats > slot.capacity)
+      throw new TypeError('Supply a valid chunk range to write');
+    invalidateProjection(handle);
+    slot.bounds?.destroy();
+    slot.bounds = null;
+    return [slot.buffer, slot.offset + chunkBytes(offsetSplats)];
+  }
+  function writeChunkRange(encoder, handle, offsetSplats, countSplats, src, srcOffset) {
+    encoder.copyBufferToBuffer(src, srcOffset, ...openRange(handle, offsetSplats, countSplats), countSplats * splatBytes);
+  }
+  function clearChunkRange(encoder, handle, offsetSplats, countSplats) {
+    encoder.clearBuffer(...openRange(handle, offsetSplats, countSplats), countSplats * splatBytes);
+  }
   function copyChunkRange(encoder, handle, offsetSplats, countSplats, dst, dstOffset = 0) {
     assertOpen();
     const slot = chunks.get(handle);
@@ -1337,7 +1353,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     query?.destroy();
     resolved?.destroy();
   }
-  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, updateChunkRange, copyChunkRange, selectPages, createInstancedChunk,
+  return Object.freeze({ setWorld, render, uploadChunk, uploadPackedChunk, updateChunk, updateChunkRange, writeChunkRange, clearChunkRange, copyChunkRange, selectPages, createInstancedChunk,
     updateInstances, uploadClothChunk, updateClothChunk,
     ...(arena && { chunkArenaStats:arena.stats }),
     createFootprintAtlas, renderChunks, dispose, format, maxSplats, timestamps: timed, chunkVisibility: !pointAdapter,

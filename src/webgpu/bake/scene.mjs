@@ -383,7 +383,7 @@ export function prepareScene(packed) {
     pathCount: ir.settings[1],
     paletteCount: ir.settings[0],
     maskCount: ir.maskPolys.length / SCHEMA.maskPolyStride,
-    light: ir.light,
+    light: ir.light.slice(),
     hasSun: ir.settings[11] === 1
   };
 }
