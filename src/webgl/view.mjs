@@ -450,16 +450,18 @@ function radixOrder({ depth, visible, keys, byLow, lowKeys, order, counts, insta
   return kept;
 }
 
+const GROWTH = 1.25;
+
 function grown(buffers, name, Type, size) {
   const cur = buffers[name];
-  if (!cur || cur.length < size) buffers[name] = new Type(Math.max(size, cur ? cur.length * 2 : 1024));
+  if (!cur || cur.length < size) buffers[name] = new Type(Math.max(size, cur ? Math.ceil(cur.length * GROWTH) : 1024));
   return buffers[name];
 }
 
 function grownCopy(buffers, name, Type, size) {
   const cur = buffers[name];
   if (!cur || cur.length < size) {
-    const next = new Type(Math.max(size, cur ? cur.length * 2 : 1024));
+    const next = new Type(Math.max(size, cur ? Math.ceil(cur.length * GROWTH) : 1024));
     if (cur) next.set(cur);
     buffers[name] = next;
   }
