@@ -1,3 +1,4 @@
+use crate::first_hit::local_box_to_world_aabb;
 use crate::schema;
 use crate::shade::BuilderNoise;
 
@@ -17,6 +18,24 @@ pub fn hypot3(a: f32, b: f32, c: f32) -> f32 {
 }
 
 pub const INFINITE_SOLID_RADIUS: f32 = 1e8;
+
+const LATHE_DISTANCE_SCALE: f32 = 0.8;
+const COORDINATE_ROUNDING: f32 = 16.0 * f32::EPSILON;
+
+#[inline]
+pub fn box_distance_squared(b: &[f32; 6], x: f32, y: f32, z: f32) -> f32 {
+    let dx = (b[0] - x).max(x - b[3]).max(0.0);
+    let dy = (b[1] - y).max(y - b[4]).max(0.0);
+    let dz = (b[2] - z).max(z - b[5]).max(0.0);
+    dx * dx + dy * dy + dz * dz
+}
+
+#[derive(Clone, Copy)]
+pub struct Bound {
+    pub aabb: [f32; 6],
+    pub slope: f32,
+    pub sag: f32,
+}
 
 #[derive(Clone, Copy)]
 pub struct Axes {
@@ -81,6 +100,7 @@ pub struct Prim {
     pub reach: f32,
     pub aabb: [f32; 6],
     pub has_aabb: bool,
+    pub bound: Option<Bound>,
     pub extra_off: usize,
     pub extra_len: usize,
     pub axes: Option<Axes>,
@@ -184,6 +204,18 @@ pub enum PrimPayload {
         mask: bool,
         r: f32,
     },
+}
+
+impl Prim {
+    #[inline]
+    pub fn exceeds(&self, x: f32, y: f32, z: f32, limit: f32) -> bool {
+        let Some(bound) = &self.bound else {
+            return false;
+        };
+        let rounding = COORDINATE_ROUNDING * (x.abs() + y.abs() + z.abs());
+        let reach = (limit.max(0.0) + bound.sag) / bound.slope + rounding;
+        box_distance_squared(&bound.aabb, x, y, z) > reach * reach
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -929,6 +961,8 @@ impl Scene {
             }
         }
 
+        let bound = self.lower_bound(&payload, bc, axes, bump_amp);
+
         Prim {
             opcode,
             flags,
@@ -946,11 +980,56 @@ impl Scene {
             reach,
             aabb,
             has_aabb,
+            bound,
             extra_off: e_off,
             extra_len: e_len,
             axes,
             payload,
         }
+    }
+
+    fn lower_bound(&self, payload: &PrimPayload, bc: [f32; 3], axes: Option<Axes>, bump_amp: f32) -> Option<Bound> {
+        let placed = |local: [f32; 6], slope: f32| Bound {
+            aabb: local_box_to_world_aabb(bc, axes, local),
+            slope,
+            sag: bump_amp,
+        };
+        let centered = |x: f32, y: f32, z: f32, slope: f32| placed([-x, -y, -z, x, y, z], slope);
+        match *payload {
+            PrimPayload::Box { hx, hy, hz, .. } => Some(centered(hx, hy, hz, 1.0)),
+            PrimPayload::Ball { rx, ry, rz, .. } => Some(centered(rx, ry, rz, rx.min(ry).min(rz) / rx.max(ry).max(rz))),
+            PrimPayload::Lathe { h, radii_off, radii_len } => {
+                let r = self.extra_floats[radii_off..radii_off + radii_len].iter().fold(0.0f32, |a, &b| a.max(b));
+                Some(centered(r, h * 0.5, r, LATHE_DISTANCE_SCALE))
+            }
+            PrimPayload::Torus { major, minor } => Some(centered(major + minor, minor, major + minor, 1.0)),
+            PrimPayload::Extrude { depth, lo, hi, edges_len, .. } if edges_len > 0 => {
+                Some(placed([lo[0], lo[1], -depth * 0.5, hi[0], hi[1], depth * 0.5], 1.0))
+            }
+            PrimPayload::Tube { segs_off, segs_len, .. } if segs_len > 0 => Some(Bound {
+                aabb: self.tube_box(segs_off, segs_len),
+                slope: 1.0,
+                sag: bump_amp,
+            }),
+            PrimPayload::Cut { base_idx, .. } => {
+                let base = self.cut_children[base_idx].bound?;
+                Some(Bound { sag: base.sag + bump_amp, ..base })
+            }
+            _ => None,
+        }
+    }
+
+    fn tube_box(&self, segs_off: usize, segs_len: usize) -> [f32; 6] {
+        let t = &self.tube_segs;
+        let mut b = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for s in segs_off..segs_off + segs_len {
+            let r = t.r0[s].max(t.r0[s] + t.rdiff[s]);
+            for (i, (a, d)) in [(t.ax[s], t.bx[s]), (t.ay[s], t.by[s]), (t.az[s], t.bz[s])].into_iter().enumerate() {
+                b[i] = b[i].min(a.min(a + d) - r);
+                b[i + 3] = b[i + 3].max(a.max(a + d) + r);
+            }
+        }
+        b
     }
 
     #[inline]
@@ -1261,7 +1340,7 @@ impl Scene {
                     None => (dx, dy, dz),
                 };
                 let tc = (ly / h + 0.5).clamp(0.0, 1.0);
-                let dr = (hypot2(lx, lz) - self.eval_lathe_radius(radii_off, radii_len, tc)) * 0.8;
+                let dr = (hypot2(lx, lz) - self.eval_lathe_radius(radii_off, radii_len, tc)) * LATHE_DISTANCE_SCALE;
                 let ady = ly.abs() - h * 0.5;
                 let mx = dr.max(0.0);
                 let my = ady.max(0.0);
@@ -1357,7 +1436,11 @@ impl Scene {
                 let a = self.eval_prim(&self.cut_children[base_idx], noise, x, y, z);
                 let mut fb = 1e9f32;
                 for ti in tools_start..tools_start + tools_len {
-                    let td = self.eval_prim(&self.cut_children[ti], noise, x, y, z);
+                    let tool = &self.cut_children[ti];
+                    if tool.exceeds(x, y, z, r.max(-a)) {
+                        continue;
+                    }
+                    let td = self.eval_prim(tool, noise, x, y, z);
                     if td < fb {
                         fb = td;
                     }
@@ -1522,6 +1605,9 @@ impl Scene {
             let mut mat = p.mat_id;
             for ti in tools_start..tools_start + tools_len {
                 let tool = &self.cut_children[ti];
+                if tool.exceeds(x, y, z, -best) {
+                    continue;
+                }
                 let depth = -self.eval_prim(tool, noise, x, y, z);
                 if depth > best + 1e-7 {
                     best = depth;
@@ -1932,14 +2018,10 @@ impl Scene {
                 if mask {
                     let base_margin = res + base.reach;
                     self.sample_prim(base, noise, res, window, &mut |x, y, z| {
-                        let mut neg_tool = -1e9f32;
-                        for ti in tools_start..tools_start + tools_len {
-                            let td = -self.eval_prim(&self.cut_children[ti], noise, x, y, z);
-                            if td > neg_tool {
-                                neg_tool = td;
-                            }
-                        }
-                        if neg_tool <= base_margin {
+                        let buried = self.cut_children[tools_start..tools_start + tools_len].iter().any(|tool| {
+                            !tool.exceeds(x, y, z, -base_margin) && -self.eval_prim(tool, noise, x, y, z) > base_margin
+                        });
+                        if !buried {
                             visit(x, y, z);
                         }
                     });
@@ -1947,7 +2029,7 @@ impl Scene {
                         let tool = &self.cut_children[ti];
                         let tool_margin = res + tool.reach;
                         self.sample_prim(tool, noise, res, window, &mut |x, y, z| {
-                            if self.eval_prim(base, noise, x, y, z) <= tool_margin {
+                            if !base.exceeds(x, y, z, tool_margin) && self.eval_prim(base, noise, x, y, z) <= tool_margin {
                                 visit(x, y, z);
                             }
                         });

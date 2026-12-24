@@ -201,7 +201,7 @@ fn prim_world_box(scene: &Scene, p: &Prim, reg: [f32; 6]) -> Option<[f32; 6]> {
     if boxes_overlap(b, reg) { Some(b) } else { None }
 }
 
-fn local_box_to_world_aabb(bc: [f32; 3], axes: Option<Axes>, local: [f32; 6]) -> [f32; 6] {
+pub fn local_box_to_world_aabb(bc: [f32; 3], axes: Option<Axes>, local: [f32; 6]) -> [f32; 6] {
     let Some(ax) = axes else {
         return [
             bc[0] + local[0], bc[1] + local[1], bc[2] + local[2],
@@ -383,6 +383,9 @@ fn intersect_ellipsoid(
 fn neg_distance(scene: &Scene, noise: &BuilderNoise, negs: &[usize], x: f32, y: f32, z: f32, mut d: f32) -> f32 {
     for &ni in negs {
         let np = unsafe { scene.prims.get_unchecked(ni) };
+        if np.exceeds(x, y, z, -d) {
+            continue;
+        }
         let nd = -scene.eval_prim(np, noise, x, y, z);
         if nd > d {
             d = nd;
@@ -412,7 +415,7 @@ fn is_cut_out(scene: &Scene, noise: &BuilderNoise, negs: &[usize], x: f32, y: f3
                 continue;
             }
         }
-        if -scene.eval_prim(np, noise, x, y, z) > HIT_EPS {
+        if !np.exceeds(x, y, z, -HIT_EPS) && -scene.eval_prim(np, noise, x, y, z) > HIT_EPS {
             return true;
         }
     }
@@ -520,6 +523,9 @@ fn march_group(
         let mut gd = 1e9f32;
         for &pi in pos {
             let p = unsafe { scene.prims.get_unchecked(pi) };
+            if p.exceeds(x, y, z, gd + k) {
+                continue;
+            }
             let pd = scene.eval_prim(p, noise, x, y, z);
             if pd.is_nan() {
                 continue;

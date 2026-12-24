@@ -1,4 +1,4 @@
-use crate::sdf::{Prim, Scene, INFINITE_SOLID_RADIUS};
+use crate::sdf::{box_distance_squared, Prim, Scene, INFINITE_SOLID_RADIUS};
 use crate::shade::BuilderNoise;
 
 pub const MARG: f32 = 1.0;
@@ -15,6 +15,80 @@ pub struct FieldHit {
     pub isolated: bool,
 }
 
+type CellRange = [(usize, usize); 3];
+
+pub struct Cells {
+    offsets: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Cells {
+    const fn new() -> Self {
+        Self { offsets: Vec::new(), items: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.offsets.clear();
+        self.items.clear();
+    }
+
+    fn fill(
+        &mut self,
+        dims: [i32; 3],
+        cursor: &mut Vec<u32>,
+        indices: &[usize],
+        range_of: impl Fn(usize) -> Option<CellRange>,
+    ) {
+        let [dim_x, dim_y, dim_z] = dims.map(|d| d as usize);
+        let cell_count = dim_x * dim_y * dim_z;
+        let for_each_cell = |range: CellRange, visit: &mut dyn FnMut(usize)| {
+            let [(ax, bx), (ay, by), (az, bz)] = range;
+            for ix in ax..=bx {
+                for iy in ay..=by {
+                    let row = (ix * dim_y + iy) * dim_z;
+                    for iz in az..=bz {
+                        visit(row + iz);
+                    }
+                }
+            }
+        };
+
+        self.offsets.clear();
+        self.offsets.resize(cell_count + 1, 0);
+        for &i in indices {
+            if let Some(range) = range_of(i) {
+                for_each_cell(range, &mut |c| self.offsets[c + 1] += 1);
+            }
+        }
+        for c in 0..cell_count {
+            self.offsets[c + 1] += self.offsets[c];
+        }
+        self.items.resize(self.offsets[cell_count] as usize, 0);
+        cursor.clear();
+        cursor.extend_from_slice(&self.offsets[..cell_count]);
+        for &i in indices {
+            if let Some(range) = range_of(i) {
+                for_each_cell(range, &mut |c| {
+                    self.items[cursor[c] as usize] = i as u32;
+                    cursor[c] += 1;
+                });
+            }
+        }
+    }
+
+    #[inline]
+    fn at(&self, cell: usize) -> &[u32] {
+        if self.offsets.is_empty() {
+            return &[];
+        }
+        unsafe {
+            let start = *self.offsets.get_unchecked(cell) as usize;
+            let end = *self.offsets.get_unchecked(cell + 1) as usize;
+            self.items.get_unchecked(start..end)
+        }
+    }
+}
+
 pub struct SpatialGrid {
     pub pos_indices: Vec<usize>,
     pub neg_indices: Vec<usize>,
@@ -29,10 +103,9 @@ pub struct SpatialGrid {
     pub gdim_z: i32,
     pub gdim_yz: i32,
     pub inv_cs: f32,
-    pub pos_offsets: Vec<u32>,
-    pub pos_cells: Vec<u32>,
-    pub neg_offsets: Vec<u32>,
-    pub neg_cells: Vec<u32>,
+    pub pos_cells: Cells,
+    pub near_cells: Cells,
+    pub neg_cells: Cells,
     pub lo: [f32; 3],
     pub hi: [f32; 3],
     pub everywhere: bool,
@@ -56,10 +129,9 @@ impl SpatialGrid {
             gdim_z: 1,
             gdim_yz: 1,
             inv_cs: 1.0 / 1.25,
-            pos_offsets: Vec::new(),
-            pos_cells: Vec::new(),
-            neg_offsets: Vec::new(),
-            neg_cells: Vec::new(),
+            pos_cells: Cells::new(),
+            near_cells: Cells::new(),
+            neg_cells: Cells::new(),
             lo: [f32::INFINITY; 3],
             hi: [f32::NEG_INFINITY; 3],
             everywhere: false,
@@ -88,9 +160,8 @@ impl SpatialGrid {
         self.hi = [f32::NEG_INFINITY; 3];
 
         if !self.has_positive {
-            self.pos_offsets.clear();
             self.pos_cells.clear();
-            self.neg_offsets.clear();
+            self.near_cells.clear();
             self.neg_cells.clear();
             return;
         }
@@ -172,7 +243,6 @@ impl SpatialGrid {
         let gdim_y = ((hi_y - lo_y) * inv_cs).ceil().max(1.0) as i32;
         let gdim_z = ((hi_z - lo_z) * inv_cs).ceil().max(1.0) as i32;
         let gdim_yz = gdim_y * gdim_z;
-        let cell_count = (gdim_x as usize) * (gdim_yz as usize);
 
         self.gmin_x = lo_x;
         self.gmin_y = lo_y;
@@ -183,192 +253,51 @@ impl SpatialGrid {
         self.gdim_yz = gdim_yz;
         self.inv_cs = inv_cs;
 
-        let offsets_len = cell_count + 1;
-        if self.pos_offsets.len() < offsets_len {
-            self.pos_offsets.resize(offsets_len, 0);
-        }
-        self.pos_offsets[..offsets_len].fill(0);
-
-        let yz = gdim_yz as usize;
-        let gz_len = gdim_z as usize;
-        let max_x = gdim_x - 1;
-        let max_y = gdim_y - 1;
-        let max_z = gdim_z - 1;
-
-        for &pi in &self.pos_indices {
+        let dims = [gdim_x, gdim_y, gdim_z];
+        let origin = [lo_x, lo_y, lo_z];
+        let cell_of = |v: f32, axis: usize| ((v - origin[axis]) * inv_cs).floor() as i32;
+        let clamped = |b: [f32; 6], pad: f32| -> CellRange {
+            std::array::from_fn(|axis| {
+                let last = dims[axis] - 1;
+                let first = cell_of(b[axis] - pad, axis).clamp(0, last);
+                let end = cell_of(b[axis + 3] + pad, axis).clamp(0, last);
+                (first as usize, end as usize)
+            })
+        };
+        let everywhere = dims.map(|d| (0, d as usize - 1));
+        let separate_always = self.separate_always;
+        let positive_range = |pi: usize, tight: bool| {
             let p = &scene.prims[pi];
-            let inf = p.br > INFINITE_SOLID_RADIUS;
-            if inf && self.separate_always {
-                continue;
+            if p.br > INFINITE_SOLID_RADIUS {
+                return (!separate_always).then_some(everywhere);
             }
-            let (ax, bx, ay, by, az, bz) = if inf {
-                (0usize, max_x as usize, 0usize, max_y as usize, 0usize, max_z as usize)
-            } else {
-                let e = p.k + MARG;
-                let (x0, y0, z0, x1, y1, z1) = prim_box(p);
-                let ax = (((x0 - e - lo_x) * inv_cs).floor() as i32).clamp(0, max_x) as usize;
-                let ay = (((y0 - e - lo_y) * inv_cs).floor() as i32).clamp(0, max_y) as usize;
-                let az = (((z0 - e - lo_z) * inv_cs).floor() as i32).clamp(0, max_z) as usize;
-                let bx = (((x1 + e - lo_x) * inv_cs).floor() as i32).clamp(0, max_x) as usize;
-                let by = (((y1 + e - lo_y) * inv_cs).floor() as i32).clamp(0, max_y) as usize;
-                let bz = (((z1 + e - lo_z) * inv_cs).floor() as i32).clamp(0, max_z) as usize;
-                (ax, bx, ay, by, az, bz)
-            };
-            for ix in ax..=bx {
-                let ix_off = ix * yz;
-                for iy in ay..=by {
-                    let ixy_off = ix_off + iy * gz_len;
-                    for iz in az..=bz {
-                        self.pos_offsets[ixy_off + iz + 1] += 1;
-                    }
-                }
-            }
-        }
+            let b = if tight { near_box(p) } else { prim_box(p) };
+            Some(clamped(b, p.k + MARG))
+        };
+        self.pos_cells.fill(dims, &mut self.cursor, &self.pos_indices, |pi| positive_range(pi, false));
+        self.near_cells.fill(dims, &mut self.cursor, &self.pos_indices, |pi| positive_range(pi, true));
 
-        for c in 0..cell_count {
-            self.pos_offsets[c + 1] += self.pos_offsets[c];
-        }
-        let total_pos = self.pos_offsets[cell_count] as usize;
-        if self.pos_cells.len() < total_pos {
-            self.pos_cells.resize(total_pos, 0);
-        }
-        if self.cursor.len() < cell_count {
-            self.cursor.resize(cell_count, 0);
-        }
-        self.cursor[..cell_count].copy_from_slice(&self.pos_offsets[..cell_count]);
-
-        for &pi in &self.pos_indices {
-            let p = &scene.prims[pi];
-            let inf = p.br > INFINITE_SOLID_RADIUS;
-            if inf && self.separate_always {
-                continue;
-            }
-            let (ax, bx, ay, by, az, bz) = if inf {
-                (0usize, max_x as usize, 0usize, max_y as usize, 0usize, max_z as usize)
-            } else {
-                let e = p.k + MARG;
-                let (x0, y0, z0, x1, y1, z1) = prim_box(p);
-                let ax = (((x0 - e - lo_x) * inv_cs).floor() as i32).clamp(0, max_x) as usize;
-                let ay = (((y0 - e - lo_y) * inv_cs).floor() as i32).clamp(0, max_y) as usize;
-                let az = (((z0 - e - lo_z) * inv_cs).floor() as i32).clamp(0, max_z) as usize;
-                let bx = (((x1 + e - lo_x) * inv_cs).floor() as i32).clamp(0, max_x) as usize;
-                let by = (((y1 + e - lo_y) * inv_cs).floor() as i32).clamp(0, max_y) as usize;
-                let bz = (((z1 + e - lo_z) * inv_cs).floor() as i32).clamp(0, max_z) as usize;
-                (ax, bx, ay, by, az, bz)
-            };
-            let pi_u32 = pi as u32;
-            for ix in ax..=bx {
-                let ix_off = ix * yz;
-                for iy in ay..=by {
-                    let ixy_off = ix_off + iy * gz_len;
-                    for iz in az..=bz {
-                        let c = ixy_off + iz;
-                        let pos = self.cursor[c] as usize;
-                        self.cursor[c] = (pos + 1) as u32;
-                        self.pos_cells[pos] = pi_u32;
-                    }
-                }
-            }
-        }
-
-        if self.neg_indices.is_empty() {
-            self.neg_offsets.clear();
-            self.neg_cells.clear();
-            return;
-        }
-        if self.neg_offsets.len() < offsets_len {
-            self.neg_offsets.resize(offsets_len, 0);
-        }
-        self.neg_offsets[..offsets_len].fill(0);
-
-        for &ni in &self.neg_indices {
+        let is_local = |p: &Prim| p.br.is_finite() && p.br <= INFINITE_SOLID_RADIUS;
+        self.neg_always.extend(self.neg_indices.iter().copied().filter(|&ni| !is_local(&scene.prims[ni])));
+        self.neg_cells.fill(dims, &mut self.cursor, &self.neg_indices, |ni| {
             let p = &scene.prims[ni];
-            if !p.br.is_finite() || p.br > INFINITE_SOLID_RADIUS {
-                self.neg_always.push(ni);
-                continue;
+            if !is_local(p) {
+                return None;
             }
             let e = NEG_MARG + p.k.max(0.0);
-            let (x0, y0, z0, x1, y1, z1) = prim_box(p);
-            let ix0 = ((x0 - e - lo_x) * inv_cs).floor() as i32;
-            let iy0 = ((y0 - e - lo_y) * inv_cs).floor() as i32;
-            let iz0 = ((z0 - e - lo_z) * inv_cs).floor() as i32;
-            let ix1 = ((x1 + e - lo_x) * inv_cs).floor() as i32;
-            let iy1 = ((y1 + e - lo_y) * inv_cs).floor() as i32;
-            let iz1 = ((z1 + e - lo_z) * inv_cs).floor() as i32;
-            if ix1 < 0 || ix0 >= gdim_x || iy1 < 0 || iy0 >= gdim_y || iz1 < 0 || iz0 >= gdim_z {
-                continue;
-            }
-            let ax = ix0.max(0) as usize;
-            let ay = iy0.max(0) as usize;
-            let az = iz0.max(0) as usize;
-            let bx = ix1.min(max_x) as usize;
-            let by = iy1.min(max_y) as usize;
-            let bz = iz1.min(max_z) as usize;
-            for ix in ax..=bx {
-                let ix_off = ix * yz;
-                for iy in ay..=by {
-                    let ixy_off = ix_off + iy * gz_len;
-                    for iz in az..=bz {
-                        self.neg_offsets[ixy_off + iz + 1] += 1;
-                    }
-                }
-            }
-        }
-
-        for c in 0..cell_count {
-            self.neg_offsets[c + 1] += self.neg_offsets[c];
-        }
-        let total_neg = self.neg_offsets[cell_count] as usize;
-        if total_neg == 0 {
-            self.neg_offsets.clear();
-            self.neg_cells.clear();
-            return;
-        }
-        if self.neg_cells.len() < total_neg {
-            self.neg_cells.resize(total_neg, 0);
-        }
-        self.cursor[..cell_count].copy_from_slice(&self.neg_offsets[..cell_count]);
-
-        for &ni in &self.neg_indices {
-            let p = &scene.prims[ni];
-            if !p.br.is_finite() || p.br > INFINITE_SOLID_RADIUS {
-                continue;
-            }
-            let e = NEG_MARG + p.k.max(0.0);
-            let (x0, y0, z0, x1, y1, z1) = prim_box(p);
-            let ix0 = ((x0 - e - lo_x) * inv_cs).floor() as i32;
-            let iy0 = ((y0 - e - lo_y) * inv_cs).floor() as i32;
-            let iz0 = ((z0 - e - lo_z) * inv_cs).floor() as i32;
-            let ix1 = ((x1 + e - lo_x) * inv_cs).floor() as i32;
-            let iy1 = ((y1 + e - lo_y) * inv_cs).floor() as i32;
-            let iz1 = ((z1 + e - lo_z) * inv_cs).floor() as i32;
-            if ix1 < 0 || ix0 >= gdim_x || iy1 < 0 || iy0 >= gdim_y || iz1 < 0 || iz0 >= gdim_z {
-                continue;
-            }
-            let ax = ix0.max(0) as usize;
-            let ay = iy0.max(0) as usize;
-            let az = iz0.max(0) as usize;
-            let bx = ix1.min(max_x) as usize;
-            let by = iy1.min(max_y) as usize;
-            let bz = iz1.min(max_z) as usize;
-            let ni_u32 = ni as u32;
-            for ix in ax..=bx {
-                let ix_off = ix * yz;
-                for iy in ay..=by {
-                    let ixy_off = ix_off + iy * gz_len;
-                    for iz in az..=bz {
-                        let c = ixy_off + iz;
-                        let pos = self.cursor[c] as usize;
-                        self.cursor[c] = (pos + 1) as u32;
-                        self.neg_cells[pos] = ni_u32;
-                    }
-                }
-            }
-        }
+            let b = prim_box(p);
+            let outside = (0..3).any(|axis| cell_of(b[axis + 3] + e, axis) < 0 || cell_of(b[axis] - e, axis) >= dims[axis]);
+            (!outside).then(|| clamped(b, e))
+        });
     }
 
     #[inline]
     pub fn field(&self, scene: &Scene, noise: &BuilderNoise, x: f32, y: f32, z: f32) -> FieldHit {
+        self.sample(&self.pos_cells, scene, noise, x, y, z)
+    }
+
+    #[inline]
+    fn sample(&self, positives: &Cells, scene: &Scene, noise: &BuilderNoise, x: f32, y: f32, z: f32) -> FieldHit {
         let mut d = 1e9f32;
         let mut second_d = 1e9f32;
         let mut gd = 1e9f32;
@@ -387,12 +316,11 @@ impl SpatialGrid {
         } else {
             usize::MAX
         };
-        let has_list = if in_grid && !self.pos_offsets.is_empty() {
-            let start = unsafe { *self.pos_offsets.get_unchecked(cell_idx) } as usize;
-            let end = unsafe { *self.pos_offsets.get_unchecked(cell_idx + 1) } as usize;
-            if start < end {
-                for pos in start..end {
-                    let pi = unsafe { *self.pos_cells.get_unchecked(pos) } as usize;
+        let has_list = if in_grid {
+            let list = positives.at(cell_idx);
+            if !list.is_empty() {
+                for &pi in list {
+                    let pi = pi as usize;
                     let p = unsafe { scene.prims.get_unchecked(pi) };
                     if p.group != cur {
                         if gd < d {
@@ -411,10 +339,7 @@ impl SpatialGrid {
                         let best = gd.min(d);
                         let m = best + gk + p.bump_amp;
                         let a = p.aabb;
-                        let dx = if x < a[0] { a[0] - x } else if x > a[3] { x - a[3] } else { 0.0 };
-                        let dy = if y < a[1] { a[1] - y } else if y > a[4] { y - a[4] } else { 0.0 };
-                        let dz = if z < a[2] { a[2] - z } else if z > a[5] { z - a[5] } else { 0.0 };
-                        let d2 = dx * dx + dy * dy + dz * dz;
+                        let d2 = box_distance_squared(&a, x, y, z);
                         if d2 > 0.0 && (m <= 0.0 || d2 > m * m) {
                             let mg = m + GRAD_ISOLATION_MARGIN;
                             if mg > 0.0 && d2 <= mg * mg {
@@ -439,6 +364,12 @@ impl SpatialGrid {
                             }
                             continue;
                         }
+                    }
+                    if p.exceeds(x, y, z, skip_limit(gd, d, gk)) {
+                        if gk > 0.0 && gd < INFINITE_SOLID_RADIUS {
+                            second_d = d;
+                        }
+                        continue;
                     }
                     let pd = scene.eval_prim(p, noise, x, y, z);
                     if pd.is_nan() {
@@ -496,6 +427,12 @@ impl SpatialGrid {
                     go = usize::MAX;
                     gk = p.k;
                 }
+                if p.exceeds(x, y, z, skip_limit(gd, d, gk)) {
+                    if gk > 0.0 && gd < INFINITE_SOLID_RADIUS {
+                        second_d = d;
+                    }
+                    continue;
+                }
                 let pd = scene.eval_prim(p, noise, x, y, z);
                 if pd.is_nan() {
                     continue;
@@ -533,17 +470,17 @@ impl SpatialGrid {
         let mut near_neg = false;
         if !self.neg_indices.is_empty() {
             if in_grid {
-                if !self.neg_offsets.is_empty() {
-                    let start = unsafe { *self.neg_offsets.get_unchecked(cell_idx) } as usize;
-                    let end = unsafe { *self.neg_offsets.get_unchecked(cell_idx + 1) } as usize;
-                    for pos in start..end {
-                        let ni = unsafe { *self.neg_cells.get_unchecked(pos) } as usize;
+                    for &ni in self.neg_cells.at(cell_idx) {
+                        let ni = ni as usize;
                         let p = unsafe { scene.prims.get_unchecked(ni) };
                         let dx = x - p.bc[0];
                         let dy = y - p.bc[1];
                         let dz = z - p.bc[2];
                         let m = p.br + NEG_MARG;
                         if dx * dx + dy * dy + dz * dz > m * m {
+                            continue;
+                        }
+                        if p.exceeds(x, y, z, GRAD_ISOLATION_MARGIN - d) {
                             continue;
                         }
                         let nd = -scene.eval_prim(p, noise, x, y, z);
@@ -555,9 +492,11 @@ impl SpatialGrid {
                             near_neg = true;
                         }
                     }
-                }
                 for &ni in &self.neg_always {
                     let p = unsafe { scene.prims.get_unchecked(ni) };
+                    if p.exceeds(x, y, z, GRAD_ISOLATION_MARGIN - d) {
+                        continue;
+                    }
                     let nd = -scene.eval_prim(p, noise, x, y, z);
                     if nd > d {
                         d = nd;
@@ -578,6 +517,9 @@ impl SpatialGrid {
                         if dx * dx + dy * dy + dz * dz > m * m {
                             continue;
                         }
+                    }
+                    if p.exceeds(x, y, z, GRAD_ISOLATION_MARGIN - d) {
+                        continue;
                     }
                     let nd = -scene.eval_prim(p, noise, x, y, z);
                     if nd > d {
@@ -603,7 +545,7 @@ impl SpatialGrid {
 
     #[inline]
     pub fn field_dist(&self, scene: &Scene, noise: &BuilderNoise, x: f32, y: f32, z: f32) -> f32 {
-        self.field(scene, noise, x, y, z).d
+        self.sample(&self.near_cells, scene, noise, x, y, z).d
     }
 
     #[inline]
@@ -629,18 +571,30 @@ impl SpatialGrid {
     }
 }
 
+// A prim above MARG plus its blend in a whole cell cannot change a distance there.
 #[inline]
-fn prim_box(p: &Prim) -> (f32, f32, f32, f32, f32, f32) {
+fn near_box(p: &Prim) -> [f32; 6] {
+    let loose = prim_box(p);
+    let Some(bound) = p.bound.filter(|_| !p.has_aabb) else {
+        return loose;
+    };
+    let reach = (MARG + 2.0 * p.k + GRAD_ISOLATION_MARGIN + bound.sag) / bound.slope - (p.k + MARG);
+    let tight = bound.aabb;
+    std::array::from_fn(|i| if i < 3 { loose[i].max(tight[i] - reach) } else { loose[i].min(tight[i] + reach) })
+}
+
+#[inline]
+fn skip_limit(group_distance: f32, best_distance: f32, blend: f32) -> f32 {
+    let reachable = if blend > 0.0 { group_distance + blend } else { group_distance.min(best_distance).min(MARG) };
+    reachable + GRAD_ISOLATION_MARGIN
+}
+
+#[inline]
+fn prim_box(p: &Prim) -> [f32; 6] {
     if p.has_aabb {
-        (p.aabb[0], p.aabb[1], p.aabb[2], p.aabb[3], p.aabb[4], p.aabb[5])
+        p.aabb
     } else {
-        (
-            p.bc[0] - p.br,
-            p.bc[1] - p.br,
-            p.bc[2] - p.br,
-            p.bc[0] + p.br,
-            p.bc[1] + p.br,
-            p.bc[2] + p.br,
-        )
+        let [x, y, z] = p.bc;
+        [x - p.br, y - p.br, z - p.br, x + p.br, y + p.br, z + p.br]
     }
 }
