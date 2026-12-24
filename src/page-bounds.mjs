@@ -1,4 +1,4 @@
-import { SPLAT_WORDS, decodeAlpha, decodeBasis, decodeScales, isTileWord } from './splat-record.mjs';
+import { SPLAT_WORDS, decodeAlpha, decodeBasis, decodeScales, f32ToUf16, hasNormalWord, isTileWord, uf16ToF32 } from './splat-record.mjs';
 
 export const CULL_MARGIN = 1.15;
 export const CULL_EXTENT_SIGMAS = 3;
@@ -30,6 +30,42 @@ export function isSoftStyle(styles, i, coverageStride, softMode) {
 const tmpBasis = new Float32Array(9);
 const tmpScales = new Float32Array(3);
 const f32Views = new WeakMap();
+const tmpTransMeta = new Uint32Array(TEXTURE_ROW);
+const tmpTransXyz = new Float32Array(TEXTURE_ROW * 3);
+const tmpTransRad = new Uint16Array(TEXTURE_ROW);
+
+function packOct22(nx, ny, nz) {
+  const denom = Math.abs(nx) + Math.abs(ny) + Math.abs(nz) || 1;
+  let ox = nx / denom;
+  let oy = ny / denom;
+  if (nz < 0) {
+    const px = ox;
+    ox = (1 - Math.abs(oy)) * (px >= 0 ? 1 : -1);
+    oy = (1 - Math.abs(px)) * (oy >= 0 ? 1 : -1);
+  }
+  const qx = Math.max(0, Math.min(2047, Math.round((ox * 0.5 + 0.5) * 2047)));
+  const qy = Math.max(0, Math.min(2047, Math.round((oy * 0.5 + 0.5) * 2047)));
+  return (qx << 10) | (qy << 21);
+}
+
+export function unpackOct22(code, out) {
+  let ox = ((code >>> 10) & 2047) * (2 / 2047) - 1;
+  let oy = ((code >>> 21) & 2047) * (2 / 2047) - 1;
+  const oz = 1 - Math.abs(ox) - Math.abs(oy);
+  if (oz < 0) {
+    const px = ox;
+    ox = (1 - Math.abs(oy)) * (px >= 0 ? 1 : -1);
+    oy = (1 - Math.abs(px)) * (oy >= 0 ? 1 : -1);
+  }
+  const len = Math.hypot(ox, oy, oz) || 1;
+  out[0] = ox / len;
+  out[1] = oy / len;
+  out[2] = oz / len;
+}
+
+export function decodeTransRadius(code) {
+  return uf16ToF32(code);
+}
 function f32Of(data) {
   let view = f32Views.get(data);
   if (!view) {
@@ -161,6 +197,85 @@ export function refreshRow(cache, data, row, chunks, styles, coverageStride, sof
   for (let chunk = row * CHUNKS_PER_ROW, end = Math.min(chunk + CHUNKS_PER_ROW, chunks); chunk < end; chunk++)
     chunkBounds(data, chunk, cache.bounds, cache.radii, styles, coverageStride, softMode);
   pageBounds(cache.bounds, cache.pages, row, chunks);
+}
+
+export function refreshRowFromPage(cache, pageData, row, styles, coverageStride, softMode, styleRowOffset = row * TEXTURE_ROW) {
+  const f32 = f32Of(pageData);
+  const avail = Math.min(TEXTURE_ROW, Math.floor(pageData.length / SPLAT_WORDS));
+  let transCount = 0;
+  for (let ci = 0; ci < CHUNKS_PER_ROW; ci++) {
+    const chunk = row * CHUNKS_PER_ROW + ci;
+    const start = ci * CHUNK;
+    const end = Math.min(start + CHUNK, avail);
+    let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity;
+    let xx = 0, yy = 0, zz = 0, trace = 0, live = false, trans = 0, opaque = 0;
+    for (let i = start, o = start * SPLAT_WORDS; i < end; i++, o += SPLAT_WORDS) {
+      const w6 = pageData[o + 6], w7 = pageData[o + 7];
+      const alpha = decodeAlpha(w6, w7);
+      if (!(alpha > 0)) continue;
+      decodeScales(pageData[o + 4], pageData[o + 5], tmpScales);
+      const div = isTileWord(w7) ? 3 : 1;
+      const s0 = tmpScales[0] * tmpScales[0] / div;
+      const s1 = tmpScales[1] * tmpScales[1] / div;
+      const s2 = tmpScales[2] * tmpScales[2] / div;
+      const t = s0 + s1 + s2;
+      decodeBasis(pageData[o + 3], pageData[o + 4], tmpBasis);
+      const cxx = s0 * tmpBasis[0] * tmpBasis[0] + s1 * tmpBasis[3] * tmpBasis[3] + s2 * tmpBasis[6] * tmpBasis[6];
+      const cyy = s0 * tmpBasis[1] * tmpBasis[1] + s1 * tmpBasis[4] * tmpBasis[4] + s2 * tmpBasis[7] * tmpBasis[7];
+      const czz = s0 * tmpBasis[2] * tmpBasis[2] + s1 * tmpBasis[5] * tmpBasis[5] + s2 * tmpBasis[8] * tmpBasis[8];
+      const alphaBlend = (w7 & 255) < 255;
+      const x = f32[o], y = f32[o + 1], z = f32[o + 2];
+      live = true;
+      if (alpha < 1 || alphaBlend || (styles && isSoftStyle(styles, styleRowOffset + i, coverageStride, softMode))) {
+        trans = 1;
+        const hasN = hasNormalWord(w7);
+        tmpTransMeta[transCount] = i | (hasN ? 512 | packOct22(tmpBasis[6], tmpBasis[7], tmpBasis[8]) : 0);
+        tmpTransXyz[transCount * 3] = x;
+        tmpTransXyz[transCount * 3 + 1] = y;
+        tmpTransXyz[transCount * 3 + 2] = z;
+        tmpTransRad[transCount] = f32ToUf16(t > 0 ? Math.sqrt(t) : 0);
+        transCount++;
+      } else {
+        opaque = 1;
+      }
+      if (x < lx) lx = x; if (x > hx) hx = x;
+      if (y < ly) ly = y; if (y > hy) hy = y;
+      if (z < lz) lz = z; if (z > hz) hz = z;
+      if (cxx > xx) xx = cxx;
+      if (cyy > yy) yy = cyy;
+      if (czz > zz) zz = czz;
+      if (t > trace) trace = t;
+    }
+    const b = chunk * CHUNK_FIELDS;
+    if (!live) {
+      cache.bounds.fill(0, b, b + CHUNK_FIELDS);
+      cache.bounds[b + 4] = -1;
+    } else {
+      cache.bounds[b] = (lx + hx) / 2;
+      cache.bounds[b + 1] = (ly + hy) / 2;
+      cache.bounds[b + 2] = (lz + hz) / 2;
+      cache.bounds[b + 3] = Math.hypot(hx - lx, hy - ly, hz - lz) / 2;
+      cache.bounds[b + 4] = Math.sqrt(trace);
+      cache.bounds[b + 5] = trans;
+      cache.bounds[b + 6] = opaque;
+      cache.bounds[b + CHUNK_EXTENT] = (hx - lx) / 2;
+      cache.bounds[b + CHUNK_EXTENT + 1] = (hy - ly) / 2;
+      cache.bounds[b + CHUNK_EXTENT + 2] = (hz - lz) / 2;
+      cache.bounds[b + CHUNK_SIGMA] = Math.sqrt(xx);
+      cache.bounds[b + CHUNK_SIGMA + 1] = Math.sqrt(yy);
+      cache.bounds[b + CHUNK_SIGMA + 2] = Math.sqrt(zz);
+    }
+  }
+  const chunks = Math.ceil((row + 1) * TEXTURE_ROW / CHUNK);
+  pageBounds(cache.bounds, cache.pages, row, chunks);
+  if (cache.transByRow) {
+    cache.transByRow[row] = transCount > 0 ? {
+      count: transCount,
+      meta: tmpTransMeta.slice(0, transCount),
+      xyz: tmpTransXyz.slice(0, transCount * 3),
+      rad: tmpTransRad.slice(0, transCount),
+    } : null;
+  }
 }
 
 function refreshChunkBounds(cache, data, count, changedRows, activeRows, activeRowCount, styles, coverageStride, softMode, dynamicChangedRows, activeRowsChanged) {

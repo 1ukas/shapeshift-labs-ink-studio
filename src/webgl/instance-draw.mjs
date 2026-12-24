@@ -102,7 +102,7 @@ export function createInstanceDraw(table, geometry, maxSize) {
   let previousGroup, atlas, sharedRows, settings, revision;
   let previousBase, previousData, previousCount, previousSharedCount, previousAssets, previousReservedRows;
   return {
-    bind(group, world, dirtyRows, reload, data = world.data) {
+    bind(group, world, dirtyRows, reload, data = world.data, onPageUpload = null) {
       const plan = instancePlan(group);
       const groupChanged = previousGroup !== group;
       const baseFresh = previousData !== world.data || previousCount !== world.count;
@@ -111,19 +111,21 @@ export function createInstanceDraw(table, geometry, maxSize) {
       const isPacked = data instanceof Uint32Array;
       const splatStride = isPacked ? SPLAT_WORDS : 16;
       const ArrayCtor = isPacked ? Uint32Array : Float32Array;
+      const pageStride = rowSamples * splatStride;
+      const frontRows = Math.ceil((world.front ?? 0) / rowSamples);
       if (fresh && !sparse) {
         const count = (world.count + plan.sharedCount) * splatStride;
-        if (Math.ceil(count / (rowSamples * splatStride)) > maxSize)
+        if (Math.ceil(count / pageStride) > maxSize)
           throw new RangeError('Shared splat geometry exceeds the WebGL texture size limit');
         atlas = new ArrayCtor(count);
         atlas.set(data.subarray(0, world.count * splatStride));
         for (const asset of plan.assets) atlas.set(asset.data, (world.count + asset.offset) * splatStride);
       }
-      const dirty = sparse ? dirtyRows ?? [...Array.from({ length: Math.ceil((world.front ?? 0) / rowSamples) }, (_, row) => row), ...world.livePages] : baseDirtyRows(world,dirtyRows);
+      const dirty = sparse ? dirtyRows ?? [...Array.from({ length: frontRows }, (_, row) => row), ...world.livePages] : baseDirtyRows(world,dirtyRows);
       if (!fresh && !sparse) {
         for (const row of dirty) {
-          const from = row * rowSamples * splatStride;
-          atlas.set(data.subarray(from, Math.min(from + rowSamples * splatStride, world.count * splatStride)), from);
+          const from = row * pageStride;
+          atlas.set(data.subarray(from, Math.min(from + pageStride, world.count * splatStride)), from);
         }
       }
       if (sparse) {
@@ -137,22 +139,42 @@ export function createInstanceDraw(table, geometry, maxSize) {
         const sharedChanged = baseFresh || resized || !sharedRows || previousSharedCount !== plan.sharedCount ||
           previousAssets?.length !== plan.assets.length || plan.assets.some((asset, i) => asset !== previousAssets[i]);
         if (sharedChanged) {
-          const shared = new ArrayCtor(neededSharedRows * rowSamples * splatStride);
+          const shared = new ArrayCtor(neededSharedRows * pageStride);
           for (const asset of plan.assets) shared.set(asset.data, asset.offset * splatStride);
           const firstRow = Math.floor(world.count / rowSamples);
           sharedRows = Array.from({ length: neededSharedRows }, (_, index) => {
-            const offset = index * rowSamples * splatStride;
-            return { row: firstRow + index, values: shared, offset, length: rowSamples * splatStride };
+            const offset = index * pageStride;
+            return { row: firstRow + index, values: shared, offset, length: pageStride };
           });
           previousSharedCount = plan.sharedCount;
           previousAssets = plan.assets.slice();
         }
         const rows = new Set(baseFresh || resized || reload
-          ? [...Array.from({ length: Math.ceil((world.front ?? 0) / rowSamples) }, (_, row) => row), ...world.livePages, ...(dirty ?? [])]
+          ? [...Array.from({ length: frontRows }, (_, row) => row), ...world.livePages, ...(dirty ?? [])]
           : dirty);
-        const chunks = [...rows].map(row => ({ row, values: data, offset: row * rowSamples * splatStride }));
+        const chunks = [];
+        const uploadedPages = [];
+        if (world.readPage) {
+          for (const row of rows) {
+            if (row < frontRows) {
+              const offset = row * pageStride;
+              const slice = data.subarray(offset, offset + pageStride);
+              chunks.push({ row, values: slice, offset: 0, length: pageStride });
+              onPageUpload?.(row, slice);
+            } else {
+              const pageData = world.readPage(row);
+              if (!pageData) continue;
+              chunks.push({ row, values: pageData, offset: 0, length: pageStride });
+              onPageUpload?.(row, pageData);
+              uploadedPages.push(row);
+            }
+          }
+        } else {
+          for (const row of rows) chunks.push({ row, values: data, offset: row * pageStride });
+        }
         if (sharedChanged || reload) chunks.push(...sharedRows);
-        geometry.uploadRows(reservedRows * rowSamples * splatStride, chunks);
+        geometry.uploadRows(reservedRows * pageStride, chunks);
+        if (uploadedPages.length) world.releaseUploadedPages?.(uploadedPages);
         previousReservedRows = reservedRows;
       } else {
         geometry.upload(atlas, atlas.length, fresh || reload ? undefined : dirty);

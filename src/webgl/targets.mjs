@@ -93,7 +93,7 @@ export function createTargets(gl, resources) {
   // The shader addresses an entire sample in one row. An incomplete final row
   // is zero-padded without copying the complete scene on every upload.
   function table(width, unit, maxSize, { integer = false } = {}) {
-    const texture = resources.texture();
+    let texture = resources.texture();
     const stride = width * 4;
     const tail = integer ? new Uint32Array(stride) : new Float32Array(stride);
     let rows = 0;
@@ -138,8 +138,25 @@ export function createTargets(gl, resources) {
       if (next > maxSize) throw new RangeError('Ink Studio data exceeds the WebGL texture size limit');
       textureUnit(unit, texture);
       if (next > rows) {
-        if (integer) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, width, next, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, null);
-        else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
+        if (rows > 0) {
+          const grown = resources.texture();
+          textureUnit(unit, grown);
+          if (integer) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, width, next, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, null);
+          else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
+          const fbo = gl.createFramebuffer();
+          const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+          gl.readBuffer(gl.COLOR_ATTACHMENT0);
+          gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, rows);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+          gl.deleteFramebuffer(fbo);
+          resources.free(texture);
+          texture = grown;
+        } else {
+          if (integer) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, width, next, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, null);
+          else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
+        }
         rows = next;
       }
       const full = Math.floor(count / stride);
@@ -162,7 +179,7 @@ export function createTargets(gl, resources) {
         }
       }
     }
-    return { bind: (at = unit) => textureUnit(at, texture), upload, uploadRows };
+    return { get texture() { return texture; }, bind: (at = unit) => textureUnit(at, texture), upload, uploadRows };
   }
 
   return { target, table, textureUnit, supportsHalfFloatFbo };
