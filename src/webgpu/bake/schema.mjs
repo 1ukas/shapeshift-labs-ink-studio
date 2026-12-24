@@ -56,6 +56,10 @@ export const SCHEMA = {
     "facetSag": 0.01,
     "straightProbe": 0.01,
     "squareTolerance": 0.02
+  },
+  "tileCounts": {
+    "maxScan": 26,
+    "bisections": 10
   }
 };
 

@@ -2,7 +2,7 @@ import { fieldWgsl } from './field.wgsl.mjs';
 import { prepareScene } from './scene.mjs';
 import { schemaWgsl } from './schema.mjs';
 import { shadeWgsl } from './shade.wgsl.mjs';
-import { COUNTERS, GROUPS, tilesWgsl } from './tiles.wgsl.mjs';
+import { COUNTERS, DIVIDE_GROUPS, GROUPS, tilesWgsl } from './tiles.wgsl.mjs';
 
 const ROUNDS_PER_SUBMIT = 32;
 const MOST_SUBMITS = 16;
@@ -24,7 +24,7 @@ const KERNELS = {
   packSplats: [0, 1, 3, 10, 11, 13]
 };
 
-const ROUND = ['spreadSamples', 'lookAtFields', 'paintTouching', 'judge', 'divide'];
+const ROUND = ['spreadSamples', 'lookAtFields', 'paintTouching', 'judge'];
 
 export const DEFAULT_CAPACITY = { faces: 1 << 19, patches: 1 << 20, samples: 1 << 23, tiles: 1 << 19 };
 
@@ -114,6 +114,7 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     for (let round = 0; round < ROUNDS_PER_SUBMIT; round++) {
       swap();
       for (const name of ROUND) run(name);
+      run('divide', DIVIDE_GROUPS);
     }
     run('packSplats');
   }

@@ -102,9 +102,9 @@ function renderWgsl(schema) {
     ...named('CLAIM_', 'surfaceClaims', 'f32').filter(line => !line.includes('HASH_PRIME')),
     ...CONSTANT_GROUPS.flatMap(([group, type]) => named('', group, type === 'f32' ? 'f32' : 'u32'))
   ];
-  const { magic, version, opcodes, patterns, primFlags, tileLayout } = schema;
+  const { magic, version, opcodes, patterns, primFlags, tileLayout, tileCounts } = schema;
   return [
-    `export const SCHEMA = ${JSON.stringify({ magic, version, ...strides, opcodes, patterns, primFlags, tileLayout }, null, 2)};`,
+    `export const SCHEMA = ${JSON.stringify({ magic, version, ...strides, opcodes, patterns, primFlags, tileLayout, tileCounts }, null, 2)};`,
     '',
     'export const schemaWgsl = /* wgsl */ `',
     ...lines,

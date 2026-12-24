@@ -1,7 +1,12 @@
 import { FACE, FLIPPED } from './scene.mjs';
+import { SCHEMA } from './schema.mjs';
 
 const LANES = 256;
 export const GROUPS = 1024;
+export const DIVIDE_GROUPS = 4096;
+const BISECT_PHASES = 2;
+const AXIS_LANES = 2 ** (SCHEMA.tileCounts.bisections / BISECT_PHASES);
+const DIVIDE_LANES = 2 * AXIS_LANES;
 export const COUNTERS = ['faces', 'patches', 'next', 'samples', 'touching', 'mixed', 'tiles', 'overflow'];
 
 const counterNames = COUNTERS.map((name, i) => `const COUNT_${name.toUpperCase()}: u32 = ${i}u;`).join('\n');
@@ -24,7 +29,6 @@ const kernels = [
   overEach('lookAtFields', 'lookAtSample', 'min(atomicLoad(&counters[COUNT_SAMPLES]), params.sampleCapacity)'),
   overEach('paintTouching', 'paintSample', 'atomicLoad(&counters[COUNT_TOUCHING])'),
   overEach('judge', 'judgePatch', 'atomicLoad(&counters[COUNT_PATCHES])'),
-  overEach('divide', 'dividePatch', 'atomicLoad(&counters[COUNT_MIXED])'),
   overEach('packSplats', 'packTile', 'min(atomicLoad(&counters[COUNT_TILES]), params.tileCapacity)')
 ].join('');
 
@@ -48,6 +52,9 @@ const EMISSIVE: u32 = 0x1000000u;
 const UNUSED: u32 = 0xffffffffu;
 const NO_CHANGE: u32 = 0u;
 const SPLAT_WORDS: u32 = 20u;
+const NO_EDGE: f32 = 1e9;
+const AXIS_LANES: u32 = ${AXIS_LANES}u;
+const EDGE_PROBES: u32 = 20u;
 const PI: f32 = 3.14159265;
 
 struct Source { root: u32, shape: u32, kind: u32, item: u32, i: u32, n: u32, j: u32, m: u32 }
@@ -439,70 +446,88 @@ fn searchFor(line: Line, found: Mixed) -> Search {
   return Search(low.x, placeOf(line.rect, steps.yz).x, low.y, found.fromU);
 }
 
-// Every look of a patch goes through the one call in this loop: first the bisection, then the probes for a straight edge.
-fn dividePatch(index: u32) {
-  let found = mixed[index];
-  let rect = patches[found.patchIndex];
-  let smallest = prims[faces[rect.face].prim].res * 0.5 + 1e-3;
-  let isSmallest = rect.halfU <= smallest && rect.halfV <= smallest;
-  let longer = rect.halfV > rect.halfU;
-  var line = Line(rect, longer);
-  var search = Search(0.0, 0.0, 0.0, HIDDEN);
-  var turn = 0u;
-  var step = 0u;
-  var before = HIDDEN;
-  if (!isSmallest) {
-    if (found.changeU == NO_CHANGE && found.changeV == NO_CHANGE) { split(line, 0.0); return; }
-    if (select(found.changeU, found.changeV, longer) == NO_CHANGE) { turn = 1u; line.isAlongV = !longer; }
-    search = searchFor(line, found);
+var<workgroup> mixedCount: u32;
+var<workgroup> seen: array<u32, ${DIVIDE_LANES}>;
+var<workgroup> edges: array<f32, 2>;
+
+// The sights at even places between low and high hold the outcome of several bisections at once.
+fn narrowed(search: Search, first: u32) -> Search {
+  var low = 0u;
+  var high = AXIS_LANES;
+  while (high - low > 1u) {
+    let middle = (low + high) / 2u;
+    if (differs(search.start, seen[first + middle])) { high = middle; } else { low = middle; }
   }
-  loop {
+  let size = (search.high - search.low) / f32(AXIS_LANES);
+  return Search(search.low + size * f32(low), search.low + size * f32(high), search.beside, search.start);
+}
+
+fn isStraight(first: u32) -> bool {
+  for (var probe = first; probe < first + EDGE_PROBES; probe += 4u) {
+    if (differs(seen[probe], seen[probe + 1u]) && !differs(seen[probe + 2u], seen[probe + 3u])) { return false; }
+  }
+  return true;
+}
+
+// One workgroup divides one patch, half of its lanes per axis: the first phases bisect, the last checks that the edge is straight.
+@compute @workgroup_size(${DIVIDE_LANES})
+fn divide(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  if (lane == 0u) { mixedCount = atomicLoad(&counters[COUNT_MIXED]); }
+  let count = workgroupUniformLoad(&mixedCount);
+  let axis = lane / AXIS_LANES;
+  let slot = lane % AXIS_LANES;
+  for (var index = group.x; index < count; index += ${DIVIDE_GROUPS}u) {
+    let found = mixed[index];
+    let rect = patches[found.patchIndex];
+    let smallest = prims[faces[rect.face].prim].res * 0.5 + 1e-3;
+    let isSmallest = rect.halfU <= smallest && rect.halfV <= smallest;
+    let isLongerV = rect.halfV > rect.halfU;
+    let line = Line(rect, isLongerV != (axis == 1u));
     let half = select(vec2f(rect.halfU, rect.halfV), vec2f(rect.halfV, rect.halfU), line.isAlongV);
-    let middle = (search.low + search.high) * 0.5;
-    let probe = step - min(step, BISECTIONS);
-    let isProbing = step >= BISECTIONS;
-    var along = middle;
-    var beside = search.beside;
-    if (isProbing) {
-      let reach = select(STRAIGHT_PROBE, SCAN_STEP, probe % 4u < 2u);
-      let limit = half.x * 0.99;
-      along = select(min(middle + reach, limit), max(middle - reach, -limit), probe % 2u == 0u);
-      beside = half.y * (f32(probe / 4u) * 0.45 - 0.9);
+    let hasChange = !isSmallest && select(found.changeU, found.changeV, line.isAlongV) != NO_CHANGE;
+    var search = searchFor(line, found);
+    for (var phase = 0u; phase <= ${BISECT_PHASES}u; phase++) {
+      let middle = (search.low + search.high) * 0.5;
+      var along = mix(search.low, search.high, f32(slot) / f32(AXIS_LANES));
+      var beside = search.beside;
+      var isLooking = hasChange && slot > 0u;
+      if (phase == ${BISECT_PHASES}u) {
+        let reach = select(STRAIGHT_PROBE, SCAN_STEP, slot % 4u < 2u);
+        let limit = half.x * 0.99;
+        along = select(min(middle + reach, limit), max(middle - reach, -limit), slot % 2u == 0u);
+        beside = half.y * (f32(slot / 4u) * 0.45 - 0.9);
+        isLooking = hasChange && slot < EDGE_PROBES;
+      }
+      if (isSmallest) {
+        along = 0.0;
+        beside = 0.0;
+        isLooking = lane == 0u && phase == 0u;
+      }
+      var sight = HIDDEN;
+      if (isLooking) {
+        let place = select(vec2f(along, beside), vec2f(beside, along), line.isAlongV);
+        sight = lookAt(rect.face, rect.a + place.x, rect.b + place.y);
+      }
+      seen[lane] = sight;
+      workgroupBarrier();
+      if (isSmallest) {
+        let tone = select(sight, found.tone, sight == HIDDEN);
+        if (isLooking && tone != OPEN) { lay(rect, tone); }
+      } else if (phase < ${BISECT_PHASES}u) {
+        search = narrowed(search, axis * AXIS_LANES);
+      } else if (slot == 0u) {
+        let isEdge = hasChange && half.x - abs(middle) >= SMALLEST_HALF && isStraight(axis * AXIS_LANES);
+        edges[axis] = select(NO_EDGE, middle, isEdge);
+      }
+      workgroupBarrier();
     }
-    let place = select(vec2f(along, beside), vec2f(beside, along), line.isAlongV);
-    let sight = lookAt(rect.face, rect.a + place.x, rect.b + place.y);
-    if (isSmallest) {
-      let tone = select(sight, found.tone, sight == HIDDEN);
-      if (tone != OPEN) { lay(rect, tone); }
-      return;
+    if (lane == 0u && !isSmallest) {
+      let isOther = edges[0] == NO_EDGE && edges[1] != NO_EDGE;
+      let at = edges[select(0u, 1u, isOther)];
+      split(Line(rect, isLongerV != isOther), select(at, 0.0, at == NO_EDGE));
     }
-    var isRejected = false;
-    if (!isProbing) {
-      if (differs(search.start, sight)) { search.high = middle; } else { search.low = middle; }
-      step++;
-      isRejected = step == BISECTIONS && half.x - abs((search.low + search.high) * 0.5) < SMALLEST_HALF;
-    } else if (probe % 2u == 0u) {
-      before = sight;
-      step++;
-    } else {
-      let isChanged = differs(before, sight);
-      let isWide = probe % 4u == 1u;
-      isRejected = !isWide && !isChanged;
-      step += select(1u, 3u, isWide && !isChanged);
-    }
-    if (isRejected) {
-      line.isAlongV = !line.isAlongV;
-      turn++;
-      if (turn == 2u || select(found.changeU, found.changeV, line.isAlongV) == NO_CHANGE) { break; }
-      search = searchFor(line, found);
-      step = 0u;
-    } else if (step >= BISECTIONS + 20u) {
-      split(line, middle);
-      return;
-    }
+    workgroupBarrier();
   }
-  line.isAlongV = longer;
-  split(line, 0.0);
 }
 
 fn packTile(index: u32) {
