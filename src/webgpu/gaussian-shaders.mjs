@@ -3,6 +3,7 @@ import { pixelAreaShader } from './gaussian-pixel-area.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsWGSL, tileFrameWGSL } from '../splat-tiles.mjs';
+import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
 
 export const sortTile = 256;
 export const opaqueDepthTile = 4;
@@ -247,7 +248,7 @@ fn hidden(group: u32) -> bool {
 }
 `;
 
-const instanceReader = (adapter, cullOpaque = false) => /* wgsl */ `
+const instanceReader = (adapter, cullOpaque = false, surface = false) => /* wgsl */ `
 struct Chunk {
   identity: vec4u,
   points: array<Point>,
@@ -276,7 +277,55 @@ struct Pages {
 @group(0) @binding(${instanceBinding(adapter, cullOpaque)}) var<storage, read> instances: Instances;
 @group(0) @binding(${pagesBinding(adapter, cullOpaque)}) var<storage, read> pages: Pages;
 
-fn instancePoint(index: u32) -> Point {
+${surface ? `fn instancePoint(index: u32) -> SurfacePoint {
+  var lo = 0u;
+  var hi = identity.w - 1u;
+  while (lo < hi) {
+    let mid = (lo + hi + 1u) / 2u;
+    if (instances.records[mid].span.x <= index) { lo = mid; } else { hi = mid - 1u; }
+  }
+  let span = instances.records[lo].span;
+  let at = instances.records[lo].at;
+  let mask = instances.records[lo].mask;
+  var sp = unpackPoint(chunk.points[span.y + index - span.x], 0u, false);
+  let local = sp.pos;
+  let offset = local - mask.xyz;
+  sp.alpha = select(sp.alpha, 0.0, dot(offset, offset) <= mask.w);
+  opacity = at.w;
+  let basis = mat3x3f(instances.records[lo].row0.xyz, instances.records[lo].row1.xyz, instances.records[lo].row2.xyz);
+  let turn = transpose(basis);
+  var position = local * basis + at.xyz;
+  var world = turn * sp.cov * basis;
+  let prevAt = instances.records[lo].prevAt;
+  if (prevAt.w < 1.0) {
+    let prevBasis = mat3x3f(instances.records[lo].prevRow0.xyz, instances.records[lo].prevRow1.xyz, instances.records[lo].prevRow2.xyz);
+    position = mix(local * prevBasis + prevAt.xyz, position, prevAt.w);
+    let prevWorld = transpose(prevBasis) * sp.cov * prevBasis;
+    world = mat3x3f(mix(prevWorld[0], world[0], prevAt.w), mix(prevWorld[1], world[1], prevAt.w), mix(prevWorld[2], world[2], prevAt.w));
+  }
+  var color = f32(sp.color);
+  for (var k = 0u; k < span.z; k++) {
+    let swap = instances.records[lo].swaps[k / 2u];
+    let pair = select(swap.xy, swap.zw, (k & 1u) == 1u);
+    if (color == pair.x) {
+      color = pair.y;
+      break;
+    }
+  }
+  sp.pos = position;
+  sp.cov = world;
+  sp.color = u32(max(color, 0.0) + 0.5);
+  sp.normal = vec3f(0.0);
+  sp.hasNormal = false;
+  sp.shellSlot = 0u;
+  return sp;
+}
+
+fn loadPoint(index: u32, isRubble: bool) -> SurfacePoint {
+  if (instances.identity.w > 0u) { return instancePoint(index); }
+  var sp = unpackPoint(chunk.points[index], chunk.identity.w + (index / ${pageSplats}u), isRubble);
+  return sp;
+}` : `fn instancePoint(index: u32) -> Point {
   var lo = 0u;
   var hi = identity.w - 1u;
   while (lo < hi) {
@@ -321,20 +370,74 @@ fn instancePoint(index: u32) -> Point {
 fn loadPoint(index: u32) -> Point {
   if (identity.w > 0u) { return instancePoint(index); }
   return chunk.points[index];
-}
+}`}
 `;
 
 export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false,
   cullOpaque = false, surface = false) =>
-  camera(ray, local, contours, art, surface) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + (surface || adapter?.surface ? surfaceNormalWgsl : '') + (surface ? surfaceIdWgsl + tileFrameWGSL + closeJointsWGSL : '') + /* wgsl */ `
-struct Point {
+  camera(ray, local, contours, art, surface) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + (surface || adapter?.surface ? surfaceNormalWgsl : '') + (surface ? surfaceIdWgsl + tileFrameWGSL + closeJointsWGSL + splatRecordWGSL : '') + /* wgsl */ `
+${surface ? `struct Point {
+  w0: vec4u,
+  w1: vec4u,
+}
+struct SurfacePoint {
+  pos: vec3f,
+  alpha: f32,
+  cov: mat3x3f,
+  basis: mat3x3f,
+  scales: vec3f,
+  normal: vec3f,
+  color: u32,
+  opacity: f32,
+  flags: u32,
+  shellSlot: u32,
+  page: u32,
+  hasNormal: bool,
+  isTile: bool,
+  selfLit: bool,
+  made: vec3f,
+}
+fn unpackPoint(raw: Point, page: u32, isRubble: bool) -> SurfacePoint {
+  let w3 = raw.w0.w;
+  let w4 = raw.w1.x;
+  let w5 = raw.w1.y;
+  let w6 = raw.w1.z;
+  let w7 = raw.w1.w;
+  let pos = vec3f(bitcast<f32>(raw.w0.x), bitcast<f32>(raw.w0.y), bitcast<f32>(raw.w0.z));
+  let s = recScales(w4, w5);
+  var basis = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
+  var cov = mat3x3f(vec3f(s.x * s.x, 0.0, 0.0), vec3f(0.0, s.y * s.y, 0.0), vec3f(0.0, 0.0, s.z * s.z));
+  var normal = vec3f(0.0);
+  var hasNormal = false;
+  var made = vec3f(0.0);
+  if (isRubble) {
+    made = vec3f(recUf16(w4 & REC_RUBBLE_DEEP_MASK), f32((w3 >> REC_RUBBLE_TAG_SHIFT) & REC_RUBBLE_TAG_MASK), f32(w3 & REC_RUBBLE_INDEX_MASK));
+  } else {
+    basis = recBasis(w3, w4);
+    hasNormal = (w7 & REC_FLAG_HAS_NORMAL) != 0u;
+    normal = select(vec3f(0.0), basis[2], hasNormal);
+    cov = recCov(basis, s);
+  }
+  return SurfacePoint(pos, recAlpha(w6, w7), cov, basis, s, normal, recColor(w6), recOpacity(w7), w7, recShell(w7), page, hasNormal, (w7 & REC_FLAG_TILE) != 0u, (w7 & REC_FLAG_EMISSIVE) != 0u, made);
+}
+fn isTile(point: SurfacePoint) -> bool { return point.isTile; }
+fn covarianceOf(point: SurfacePoint) -> mat3x3f { return point.cov; }` : `struct Point {
   position: vec4f,
   covariance0: vec4f,
   covariance1: vec4f,
   extra: vec4f,
 }
+fn covarianceOf(point: Point) -> mat3x3f {
+  let a = point.covariance0.xyz;
+  let b = point.covariance1.xyz;
+  return mat3x3f(a, vec3f(a.y, b.x, b.y), vec3f(a.z, b.y, b.z));
+}
+fn isTile(point: Point) -> bool {
+  let code = u32(max(point.covariance1.w, 0.0));
+  return (code & ${SPLAT_TILE}u) != 0u && (code & 15u) == 0u;
+}`}
 ${adapter?.shader ?? ''}
-${packed ? packedPointReader : instanceReader(adapter, cullOpaque)}
+${packed ? packedPointReader : instanceReader(adapter, cullOpaque, surface)}
 @group(0) @binding(1) var<storage, read> chunk: Chunk;
 @group(0) @binding(2) var<storage, read_write> ellipses: array<Ellipse>;
 @group(0) @binding(3) var<storage, read_write> keys: array<vec4u>;
@@ -347,42 +450,34 @@ var<private> identity: vec4u;
 var<private> opacity: f32 = 1.0;
 ${surface || adapter?.surface ? 'var<private> surfaceIndex: u32 = 0u;\nvar<private> surfaceSelfLit: bool = false;' : ''}
 
-fn covarianceOf(point: Point) -> mat3x3f {
-  let a = point.covariance0.xyz;
-  let b = point.covariance1.xyz;
-  return mat3x3f(a, vec3f(a.y, b.x, b.y), vec3f(a.z, b.y, b.z));
-}
-
-fn isTile(point: Point) -> bool {
-  let code = u32(max(point.covariance1.w, 0.0));
-  return (code & ${SPLAT_TILE}u) != 0u && (code & 15u) == 0u;
-}
-
-${surface ? `// A tile keeps its view-space rectangle: the center in center and axisX.x, the first half side in axisY and rgb, the length of the second in axisX.y.
-fn projectTile(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
+${surface ? `fn projectTile(point: SurfacePoint, xyz: vec3f, depth: f32) -> Ellipse {
   var ellipse: Ellipse;
   let focal = camera.viewport.z;
   let viewport = camera.viewport.xy;
   let turn = mat3x3f(camera.view[0].xyz, camera.view[1].xyz, camera.view[2].xyz);
-  var tile = tileFrame(covarianceOf(point), -(xyz * turn));
-  tile.halves = closeJoints((u32(point.covariance1.w) / ${SPLAT_JOINT}u) & 3u, tile.u, tile.v, tile.halves, length(xyz));
-  let reach = length(tile.halves);
-  if (reach <= 0.0 || point.position.w * opacity < ${gaussianOpacityCutoff} || depth + reach < camera.clip.x || depth - reach > camera.clip.y ||
+  let outward = -(xyz * turn);
+  let nRaw = point.basis[2];
+  let n = select(nRaw, -nRaw, dot(nRaw, outward) < 0.0);
+  let u = point.basis[0];
+  let v = point.basis[1];
+  let halves = closeJoints(recJoint(point.flags), u, v, point.scales.xy, length(xyz));
+  let reach = length(halves);
+  if (reach <= 0.0 || point.alpha * opacity < ${gaussianOpacityCutoff} || depth + reach < camera.clip.x || depth - reach > camera.clip.y ||
       any(abs(xyz.xy) * focal - depth * viewport > reach * sqrt(focal * focal + viewport * viewport))) { return ellipse; }
-  let along = turn * tile.u * tile.halves.x;
-  return Ellipse(xyz.xy, vec2f(depth, tile.halves.y), along.xy, bitcast<u32>(along.z), point.position.w,
-    packNormal(tile.n), (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit) | ${tileIdBit}u, opacity, 0.0);
+  let along = turn * u * halves.x;
+  return Ellipse(xyz.xy, vec2f(depth, halves.y), along.xy, bitcast<u32>(along.z), point.alpha,
+    packNormal(n), (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit) | ${tileIdBit}u, opacity, 0.0);
 }` : ''}
 
-fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
+fn project(point: ${surface ? 'SurfacePoint' : 'Point'}, xyz: vec3f, depth: f32) -> Ellipse {
   ${surface ? 'if (identity.y == 0u && camera.viewport.w == 0.0 && isTile(point)) { return projectTile(point, xyz, depth); }' : ''}
   var ellipse: Ellipse;
   if (!(depth >= camera.clip.x && depth <= camera.clip.y)) { return ellipse; }
-  let style = select(0u,u32(point.covariance1.w),identity.y != 0u);
+  let style = ${surface ? '0u' : 'select(0u,u32(point.covariance1.w),identity.y != 0u)'};
   let pixelArea = camera.clip.w == 2.0 && style == 0u;
   let compensated = camera.clip.w == 1.0${ray ? ' || camera.clip.w == 5.0' : ''};
   let minimum = select(${gaussianOpacityCutoff}, ${compensatedOpacityCutoff}, compensated || pixelArea);
-  if (point.position.w * opacity < minimum) { return ellipse; }
+  if (${surface ? 'point.alpha' : 'point.position.w'} * opacity < minimum) { return ellipse; }
   let viewport = camera.viewport.xy;
   let focal = camera.viewport.z;
   let perspective = camera.viewport.w == 0.0;
@@ -405,12 +500,12 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let variance = select(select(.3,camera.clip.z,camera.clip.z >= 0.0),0.0,pixelArea);
   let det = max(0.0,rawXX*rawYY - xy*xy);
   let change = variance * (max(0.0,rawXX+rawYY) + variance);
-  var alpha = point.position.w${contours || surface ? '' : ' * opacity'};
+  var alpha = ${surface ? 'point.alpha' : `point.position.w${contours ? '' : ' * opacity'}`};
   if (compensated && change > 0.0) { alpha *= sqrt(det/(det+change)); }
   if (!(alpha >= minimum)) { return ellipse; }
   ${contours ? 'let flags = select(u32(point.covariance1.w + 0.5),0u,identity.y != 0u);' : ''}
-  ${shrinkOrdinary(ray, local, contours, surface) ? 'var' : 'let'} rgb = u32(point.covariance0.w) | (style << 24u) ${contours ? '| (((flags >> 4u) & 1u) << 31u)' : ''};
-  let reach = select(3.0,point.extra.x,style > 0u);
+  ${shrinkOrdinary(ray, local, contours, surface) ? 'var' : 'let'} rgb = ${surface ? 'point.color' : `u32(point.covariance0.w) | (style << 24u) ${contours ? '| (((flags >> 4u) & 1u) << 31u)' : ''}`};
+  let reach = ${surface ? '3.0' : 'select(3.0,point.extra.x,style > 0u)'};
   ${ray ? `
   if (perspective && style == 0u) {
     var useRay = camera.clip.w < 4.0;
@@ -489,13 +584,12 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   ` : ''}
   ${surface ? `
   let eye = -(right * camera.view[3].x + up * camera.view[3].y + back * camera.view[3].z);
-  let toCam = select(back, eye - point.position.xyz, perspective);
+  let toCam = select(back, eye - point.pos, perspective);
   let toEye = select(vec3f(0.0, 0.0, 1.0), normalize(toCam), dot(toCam, toCam) > 1e-12);
-  let hasFace = identity.y == 0u && dot(point.extra.xyz, point.extra.xyz) > 0.0;
   var normal: vec2f;
   var planeReach = 0.0;
-  if (hasFace) {
-    let face = normalize(point.extra.xyz);
+  if (point.hasNormal) {
+    let face = normalize(point.normal);
     normal = packNormal(select(face, -face, dot(face, toEye) < 0.0));
     planeReach = ${discPlaneReach} * sqrt(max(dot(back, covariance * back), 0.0));
   } else {
@@ -529,10 +623,13 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (id.x < ${packed ? 'identity.z' : 'drawn'}) {
     ${packed ? '' : `if (hasPages) { source = pages.list[id.x / ${pageSplats}u] * ${pageSplats}u + id.x % ${pageSplats}u; }`}
     if (${packed ? 'true' : 'source < identity.z'}) {
-      var point = loadPoint(${packed ? 'id.x' : 'source'});
-      ${surface ? 'surfaceIndex = u32(max(point.covariance0.w, 0.0) + 0.5) & 255u;\n      surfaceSelfLit = identity.y == 0u && ((u32(max(point.covariance1.w, 0.0) + 0.5) >> 4u) & 2u) != 0u;' : ''}
+      ${surface ? `var point = loadPoint(source, identity.x == ${0x080000}u);
+      surfaceIndex = point.color & 255u;
+      surfaceSelfLit = point.selfLit;
       ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
-      let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
+      let xyz = (camera.view * vec4f(point.pos, 1.0)).xyz;` : `var point = loadPoint(${packed ? 'id.x' : 'source'});
+      ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
+      let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;`}
       depth = -xyz.z;
       ellipse = project(point, xyz, depth);
     }

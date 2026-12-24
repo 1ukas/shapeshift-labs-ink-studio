@@ -496,7 +496,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const facingAPI = facingSurface?.facingColors;
     let facingTable, uploadedFacing;
     let paintOverlay, paintData, lastPaintView;
-    const data = table(2048, 0, maxSize), bones = table(768, 4, maxSize);
+    const data = table(surfaceBufferMode ? 1024 : 2048, 0, maxSize, { integer: surfaceBufferMode }), bones = table(768, 4, maxSize);
     const fine = table(1536, 7, maxSize), pattern = table(2048, 10, maxSize);
     const toneStops = resources.texture();
     let constraintRows, constraintSlots, constraintPlan, constraintKey, constraintWorld, constraintMetadata, constraintCount, constraintMap, maskAt, constraintLab, constraintPairs, constraintAnchor;
@@ -933,6 +933,11 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       return wetVariants.get(key);
     }
     function surfaceDepthUniforms(world, camera, dirtyRows, depthFar) {
+      if (surfaceBufferMode) {
+        surfaceDepthUniformScratch.u_surfaceNormalCount = 0;
+        surfaceDepthUniformScratch.u_surfaceDepthFar = depthFar ?? camera.clipFar;
+        return surfaceDepthUniformScratch;
+      }
       const normals4 = world.renderMetadata?.normals4;
       const normals = normals4 ?? world.renderMetadata?.normals;
       surfaceNormalTable ??= table(512, surfaceNormalUnit, maxSize);
@@ -975,7 +980,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     }
 
     function drawSurfaceDepth(shader, buffer, gpuCull) {
-      surfaceNormalTable.bind();
+      if (!surfaceBufferMode) surfaceNormalTable.bind();
       buffer.ensureDepth();
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true);
       gl.clearBufferfv(gl.DEPTH, 0, depthClearOne);
@@ -1140,7 +1145,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       if (shader.footprints) footprintBinding.rebind();
       if (shader.gaussianMaterials) gaussianMaterialBinding.rebind();
       if (shader.pbr) pbrTable.bind();
-      if (shader.surfaceDepth || splatBaseUniforms.u_hasShellVis) surfaceNormalTable.bind();
+      if (!surfaceBufferMode && (shader.surfaceDepth || splatBaseUniforms.u_hasShellVis)) surfaceNormalTable.bind();
       viewportScratch[0] = width; viewportScratch[1] = height;
       const focal = height / 2 / options.tangent;
       if (options.proxy) { proxyGridScratch[0] = options.proxy.width / width; proxyGridScratch[1] = options.proxy.height / height; }
@@ -1189,7 +1194,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       } else if (options.surfaceAccum && surfaceDepth) {
         const gpuCull = pipeline.gpuCull;
         const tf = options.surfaceTF;
-        surfaceNormalTable.bind();
+        if (!surfaceBufferMode) surfaceNormalTable.bind();
         if (options.surfaceBuffer && splatPaletteDirty) {
           // ANGLE Vulkan skips descriptor refresh for texImage2D on an already-bound unit until rebound through null.
           textureUnit(splatPaletteUnit, null);
@@ -1948,7 +1953,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
           engravingBinding??=createEngravingBinding(engravingAPI);
           const attached=engravingBinding(world,geometryData,geometryDirty,frame.engravingLight??[-.45,.8,.55]);
           data.upload(attached.data,attached.data.length,attached.changedRows);engravingUniforms=attached.uniforms;
-        }else data.upload(geometryData, world.count * 16, geometryDirty, Boolean(world.livePages));
+        }else data.upload(geometryData, world.count * (surfaceBufferMode ? 8 : 16), geometryDirty, Boolean(world.livePages));
         if (!raw && disabledViewColors !== 3 && facingAPI && world.surfaceData) {
           if (!facingPlans.has(world)) facingPlans.set(world, facingAPI.table(world,
             (settings, ramp) => facingSurface.prepareFacing(settings, world.pal, world.paletteRoles, ramp),
@@ -3144,8 +3149,10 @@ export function createRenderer(canvas, { toolkit, specialize = true, reuseOrder 
   };
   canvas.addEventListener?.('webglcontextlost', lose);
   function validateWorld(world, frame) {
-    if (!(world?.data instanceof Float32Array) || !Number.isSafeInteger(world.count) ||
-        world.count < 0 || world.count * 16 > world.data.length || !world.pal?.length)
+    const isPacked = world?.data instanceof Uint32Array;
+    const stride = isPacked ? 8 : 16;
+    if ((!(world?.data instanceof Float32Array) && !(surfaceBuffer && isPacked)) || !Number.isSafeInteger(world.count) ||
+        world.count < 0 || world.count * stride > world.data.length || !world.pal?.length)
       throw new TypeError('Render expects a world with packed splats, a count, and a palette');
     if (world.fine && world.fine.length < world.count * 12 || world.pix && world.pix.length < world.count * 8)
       throw new RangeError('Ink Studio material data is shorter than the splat count');

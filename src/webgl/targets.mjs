@@ -13,8 +13,10 @@ export function createTargets(gl, resources) {
     view.sort();
     return view;
   };
-  const subImage = (row, rowCount, values, floatOffset, width) =>
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, width, rowCount, gl.RGBA, gl.FLOAT, values, floatOffset);
+  const subImage = (row, rowCount, values, offset, width, integer) =>
+    integer
+      ? gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, width, rowCount, gl.RGBA_INTEGER, gl.UNSIGNED_INT, values, offset)
+      : gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, width, rowCount, gl.RGBA, gl.FLOAT, values, offset);
   const textureUnit = (unit, texture) => {
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -90,17 +92,18 @@ export function createTargets(gl, resources) {
 
   // The shader addresses an entire sample in one row. An incomplete final row
   // is zero-padded without copying the complete scene on every upload.
-  function table(width, unit, maxSize) {
+  function table(width, unit, maxSize, { integer = false } = {}) {
     const texture = resources.texture();
     const stride = width * 4;
-    const tail = new Float32Array(stride);
+    const tail = integer ? new Uint32Array(stride) : new Float32Array(stride);
     let rows = 0;
     function upload(values, count = values.length, dirtyRows, sparseAllocation = false) {
       const next = Math.max(1, Math.ceil(count / stride));
       if (next > maxSize) throw new RangeError('Ink Studio data exceeds the WebGL texture size limit');
       textureUnit(unit, texture);
       if (sparseAllocation ? next > rows : next !== rows) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
+        if (integer) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, width, next, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, null);
+        else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
         rows = next;
         if (!sparseAllocation) dirtyRows = undefined;
       }
@@ -118,15 +121,16 @@ export function createTargets(gl, resources) {
           while (i < ordered.length && ordered[i] <= end && ordered[i] < full) {
             end = ordered[i++] + 1;
           }
-          subImage(first, end - first, values, first * stride, width);
+          subImage(first, end - first, values, first * stride, width, integer);
         }
       } else if (full) {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, full, gl.RGBA, gl.FLOAT, values);
+        if (integer) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, full, gl.RGBA_INTEGER, gl.UNSIGNED_INT, values);
+        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, full, gl.RGBA, gl.FLOAT, values);
       }
       if (uploadTail) {
         tail.fill(0);
         tail.set(values.subarray(full * stride, count));
-        subImage(full, 1, tail, 0, width);
+        subImage(full, 1, tail, 0, width, integer);
       }
     }
     function uploadRows(count, chunks) {
@@ -134,7 +138,8 @@ export function createTargets(gl, resources) {
       if (next > maxSize) throw new RangeError('Ink Studio data exceeds the WebGL texture size limit');
       textureUnit(unit, texture);
       if (next > rows) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
+        if (integer) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, width, next, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, null);
+        else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, next, 0, gl.RGBA, gl.FLOAT, null);
         rows = next;
       }
       const full = Math.floor(count / stride);
@@ -149,11 +154,11 @@ export function createTargets(gl, resources) {
             run++;
             i++;
           }
-          subImage(row, run, values, offset, width);
+          subImage(row, run, values, offset, width, integer);
         } else if (row === full && full < next) {
           tail.fill(0);
           tail.set(values.subarray(offset, offset + length));
-          subImage(full, 1, tail, 0, width);
+          subImage(full, 1, tail, 0, width, integer);
         }
       }
     }

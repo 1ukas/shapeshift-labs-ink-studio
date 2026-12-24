@@ -5,10 +5,7 @@ use crate::tiles::Patch;
 
 pub const AO_R: f32 = 0.14;
 pub const AO_K: f32 = 1.5;
-pub const TILE_FLAG: f32 = 8192.0;
-pub const JOINT_FLAG: f32 = 16384.0;
-const EMISSIVE_FLAG: f32 = 32.0;
-const SOLID_ALPHA: f32 = 3.0;
+const SOLID_ALPHA: f32 = schema::REC_ALPHA_SOLID;
 const EDGE_PROBE: f32 = 0.1;
 const LEDGE_STEP: f32 = 0.09;
 const LEDGE_OUT: f32 = 0.07;
@@ -318,14 +315,13 @@ pub fn select_ramp(scene: &Scene, mat: &Material, x: f32, y: f32, z: f32) -> (us
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Tone {
-    rgb: f32,
+    rgb: u32,
     is_emissive: bool,
 }
 
 #[derive(Default)]
 pub struct Splats {
-    pub data: Vec<f32>,
-    pub normals: Vec<f32>,
+    pub data: Vec<u32>,
     pub owners: Vec<u32>,
 }
 
@@ -339,10 +335,10 @@ pub fn shade_of(scene: &Scene, noise: &BuilderNoise, [x, y, z]: [f32; 3], [nx, n
 }
 
 #[inline]
-fn ramp_rgb(scene: &Scene, (ramp_off, ramp_len): (usize, usize), shade: f32) -> f32 {
+fn ramp_rgb(scene: &Scene, (ramp_off, ramp_len): (usize, usize), shade: f32) -> u32 {
     let idx = (shade * ramp_len as f32).floor().clamp(0.0, (ramp_len - 1) as f32) as usize;
     let pal_idx = scene.material_floats[ramp_off + idx] as usize;
-    scene.palette.get(pal_idx).copied().unwrap_or(0) as f32
+    scene.palette.get(pal_idx).copied().unwrap_or(0)
 }
 
 pub fn open_sky(scene: &Scene, grid: &SpatialGrid, noise: &BuilderNoise, [x, y, z]: [f32; 3], [nx, ny, nz]: [f32; 3]) -> f32 {
@@ -411,16 +407,12 @@ pub fn tile_tone(scene: &Scene, grid: &SpatialGrid, noise: &BuilderNoise, mat: &
 
 pub fn pack_tile(tone: Tone, patch: &Patch, owner_id: u32, out: &mut Splats) {
     let Patch { c, u, v, n, hu, hv, joint } = *patch;
-    let (su, sv) = (hu * hu / 3.0, hv * hv / 3.0);
-    let cov = |i: usize, j: usize| su * u[i] * u[j] + sv * v[i] * v[j];
-    let kind = TILE_FLAG + JOINT_FLAG * joint as u32 as f32 + if tone.is_emissive { EMISSIVE_FLAG } else { 0.0 };
-    out.data.extend_from_slice(&[
-        c[0], c[1], c[2], SOLID_ALPHA,
-        cov(0, 0), cov(0, 1), cov(0, 2), tone.rgb,
-        cov(1, 1), cov(1, 2), cov(2, 2), kind,
-        0.0, 0.0, 0.0, 0.0,
-    ]);
-    out.normals.extend_from_slice(&n);
+    let flags = schema::REC_FLAG_TILE
+        | (((joint as u32) & schema::REC_JOINT_MASK) << schema::REC_JOINT_SHIFT)
+        | if tone.is_emissive { schema::REC_FLAG_EMISSIVE } else { 0 }
+        | schema::REC_FLAG_HAS_NORMAL;
+    let rec = crate::record::pack_record(c, u, v, n, [hu, hv, 0.0], tone.rgb, SOLID_ALPHA, 1.0, flags, 0);
+    out.data.extend_from_slice(&rec);
     out.owners.push(owner_id);
 }
 
@@ -462,35 +454,44 @@ pub fn shade_and_pack(
     } else {
         res * 0.3
     };
-    let kind = if mat.is_em() { EMISSIVE_FLAG } else { 0.0 };
+    let emissive = if mat.is_em() { schema::REC_FLAG_EMISSIVE } else { 0 };
 
-    if nx == 0.0 && ny == 0.0 && nz == 0.0 {
-        let v = radius * radius;
-        out.data.extend_from_slice(&[
-            x, y, z, SOLID_ALPHA,
-            v, 0.0, 0.0, packed_rgb,
-            v, 0.0, v, kind,
-            0.0, 0.0, 0.0, 0.0,
-        ]);
-        out.normals.extend_from_slice(&[0.0, 0.0, 0.0]);
+    let rec = if nx == 0.0 && ny == 0.0 && nz == 0.0 {
+        crate::record::pack_record(
+            [x, y, z],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [radius, radius, radius],
+            packed_rgb,
+            SOLID_ALPHA,
+            1.0,
+            emissive,
+            0,
+        )
     } else {
         let len_sq = nx * nx + ny * ny + nz * nz;
-        let (u, v, w) = if (len_sq - 1.0).abs() > 4.0 * f32::EPSILON {
+        let n = if (len_sq - 1.0).abs() > 4.0 * f32::EPSILON {
             let l = len_sq.sqrt();
             let inv = if l == 0.0 { 1.0 } else { 1.0 / l };
-            (nx * inv, ny * inv, nz * inv)
+            [nx * inv, ny * inv, nz * inv]
         } else {
-            (nx, ny, nz)
+            [nx, ny, nz]
         };
-        let p = radius * radius;
-        let d = thickness * thickness - p;
-        out.data.extend_from_slice(&[
-            x, y, z, SOLID_ALPHA,
-            p + d * u * u, d * u * v, d * u * w, packed_rgb,
-            p + d * v * v, d * v * w, p + d * w * w, kind,
-            0.0, 0.0, 0.0, 0.0,
-        ]);
-        out.normals.extend_from_slice(&[u, v, w]);
-    }
+        let (u, v, n) = crate::record::basis_from_normal(n);
+        crate::record::pack_record(
+            [x, y, z],
+            u,
+            v,
+            n,
+            [radius, radius, thickness],
+            packed_rgb,
+            SOLID_ALPHA,
+            1.0,
+            emissive | schema::REC_FLAG_HAS_NORMAL,
+            0,
+        )
+    };
+    out.data.extend_from_slice(&rec);
     out.owners.push(owner_id);
 }

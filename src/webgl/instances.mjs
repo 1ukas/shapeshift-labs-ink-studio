@@ -1,3 +1,5 @@
+import { SPLAT_WORDS, decodeAlpha, decodeBasis, decodeColor, decodeScales, isTileWord } from '../splat-record.mjs';
+
 /* Stable authored placements backed by immutable, native baked splats. */
 const plans = new WeakMap();
 const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
@@ -12,13 +14,40 @@ const hex = text => parseInt(text.slice(5) + text.slice(3, 5) + text.slice(1, 3)
 const opacityOrderChanged = (a, b) => Boolean(a) !== Boolean(b) || (a >= 1) !== (b >= 1);
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
+const instBasis = new Float32Array(9);
+const instScales = new Float32Array(3);
+
 function bounds(data, count) {
+  const isPacked = data instanceof Uint32Array;
+  const stride = isPacked ? SPLAT_WORDS : 16;
+  const f32 = isPacked ? new Float32Array(data.buffer, data.byteOffset, data.length) : data;
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   const sortLo = lo.slice(), sortHi = hi.slice();
   let reach = 0;
-  for (let i = 0; i < count * 16; i += 16) {
-    const x=data[i], y=data[i+1], z=data[i+2], alpha=data[i+3], xx=data[i+4], xy=data[i+5],
-      xz=data[i+6], rgb=data[i+7], yy=data[i+8], yz=data[i+9], zz=data[i+10], kind=data[i+11];
+  for (let i = 0; i < count * stride; i += stride) {
+    const x = f32[i], y = f32[i + 1], z = f32[i + 2];
+    let alpha, xx, xy, xz, yy, yz, zz, rgb, kind;
+    if (isPacked) {
+      const w6 = data[i + 6], w7 = data[i + 7];
+      alpha = decodeAlpha(w6, w7);
+      rgb = decodeColor(w6);
+      kind = 0;
+      decodeBasis(data[i + 3], data[i + 4], instBasis);
+      decodeScales(data[i + 4], data[i + 5], instScales);
+      const div = isTileWord(w7) ? 3 : 1;
+      const s0 = instScales[0] * instScales[0] / div;
+      const s1 = instScales[1] * instScales[1] / div;
+      const s2 = instScales[2] * instScales[2] / div;
+      xx = s0 * instBasis[0] * instBasis[0] + s1 * instBasis[3] * instBasis[3] + s2 * instBasis[6] * instBasis[6];
+      xy = s0 * instBasis[0] * instBasis[1] + s1 * instBasis[3] * instBasis[4] + s2 * instBasis[6] * instBasis[7];
+      xz = s0 * instBasis[0] * instBasis[2] + s1 * instBasis[3] * instBasis[5] + s2 * instBasis[6] * instBasis[8];
+      yy = s0 * instBasis[1] * instBasis[1] + s1 * instBasis[4] * instBasis[4] + s2 * instBasis[7] * instBasis[7];
+      yz = s0 * instBasis[1] * instBasis[2] + s1 * instBasis[4] * instBasis[5] + s2 * instBasis[7] * instBasis[8];
+      zz = s0 * instBasis[2] * instBasis[2] + s1 * instBasis[5] * instBasis[5] + s2 * instBasis[8] * instBasis[8];
+    } else {
+      alpha=data[i+3]; xx=data[i+4]; xy=data[i+5];
+      xz=data[i+6]; rgb=data[i+7]; yy=data[i+8]; yz=data[i+9]; zz=data[i+10]; kind=data[i+11];
+    }
     if (!Number.isFinite(x + y + z + alpha + xx + xy + xz + yy + yz + zz) || Math.max(Math.abs(x),Math.abs(y),Math.abs(z)) > 1e6 ||
         alpha < 0 || alpha > 1e6 || !Number.isInteger(rgb) || rgb < 0 || rgb > maxCount ||
         !Number.isInteger(kind) || kind < 0 || kind % 16 || (kind & 1536) || xx < 0 || yy < 0 || zz < 0)
@@ -44,7 +73,9 @@ const bakedPrototypes = new WeakMap();
 function bakedPrototype(world) {
   const known = bakedPrototypes.get(world);
   if (known?.source === world.data && known.asset.count === world.count) return known.asset;
-  const data = world.data.slice(0, world.count * 16);
+  const isPacked = world.data instanceof Uint32Array;
+  const stride = isPacked ? SPLAT_WORDS : 16;
+  const data = world.data.slice(0, world.count * stride);
   const sourceStyles = world.materialPixelStyles;
   if (sourceStyles != null && (!(sourceStyles instanceof Float32Array) || sourceStyles.length < world.count * 4))
     throw new TypeError('Instance material pixel styles are shorter than their prototype');
@@ -159,8 +190,10 @@ export function createSplatInstances(prototypes, instances) {
   const assets = new Map(), unique = new Map();
   let sharedCount = 0;
   for (const [id, world] of Object.entries(prototypes)) {
-    if (!name(id) || !(world?.data instanceof Float32Array) || !Number.isSafeInteger(world.count) ||
-        world.count <= 0 || world.count > maxCount || world.count * 16 > world.data.length ||
+    const isPacked = world?.data instanceof Uint32Array;
+    const stride = isPacked ? SPLAT_WORDS : 16;
+    if (!name(id) || !(world?.data instanceof Float32Array || isPacked) || !Number.isSafeInteger(world.count) ||
+        world.count <= 0 || world.count > maxCount || world.count * stride > world.data.length ||
         world.moving?.length || world.back?.length || world.anim || world.fine || world.pix ||
         world.surfaceData || world.paintCorrections || world.effectParticles?.length || world.sortRanges?.length)
       throw new TypeError('Expected a stationary baked splat prototype for ' + id);

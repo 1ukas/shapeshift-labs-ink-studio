@@ -1,3 +1,4 @@
+import { SPLAT_WORDS, decodeAlpha, decodeNormal, isTileWord, decodeScales, decodeBasis } from '../splat-record.mjs';
 import { cameraLens } from './camera-lens.mjs';
 import { cameraImpulses } from './camera-impulses.mjs';
 import {
@@ -90,9 +91,14 @@ export function withCameraPose(camera, pose, reflected = false) {
   return { ...camera, eye: checked.eye, view };
 }
 
+const tmpBasis = new Float32Array(9);
+const tmpScales = new Float32Array(3);
+const tmpNormal = new Float32Array(3);
+
 function placedDepth(row, i, project) {
   const src = row.asset.data, a = row.matrix, at = row.at;
-  const x = src[i], y = src[i+1], z = src[i+2], f = Math.fround;
+  const f32 = src instanceof Uint32Array ? new Float32Array(src.buffer, src.byteOffset, src.length) : src;
+  const x = f32[i], y = f32[i+1], z = f32[i+2], f = Math.fround;
   return f(project(f(a[0]*x + a[1]*y + a[2]*z + at[0]),
     f(a[3]*x + a[4]*y + a[5]*z + at[1]), f(a[6]*x + a[7]*y + a[8]*z + at[2])));
 }
@@ -127,11 +133,15 @@ function collectRowTransparent(cache, data, count, view, projection, splatScale,
       const end = Math.min(start + CHUNK, count);
       const inside = vz + half < 0 && px * (Math.abs(vx) + half) <= margin * (-vz - half) &&
         py * (Math.abs(vy) + half) <= margin * (-vz - half);
-      for (let i = start, o = start * 16; i < end; i++, o += 16) {
-        const alpha = data[o + 3];
+      const isPacked = data instanceof Uint32Array;
+      const dStride = isPacked ? SPLAT_WORDS : 16;
+      const f32 = isPacked ? new Float32Array(data.buffer, data.byteOffset, data.length) : data;
+      for (let i = start, o = start * dStride; i < end; i++, o += dStride) {
+        const alpha = isPacked ? decodeAlpha(data[o + 6], data[o + 7]) : data[o + 3];
         if (alpha <= 0) continue;
-        if (!(alpha < 1 || needsAlphaBlend(data[o + 11]) || styles && isSoftStyle(styles, i, coverageStride, softMode))) continue;
-        const x = data[o], y = data[o + 1], z = data[o + 2];
+        const blend = isPacked ? (data[o + 7] & 255) < 255 : needsAlphaBlend(data[o + 11]);
+        if (!(alpha < 1 || blend || styles && isSoftStyle(styles, i, coverageStride, softMode))) continue;
+        const x = f32[o], y = f32[o + 1], z = f32[o + 2];
         const depthZ = v2*x + v6*y + v10*z + v14;
         const baseRadius = radii[i];
         if (!inside) {
@@ -213,11 +223,15 @@ function collectSpans(cache, data, count, view, projection, splatScale, depth, c
       if (bounds[b + 5]) {
         const inside = pageInside || vz + half < 0 && px * (Math.abs(vx) + half) <= margin * (-vz - half) &&
           py * (Math.abs(vy) + half) <= margin * (-vz - half);
-        for (let i = start, o = start * 16; i < end; i++, o += 16) {
-          const alpha = data[o + 3];
+        const isPacked = data instanceof Uint32Array;
+        const dStride = isPacked ? SPLAT_WORDS : 16;
+        const f32 = isPacked ? new Float32Array(data.buffer, data.byteOffset, data.length) : data;
+        for (let i = start, o = start * dStride; i < end; i++, o += dStride) {
+          const alpha = isPacked ? decodeAlpha(data[o + 6], data[o + 7]) : data[o + 3];
           if (alpha <= 0) continue;
-          if (!(alpha < 1 || needsAlphaBlend(data[o + 11]) || styles && isSoftStyle(styles, i, coverageStride, softMode))) continue;
-          const x = data[o], y = data[o + 1], z = data[o + 2];
+          const blend = isPacked ? (data[o + 7] & 255) < 255 : needsAlphaBlend(data[o + 11]);
+          if (!(alpha < 1 || blend || styles && isSoftStyle(styles, i, coverageStride, softMode))) continue;
+          const x = f32[o], y = f32[o + 1], z = f32[o + 2];
           const depthZ = v2*x + v6*y + v10*z + v14;
           const baseRadius = radii[i];
           if (!inside) {
@@ -246,7 +260,12 @@ function collectSpans(cache, data, count, view, projection, splatScale, depth, c
   collected.transCount = transCount;
 }
 
-function facesAway({ normals, stride, eye }, i, x, y, z, size) {
+function facesAway({ normals, packed, stride, eye }, i, x, y, z, size) {
+  if (packed) {
+    const base = i * SPLAT_WORDS;
+    decodeNormal(packed[base + 3], packed[base + 4], packed[base + 7], tmpNormal);
+    return tmpNormal[0] * (eye[0] - x) + tmpNormal[1] * (eye[1] - y) + tmpNormal[2] * (eye[2] - z) < -size;
+  }
   const n = i * stride;
   return normals[n] * (eye[0] - x) + normals[n + 1] * (eye[1] - y) + normals[n + 2] * (eye[2] - z) < -size;
 }
@@ -274,12 +293,16 @@ function projectCulled(cache, data, count, view, projection, splatScale, depth, 
     }
     const inside = vz + half < 0 && px * (Math.abs(vx) + half) <= margin * (-vz - half) &&
       py * (Math.abs(vy) + half) <= margin * (-vz - half);
-    for (let i = start, o = start * 16; i < end; i++, o += 16) {
-      if (data[o + 3] <= 0) {
+    const isPacked = data instanceof Uint32Array;
+    const dStride = isPacked ? SPLAT_WORDS : 16;
+    const f32 = isPacked ? new Float32Array(data.buffer, data.byteOffset, data.length) : data;
+    for (let i = start, o = start * dStride; i < end; i++, o += dStride) {
+      const alpha = isPacked ? decodeAlpha(data[o + 6], data[o + 7]) : data[o + 3];
+      if (alpha <= 0) {
         depth[i] = NaN;
         continue;
       }
-      const x = data[o], y = data[o + 1], z = data[o + 2];
+      const x = f32[o], y = f32[o + 1], z = f32[o + 2];
       const depthZ = v2*x + v6*y + v10*z + v14;
       const baseRadius = radii[i];
       if (!inside) {
@@ -430,14 +453,19 @@ function composeTransparent(buffers, staticOrder, staticDepth, staticKept, dynam
 export function createDepthSorter() {
   const buffers = { counts: new Uint32Array(512), activeRows: new Int32Array(0) }, chunkCache = createPageBounds({ radii: true });
   const collected = { spanCount: 0, spanSplatCount: 0, transCount: 0 };
-  const backfaces = { normals: null, stride: 3, eye: null };
+  const backfaces = { normals: null, packed: null, stride: 3, eye: null };
   const lens = { view: null, eye: null };
   const viewDepth = (x, y, z) => { const v = lens.view; return v[2]*x + v[6]*y + v[10]*z + v[14]; };
   const eyeDistance = (x, y, z) => { const e = lens.eye; return -((x-e[0])**2 + (y-e[1])**2 + (z-e[2])**2); };
-  function backfacesFor(metadata, eye) {
+  function backfacesFor(metadata, eye, data) {
+    if (data instanceof Uint32Array) {
+      if (!eye) return undefined;
+      backfaces.normals = null; backfaces.packed = data; backfaces.stride = SPLAT_WORDS; backfaces.eye = eye;
+      return backfaces;
+    }
     const normals = metadata?.normals ?? metadata?.normals4;
     if (!normals) return undefined;
-    backfaces.normals = normals; backfaces.stride = metadata.normals ? 3 : 4; backfaces.eye = eye;
+    backfaces.normals = normals; backfaces.packed = null; backfaces.stride = metadata.normals ? 3 : 4; backfaces.eye = eye;
     return backfaces;
   }
   const activeRowsCache = { world: null, livePages: null, version: -1, count: 0, frontRows: 0, activeRowCount: 0 };
@@ -467,7 +495,7 @@ export function createDepthSorter() {
     for (const row of dynamicChangedRows) refreshRow(chunkCache, data, row, chunks, styles, coverageStride, softMode);
     const dynamicVisible = grown(buffers, 'dynamicVisible', Int32Array, Math.min(frontRows * TEXTURE_ROW, count));
     const dynamicCount = collectRowTransparent(chunkCache, data, count, view, projection, splatScale, buffers.depth, chunkVisible,
-      backfacesFor(eye && world.renderMetadata, eye), 0, frontRows, dynamicVisible, styles, coverageStride, softMode);
+      backfacesFor(eye && world.renderMetadata, eye, data), 0, frontRows, dynamicVisible, styles, coverageStride, softMode);
     const transKept = composeTransparent(buffers, buffers.staticWorldOrder, buffers.staticWorldDepth, dynamicCache.staticKept, dynamicCount, dynamicCache.frontKept, count, world.back, stride);
     sort.transparentOrder = transKept ? buffers.transOrder.subarray(0, transKept * stride) : emptyOrder;
     if (temporal.valid) temporal.transKept = transKept;
@@ -557,20 +585,23 @@ export function createDepthSorter() {
         }
       }
     }
+    const isPacked = data instanceof Uint32Array;
+    const dStride = isPacked ? SPLAT_WORDS : 16;
+    const f32 = isPacked ? new Float32Array(data.buffer, data.byteOffset, data.length) : data;
     if (eye && world.gaussianSort === 'cameraDistance') {
-      for (let i = 0, o = 0; i < frontEnd; i++, o += 16) depth[i] = project(data[o], data[o + 1], data[o + 2]);
+      for (let i = 0, o = 0; i < frontEnd; i++, o += dStride) depth[i] = project(f32[o], f32[o + 1], f32[o + 2]);
       if (livePages) {
         for (let p = 0; p < livePages.length; p++) {
           const from = livePages[p] * TEXTURE_ROW, to = Math.min(from + TEXTURE_ROW, count);
-          for (let i = from, o = from * 16; i < to; i++, o += 16) depth[i] = project(data[o], data[o + 1], data[o + 2]);
+          for (let i = from, o = from * dStride; i < to; i++, o += dStride) depth[i] = project(f32[o], f32[o + 1], f32[o + 2]);
         }
       }
     } else if (!culling) {
-      for (let i = 0, o = 0; i < frontEnd; i++, o += 16) depth[i] = m2*data[o] + m6*data[o + 1] + m10*data[o + 2] + m14;
+      for (let i = 0, o = 0; i < frontEnd; i++, o += dStride) depth[i] = m2*f32[o] + m6*f32[o + 1] + m10*f32[o + 2] + m14;
       if (livePages) {
         for (let p = 0; p < livePages.length; p++) {
           const from = livePages[p] * TEXTURE_ROW, to = Math.min(from + TEXTURE_ROW, count);
-          for (let i = from, o = from * 16; i < to; i++, o += 16) depth[i] = m2*data[o] + m6*data[o + 1] + m10*data[o + 2] + m14;
+          for (let i = from, o = from * dStride; i < to; i++, o += dStride) depth[i] = m2*f32[o] + m6*f32[o + 1] + m10*f32[o + 2] + m14;
         }
       }
     } else if (staticCullHit) {
@@ -616,7 +647,7 @@ export function createDepthSorter() {
         grown(buffers, 'spans', Int32Array, maxSpans * 2);
         grown(buffers, 'transVisible', Int32Array, Math.max(4096, instanceCount));
         collectSpans(chunkCache, data, count, view, projection, splatScale, depth, chunkVisible,
-          backfacesFor(metadata, eye), activeRows, activeRowCount, buffers, styles, coverageStride, softMode,
+          backfacesFor(metadata, eye, data), activeRows, activeRowCount, buffers, styles, coverageStride, softMode,
           livePages ? frontRows : 0, livePages ? frontEnd : 0, collected);
         spanCount = collected.spanCount;
         gpuTransCount = collected.transCount;
@@ -636,11 +667,11 @@ export function createDepthSorter() {
         } else staticCull.valid = false;
       } else {
         visibleCount = projectCulled(chunkCache, data, count, view, projection, splatScale, depth, visible, chunkVisible,
-          backfacesFor(metadata, eye), activeRows, activeRowCount);
+          backfacesFor(metadata, eye, data), activeRows, activeRowCount);
         sort.visibleCount = visibleCount;
       }
     }
-    for (const i of world.moving ?? emptyOrder) {
+    if (!isPacked) for (const i of world.moving ?? emptyOrder) {
       if (i >= count) continue;
       if (culling) visibleCount = revive(depth, visible, visibleCount, i);
       const o = i * 16, kind = (data[o + 11] | 0) & 15;
@@ -686,10 +717,12 @@ export function createDepthSorter() {
         transVisible = grown(buffers, 'transVisible', Int32Array, activeCount);
         for (let k = 0; k < visibleCount; k++) {
           const i = visible[k];
-          if (rasterRows && rasterRows[i * 16 + 3] <= 0) continue;
-          const o = i * 16, alpha = data[o + 3];
+          if (rasterRows && (rasterRows instanceof Uint32Array ? decodeAlpha(rasterRows[i * SPLAT_WORDS + 6], rasterRows[i * SPLAT_WORDS + 7]) : rasterRows[i * 16 + 3]) <= 0) continue;
+          const o = i * dStride;
+          const alpha = isPacked ? decodeAlpha(data[o + 6], data[o + 7]) : data[o + 3];
           if (alpha <= 0) continue;
-          if (alpha < 1 || needsAlphaBlend(data[o + 11]) || styles && isSoftStyle(styles, i, coverageStride, softMode)) {
+          const blend = isPacked ? (data[o + 7] & 255) < 255 : needsAlphaBlend(data[o + 11]);
+          if (alpha < 1 || blend || styles && isSoftStyle(styles, i, coverageStride, softMode)) {
             transVisible[transCount++] = i;
           } else if (stride === 1) {
             order[opaqueCount++] = i;
@@ -703,10 +736,13 @@ export function createDepthSorter() {
       for (const row of instances ?? emptyInstances) {
         const src = row.asset.data, n = row.asset.count, ref = row.index + 1, base = count + row.start;
         const rowOpaque = row.authored.opacity >= 1, rowStyles = row.asset.materialPixelStyles, isFront = Boolean(row.authored.front);
-        for (let m = 0, o = 0; m < n; m++, o += 16, nextInstance++) {
-          const alpha = src[o + 3];
+        const srcPacked = src instanceof Uint32Array;
+        const srcStride = srcPacked ? SPLAT_WORDS : 16;
+        for (let m = 0, o = 0; m < n; m++, o += srcStride, nextInstance++) {
+          const alpha = srcPacked ? decodeAlpha(src[o + 6], src[o + 7]) : src[o + 3];
           if (alpha <= 0) continue;
-          if (!rowOpaque || alpha < 1 || needsAlphaBlend(src[o + 11]) || rowStyles && isSoftStyle(rowStyles, m, coverageStride, softMode)) {
+          const blend = srcPacked ? (src[o + 7] & 255) < 255 : needsAlphaBlend(src[o + 11]);
+          if (!rowOpaque || alpha < 1 || blend || rowStyles && isSoftStyle(rowStyles, m, coverageStride, softMode)) {
             depth[nextInstance] = placedDepth(row, o, project);
             instanceSource[nextInstance - count] = base + m;
             instanceRef[nextInstance - count] = ref;
@@ -739,7 +775,7 @@ export function createDepthSorter() {
           const dynamicVisible = grownCopy(buffers, 'dynamicVisible', Int32Array, dynamicCapacity);
           const metadata = cullBackfaces && eye && world.renderMetadata;
           dynamicCount = collectRowTransparent(chunkCache, data, count, view, projection, splatScale, depth, chunkVisible,
-            backfacesFor(metadata, eye), 0, dynFrontRows, dynamicVisible, styles, coverageStride, softMode, instNonFrontTransCount);
+            backfacesFor(metadata, eye, data), 0, dynFrontRows, dynamicVisible, styles, coverageStride, softMode, instNonFrontTransCount);
           sort.visibleCount += dynamicCount - instNonFrontTransCount;
         }
         transKept = composeTransparent(buffers, buffers.staticWorldOrder, buffers.staticWorldDepth, staticWorldKept, dynamicCount, frontKept, count, world.back, stride);
@@ -772,7 +808,8 @@ export function createDepthSorter() {
     const frontRanges = [];
     for (const row of instances ?? emptyInstances) {
       const first = nextInstance;
-      for (let o = 0; o < row.asset.data.length; o += 16) depth[nextInstance++] = placedDepth(row,o,project);
+      const srcStride = row.asset.data instanceof Uint32Array ? SPLAT_WORDS : 16;
+      for (let o = 0; o < row.asset.data.length; o += srcStride) depth[nextInstance++] = placedDepth(row,o,project);
       if (row.authored.front) frontRanges.push([first, nextInstance]);
     }
     let min = Infinity, max = -Infinity;
@@ -797,7 +834,8 @@ export function createDepthSorter() {
         if (row.authored.front) continue;
         const [lo,hi] = depthBounds(row,view);
         if (lo >= min && hi <= max) continue;
-        for (let o = 0; o < row.asset.data.length; o += 16) {
+        const srcStride = row.asset.data instanceof Uint32Array ? SPLAT_WORDS : 16;
+        for (let o = 0; o < row.asset.data.length; o += srcStride) {
           const z=placedDepth(row,o,project);
           if (z < min) min = z;
           if (z > max) max = z;

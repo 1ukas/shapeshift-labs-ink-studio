@@ -13,6 +13,7 @@ import { environmentMediaGLSL,environmentMediaSource } from './environment-shade
 import { coverageSource, policyUniforms, maskUniforms, maskVaryings, maskFragment, maskVertex, ownerMaskWrite } from './contribution-shaders.mjs';
 
 import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsGLSL, tileFrameGLSL } from '../splat-tiles.mjs';
+import { splatRecordGLSL } from '../splat-record-glsl.mjs';
 
 export const scenePaletteSize = 64;
 export const MAX_LAMPS = 64;
@@ -143,7 +144,7 @@ void main() {
 }` : '';
   const SPLAT_VS = `#version 300 es
 precision highp float; precision highp int;
-uniform highp sampler2D u_data;
+${surfaceBuffer ? 'uniform highp usampler2D u_data;\n' + splatRecordGLSL : 'uniform highp sampler2D u_data;'}
 uniform highp sampler2D u_pageFade; uniform float u_hasPageFade;
 flat out float v_pageFade;
 ${facingColors ? facingColors.splatVertexGLSL : ''}
@@ -194,7 +195,7 @@ ${opaque ? '#define a_index gl_InstanceID' : 'layout(location=1) in int a_index;
 ${instances ? 'layout(location=2) in int a_instance; uniform highp sampler2D u_instances;' : ''}
 ${footprints ? 'uniform highp sampler2D u_footprintRows,u_footprintParams; flat out vec4 v_footprintMap; flat out vec2 v_footprintStyle, v_footprintZ; flat out vec4 v_footprintPlane;' : ''}
 out vec2 v_d; out vec3 v_conic; out vec4 v_color; out float v_depth;
-uniform highp sampler2D u_surfaceNormals; uniform int u_surfaceNormalCount;
+${surfaceBuffer ? '' : 'uniform highp sampler2D u_surfaceNormals; uniform int u_surfaceNormalCount;'}
 layout(std140) uniform ShellVis { uvec4 u_shellVis[${SHELL_VIS_VECTORS}]; };
 uniform float u_hasShellVis;
 uniform vec4 u_cutPlane;
@@ -311,8 +312,72 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     meta = texelFetch(u_instances, inst + ivec2(3, 0), 0);
     record += int(meta.x);
   }` : ''}
-  int row = record >> 9, col = (record & 511) << 2; v_ix = float(splatIndex);
-  vec4 t0 = texelFetch(u_data, ivec2(col, row), 0);
+  int row = record >> 9, col = (record & 511) << ${surfaceBuffer ? 1 : 2}; v_ix = float(splatIndex);
+  ${surfaceBuffer ? `uvec4 rec0 = texelFetch(u_data, ivec2(col, row), 0);
+  uvec4 rec1 = texelFetch(u_data, ivec2(col + 1, row), 0);
+  vec3 pos = vec3(uintBitsToFloat(rec0.x), uintBitsToFloat(rec0.y), uintBitsToFloat(rec0.z));
+  float alpha = recAlpha(rec1.z, rec1.w);
+  float authoredOpacity = recOpacity(rec1.w);
+  int kraw = int(rec1.w);
+  int flags = (rec1.w & REC_FLAG_EMISSIVE) != 0u ? 2 : 0;
+  int kind = 0;
+  bool isTile = (rec1.w & REC_FLAG_TILE) != 0u && u_ortho < 0.5;
+  int shellSlot = int(recShell(rec1.w));
+  vec3 recS = recScales(rec1.x, rec1.y);
+  mat3 recB = mat3(1.0);
+  vec3 packedNormal = vec3(0.0);
+  mat3 cov;
+  vec3 recMade = vec3(0.0);
+  ${pointWarp ? `bool isWarped = u_warpFirst >= 0 && splatIndex >= u_warpFirst${instances ? ' && instId == 0' : ''};
+  mat3 warpTurn = mat3(1.0); float warpGrow = 1.0; int warpInk = KEEP;
+  if (isWarped && u_rubble > 0.5) {
+    recMade = vec3(recUf16(rec1.x & REC_RUBBLE_DEEP_MASK), float((rec0.w >> REC_RUBBLE_TAG_SHIFT) & REC_RUBBLE_TAG_MASK), float(rec0.w & REC_RUBBLE_INDEX_MASK));
+    cov = mat3(recS.x * recS.x, 0.0, 0.0, 0.0, recS.y * recS.y, 0.0, 0.0, 0.0, recS.z * recS.z);
+  } else {
+    recB = recBasis(rec0.w, rec1.x);
+    packedNormal = (rec1.w & REC_FLAG_HAS_NORMAL) != 0u ? recB[2] : vec3(0.0);
+    cov = recCov(recB, recS);
+  }
+  if (isWarped && !warpPoint(cov[1][1] < min(cov[0][0], cov[2][2]), recMade, pos, warpTurn, warpGrow, warpInk)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }` : `recB = recBasis(rec0.w, rec1.x);
+  packedNormal = (rec1.w & REC_FLAG_HAS_NORMAL) != 0u ? recB[2] : vec3(0.0);
+  cov = recCov(recB, recS);`}
+  if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0) || (u_gpuCull > 0.5 && alpha < 1.0) || ${instances ? 'instId == 0 && ' : ''}dot(u_cutPlane, vec4(pos, 1.0)) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (u_hasShellVis > 0.5 && ${instances ? 'instId == 0 && ' : ''}shellSlot > 0) {
+    int shellIdx = shellSlot - 1;
+    uint shellWord = u_shellVis[shellIdx >> 7][(shellIdx >> 5) & 3];
+    if (((shellWord >> uint(shellIdx & 31)) & 1u) == 0u) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  }
+  if (authoredOpacity <= 0.0 || (u_gpuCull > 0.5 && authoredOpacity < 1.0)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  if (u_gpuCull > 0.5) {
+    float trace = cov[0][0] + cov[1][1] + cov[2][2];
+    float baseRadius = trace > 0.0 ? sqrt(trace) : 0.0;
+    if (!isTile) {
+      vec3 viewPos = (u_view * vec4(pos, 1.0)).xyz;
+      if (viewPos.z > -u_near) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+      if (u_ortho < 0.5) {
+        float radius = 3.0 * u_scale * baseRadius;
+        float edge = -viewPos.z * 1.15;
+        if (abs(viewPos.x * u_proj[0][0]) > edge + radius * u_proj[0][0] ||
+            abs(viewPos.y * u_proj[1][1]) > edge + radius * u_proj[1][1]) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
+      }
+    }
+    if (u_cullBackfaces > 0.5 && dot(packedNormal, pos - u_camPos) > u_scale * baseRadius + u_backfaceBias) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+  }
+  v_pageFade = u_hasPageFade > 0.5 ${instances ? '&& instId == 0 ' : ''}? texelFetch(u_pageFade, ivec2((row >> 2) & 511, row >> 11), 0)[row & 3] : 0.0;
+  v_paint = 0;
+  float colorCode = float(recColor(rec1.z));
+  vec4 t0 = vec4(pos, alpha);
+  vec4 t1 = vec4(0.0, 0.0, 0.0, colorCode);
+  vec4 t3 = vec4(0.0);` : `vec4 t0 = texelFetch(u_data, ivec2(col, row), 0);
   vec3 pos = t0.xyz; float alpha = t0.w;
   ${pointWarp ? `bool isWarped = u_warpFirst >= 0 && splatIndex >= u_warpFirst${instances ? ' && instId == 0' : ''};
   mat3 warpTurn = mat3(1.0); float warpGrow = 1.0; int warpInk = KEEP;
@@ -333,7 +398,6 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   vec4 t1 = texelFetch(u_data, ivec2(col + 1, row), 0);
   vec4 t2 = texelFetch(u_data, ivec2(col + 2, row), 0);
   int kraw = int(t2.w), flags = kraw / 16, kind = kraw - flags * 16;
-  ${surfaceBuffer ? `bool isTile = kind == 0 && (kraw & ${SPLAT_TILE}) != 0 && u_ortho < 0.5;` : ''}
   float authoredOpacity = 1.0 - 4.0 * fract(t2.w);
   if (authoredOpacity <= 0.0 || (u_gpuCull > 0.5 && authoredOpacity < 1.0)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -343,7 +407,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     if (kind == 1 || kind == 2 || kind == 3 || kind == 7 || kind == 15) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
     float trace = t1.x + t2.x + t2.z;
     float baseRadius = trace > 0.0 ? sqrt(trace) : 0.0;
-    if (kind == 0${surfaceBuffer ? ' && !isTile' : ''}) {
+    if (kind == 0) {
       vec3 viewPos = (u_view * vec4(pos, 1.0)).xyz;
       if (viewPos.z > -u_near) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
       if (u_ortho < 0.5) {
@@ -378,7 +442,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   ` : ''}
   vec4 t3 = ${instances ? 'instId != 0 ? vec4(0.0) : ' : ''}texelFetch(u_data, ivec2(col + 3, row), 0);
   v_paint = (u_paintMarker != 0.0 && t3.z == u_paintMarker ||
-    u_afterimageStart > 0 && splatIndex >= u_afterimageStart) ? 1 : 0;
+    u_afterimageStart > 0 && splatIndex >= u_afterimageStart) ? 1 : 0;`}
   ${splatPaint ? `if (u_splatPaintPass) {
     int index = splatIndex;
     v_paint = index < u_splatPaintCount ?
@@ -396,7 +460,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   vec4 footprintSettings=hasFootprint?texelFetch(u_footprintParams,ivec2(int(footprintId)-1,1),0):vec4(0.0);
   v_footprintStyle=vec2(footprintId,footprintSettings.x);
   ` : ''}
-  mat3 cov = mat3(t1.x, t1.y, t1.z,  t1.y, t2.x, t2.y,  t1.z, t2.y, t2.z);
+  ${surfaceBuffer ? '' : 'mat3 cov = mat3(t1.x, t1.y, t1.z,  t1.y, t2.x, t2.y,  t1.z, t2.y, t2.z);'}
   ${pointWarp ? 'if (isWarped) cov = warpTurn * cov * transpose(warpTurn) * warpGrow * warpGrow;' : ''}
   ${instances ? `if (instId != 0) {
     int options = int(meta.w);
@@ -538,13 +602,12 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   vec4 cam = u_view * vec4(pos, 1.0);
   ${surfaceBuffer ? `if (isTile) {
     vec3 toEye = u_camPos - pos;
-    vec3 outward = ${instances ? 'instId != 0 || ' : ''}splatIndex >= u_surfaceNormalCount ? toEye
-      : FM * (hasCachedSurfaceNormal ? cachedSurfaceNormal.xyz : texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0).xyz);
-    TileFrame tile = tileFrame(cov, outward);
-    tile.halves = closeJoints((kraw / ${SPLAT_JOINT}) & 3, tile.u, tile.v, tile.halves, length(cam.xyz));
-    float facing = dot(tile.n, toEye);
+    vec3 tn = FM * recB[2];
+    TileFrame tile = TileFrame(FM * recB[0], FM * recB[1], dot(tn, toEye) < 0.0 ? -tn : tn, recS.xy * sc);
+    tile.halves = closeJoints(recJoint(rec1.w), tile.u, tile.v, tile.halves, length(cam.xyz));
+    float facing = dot(tn, toEye);
     if (tile.halves.x <= 0.0 || (u_cullBackfaces > 0.5 && facing <= 0.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-    v_surfaceWorldNormal = facing < 0.0 ? -tile.n : tile.n;
+    v_surfaceWorldNormal = tile.n;
     v_swatch = swatch;
     v_selfLit = (flags & 2) != 0${pointWarp ? ' || isSelfLitInk(warpInk)' : ''} ? 1 : 0;
     v_coverage = ${tileMode};
@@ -676,8 +739,8 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   v_conic = vec3(C, -B, A) / det;
   ${surfaceDepth ? `
   vec3 viewAxis = vec3(u_view[0].z, u_view[1].z, u_view[2].z);
-  vec3 surfaceNormal = ${instances ? 'instId != 0 || ' : ''}splatIndex >= u_surfaceNormalCount ? vec3(0.0)
-    : (hasCachedSurfaceNormal ? cachedSurfaceNormal.xyz : texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0).xyz);
+  vec3 surfaceNormal = ${surfaceBuffer ? `${instances ? 'instId != 0 ? vec3(0.0) : ' : ''}packedNormal` : `${instances ? 'instId != 0 || ' : ''}splatIndex >= u_surfaceNormalCount ? vec3(0.0)
+    : (hasCachedSurfaceNormal ? cachedSurfaceNormal.xyz : texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0).xyz)`};
   ${surfaceBuffer ? `vec3 toCam = u_ortho > 0.5 ? viewAxis : u_camPos - pos;
   vec3 toEye = dot(toCam, toCam) > 1e-12 ? normalize(toCam) : viewAxis;
   if (dot(surfaceNormal, surfaceNormal) > 0.0) {
