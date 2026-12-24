@@ -338,6 +338,9 @@ function joinWords(parts) {
   return { words, offsets };
 }
 
+// A shape with broken numbers has no box and leaves no splats in Rust either.
+const hasPlace = ({ world }) => world[0] <= world[3];
+
 export function prepareScene(packed) {
   const ir = openIr(packed);
   const prims = readPrims(ir);
@@ -368,7 +371,7 @@ export function prepareScene(packed) {
     prims: packPrims(prims),
     sources: faceSources(ir, prims),
     sourceWords: SOURCE_WORDS,
-    samples: sampleRows(sampledPrims(ir, prims), prims, ir.extras),
+    samples: sampleRows(sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape])), prims, ir.extras),
     boxes: prims.map(prim => prim.world),
     world: words,
     offsets,

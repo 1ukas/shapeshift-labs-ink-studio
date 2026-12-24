@@ -75,13 +75,12 @@ function spansWithin({ samples: { spans }, boxes }, bounds) {
   return spans.filter(({ root }) => reaches(boxes[root]));
 }
 
-// About how many samples lie inside the bounds, as if every shape spread them evenly through its box.
-function samplesWithin({ samples: { spans }, boxes }, bounds) {
-  return spans.reduce((sum, { root, samples }) => {
-    const box = boxes[root];
-    const shares = [0, 1, 2].map(i => Math.max(0, Math.min(box[i + 3], bounds[i + 3]) - Math.max(box[i], bounds[i])) / Math.max(box[i + 3] - box[i], 1e-6));
-    return sum + samples * shares[0] * shares[1] * shares[2];
-  }, 0);
+// About how many samples lie inside the bounds, as if every shape spread them evenly through its box in the level.
+function samplesWithin({ samples: { spans }, boxes }, bounds, level) {
+  const overlap = (box, i) => Math.max(0, Math.min(box[i + 3], bounds[i + 3]) - Math.max(box[i], bounds[i]));
+  const extent = (box, i) => Math.max(1e-6, Math.min(box[i + 3], level[i + 3]) - Math.max(box[i], level[i]));
+  return spans.reduce((sum, { root, samples }) =>
+    sum + samples * [0, 1, 2].reduce((share, i) => share * overlap(boxes[root], i) / extent(boxes[root], i), 1), 0);
 }
 
 // The rows of the shapes that reach into the bounds, numbered through so that a sample's number is its place in Rust's order.
@@ -257,11 +256,12 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
   // Bakes a whole level in as few parts as fit into the buffers. `take` has to copy each part before its promise resolves.
   async function bakeLevel(scene, grid, take) {
     const parts = [wholeGrid(grid)];
+    const level = boundsOf(grid, parts[0]);
     while (parts.length) {
       const part = parts.pop();
       const bounds = boundsOf(grid, part);
       const halves = halve(part);
-      if (halves && samplesWithin(scene, bounds) > SAMPLES_PER_PART) {
+      if (halves && samplesWithin(scene, bounds, level) > SAMPLES_PER_PART) {
         parts.push(...halves);
         continue;
       }
