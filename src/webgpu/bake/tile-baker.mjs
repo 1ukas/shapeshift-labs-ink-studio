@@ -13,6 +13,7 @@ const ROUNDS_PER_SUBMIT = 32;
 const MOST_SUBMITS = 16;
 const PARAM_BYTES = 256;
 const HALO = 1;
+const BINDING_ALIGNMENT = 256;
 
 const TILE_KERNELS = {
   advance: [0, 11],
@@ -41,7 +42,19 @@ const SAMPLE_KERNELS = {
 };
 const SAMPLE_BATCH = ['placeSamples', 'approachOwnShape', 'settleSamples', 'dropClaimed'];
 
-export const DEFAULT_CAPACITY = { faces: 1 << 19, patches: 1 << 20, samples: 1 << 23, tiles: 1 << 19, dabs: 1 << 21, splats: 3 << 19 };
+export const DEFAULT_CAPACITY = { faces: 1 << 19, patches: 1 << 20, samples: 1 << 23, tiles: 1 << 19, dabs: 7 << 19, splats: 5 << 19 };
+
+const mapValues = (object, map) => Object.fromEntries(Object.entries(object).map(([name, value]) => [name, map(value)]));
+
+function layOut(sizes) {
+  let offset = 0;
+  const ranges = mapValues(sizes, size => {
+    const range = { offset, size };
+    offset += Math.ceil(size / BINDING_ALIGNMENT) * BINDING_ALIGNMENT;
+    return range;
+  });
+  return { ranges, size: offset };
+}
 
 function writeParams(scene, bounds, capacity, { sampleCount, rowCount }) {
   const { offsets, grids, light, hasSun, pathCount, paletteCount, maskCount, sources, sourceWords } = scene;
@@ -95,22 +108,19 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
 
   const allocate = (label, size, usage = STORAGE) => device.createBuffer({ label: `Tile bake ${label}`, size, usage });
   const params = allocate('params', PARAM_BYTES, UNIFORM | COPY_DST);
-  const faces = allocate('faces', capacity.faces * 80);
-  const lists = ['patches', 'next patches'].map(label => allocate(label, capacity.patches * 24));
-  const samples = allocate('samples', Math.max(capacity.samples * 4, BATCH * 32));
-  const sights = allocate('sights', Math.max(capacity.samples * 4, BATCH * 32));
-  const touching = allocate('touching samples', capacity.samples * 4);
-  const mixed = allocate('mixed patches', capacity.patches * 24);
   const tiles = allocate('tiles', capacity.tiles * 24);
-  const dabs = allocate('dabs', capacity.dabs * 32);
-  const links = allocate('dab links', capacity.dabs * 4);
-  const states = allocate('dab states', capacity.dabs * 4);
   const heads = allocate('dab heads', HASH_SLOTS * 4, STORAGE | COPY_DST);
   const counters = allocate('counters', COUNTERS.length * 4, STORAGE | COPY_DST | COPY_SRC);
   const splats = allocate('splats', capacity.splats * SCHEMA.splatBytes, STORAGE | COPY_SRC);
   const owners = allocate('owners', capacity.splats * 4, STORAGE | COPY_SRC);
   const report = allocate('report', COUNTERS.length * 4, COPY_DST | MAP_READ);
-  const owned = [params, faces, ...lists, samples, sights, touching, mixed, tiles, dabs, links, states, heads, counters, splats, owners, report];
+  // The two stages run one after the other, so they work in the same memory.
+  const tileWork = layOut({ faces: capacity.faces * 80, patches: capacity.patches * 24, next: capacity.patches * 24, mixed: capacity.patches * 24,
+    samples: capacity.samples * 4, sights: capacity.samples * 4, touching: capacity.samples * 4 });
+  const sampleWork = layOut({ candidates: BATCH * 32, settled: BATCH * 32, dabs: capacity.dabs * 32, links: capacity.dabs * 4, states: capacity.dabs * 4 });
+  const memory = allocate('working memory', Math.max(tileWork.size, sampleWork.size));
+  const [forTiles, forSamples] = [tileWork, sampleWork].map(({ ranges }) => mapValues(ranges, range => ({ buffer: memory, ...range })));
+  const owned = [params, tiles, heads, counters, splats, owners, report, memory];
 
   function upload(label, words) {
     const buffer = allocate(label, Math.max(ROW_WORDS * 4, words.byteLength), STORAGE | COPY_DST);
@@ -122,8 +132,9 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     const scene = prepareScene(packed);
     const buffers = [upload('shapes', scene.prims), upload('world', scene.world), upload('face sources', scene.sources)];
     const [prims, world, sources] = buffers;
-    const tileGroups = [lists, [...lists].reverse()].map(([patches, next]) => tileStage.bind(
-      [params, prims, world, faces, patches, next, samples, sights, touching, mixed, tiles, counters, sources, splats, owners]
+    const { faces, patches, next, samples, sights, touching, mixed } = forTiles;
+    const tileGroups = [[patches, next], [next, patches]].map(lists => tileStage.bind(
+      [params, prims, world, faces, ...lists, samples, sights, touching, mixed, tiles, counters, sources, splats, owners]
     ));
     return { ...scene, buffers: { prims, world }, tileGroups, dispose: () => buffers.forEach(buffer => buffer.destroy()) };
   }
@@ -200,18 +211,17 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     const { words, ...sizes } = rowsWithin(scene, bounds);
     device.queue.writeBuffer(params, 0, writeParams(scene, bounds, capacity, sizes));
     const rows = upload('sample rows', words);
-    const groups = sampleStage.bind([params, prims, world, rows, samples, sights, dabs, links, heads, states, , counters, , splats, owners]);
+    const { candidates, settled, dabs, links, states } = forSamples;
+    const groups = sampleStage.bind([params, prims, world, rows, candidates, settled, dabs, links, heads, states, , counters, , splats, owners]);
     const sampleSubmits = await submitRounds('Sample bake', 'open', timestampWrites?.samples,
       (pass, isFirst) => encodeSamples(pass, groups, sizes.sampleCount, isFirst),
       encoder => { encoder.clearBuffer(counters); encoder.clearBuffer(heads); });
+    await submit('Pack samples', timestampWrites?.pack, pass => sampleStage.run(pass, groups, 'packSamples'));
     const tileSubmits = await submitRounds('Tile bake', 'next', timestampWrites?.tiles,
       (pass, isFirst) => encodeTiles(pass, scene.tileGroups, isFirst));
-    const state = await submit('Pack bake', timestampWrites?.pack, pass => {
-      sampleStage.run(pass, groups, 'packSamples');
-      tileStage.run(pass, scene.tileGroups[0], 'packSplats');
-    });
+    const state = await submit('Pack tiles', timestampWrites?.finish, pass => tileStage.run(pass, scene.tileGroups[0], 'packSplats'));
     rows.destroy();
-    return { count: state.splats, splats, owners, submits: sampleSubmits + tileSubmits + 1, state, sampleCount: sizes.sampleCount };
+    return { count: state.splats, splats, owners, submits: sampleSubmits + tileSubmits + 2, state, sampleCount: sizes.sampleCount };
   }
 
   return { load, bake, dispose: () => owned.forEach(buffer => buffer.destroy()) };

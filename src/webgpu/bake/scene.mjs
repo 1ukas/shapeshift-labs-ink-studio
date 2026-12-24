@@ -321,6 +321,7 @@ function packPrims(prims) {
     floats[at + 36] = prim.bump[2];
     floats[at + 37] = prim.flags & FLAG.HAS_MAX_THICKNESS ? prim.maxThickness : ENDLESS;
     floats[at + 38] = prim.reach;
+    floats[at + 39] = prim.radius;
   });
   return words;
 }

@@ -20,7 +20,7 @@ export async function createStage(device, label, code, kernels) {
 
   const bind = buffers => Object.fromEntries(Object.entries(kernels).map(([name, bindings]) => [name, device.createBindGroup({
     layout: pipelines[name].getBindGroupLayout(0),
-    entries: bindings.map(binding => ({ binding, resource: { buffer: buffers[binding] } }))
+    entries: bindings.map(binding => ({ binding, resource: buffers[binding] instanceof GPUBuffer ? { buffer: buffers[binding] } : buffers[binding] }))
   })]));
 
   function run(pass, groups, name, count = GROUPS) {

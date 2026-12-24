@@ -21,7 +21,7 @@ struct Prim {
   lo: vec3f, bumpAmp: f32,
   hi: vec3f, bumpFreq: f32,
   shape: vec4f,
-  bumpPhase: f32, maxThickness: f32, reach: f32, padA: f32,
+  bumpPhase: f32, maxThickness: f32, reach: f32, radius: f32,
 }
 
 struct Grid { origin: vec3f, inverseCell: f32, dims: vec3i, bricks: u32, cells: u32, items: u32, padA: u32, padB: u32 }
@@ -251,8 +251,12 @@ fn cutMaterial(prim: u32, at: vec3f) -> u32 {
   return mat;
 }
 
-fn isWorthEvaluating(prim: u32, at: vec3f, limit: f32) -> bool {
-  return prims[prim].op == OP_BOX || !exceeds(prim, at, limit);
+// The distance to an oval ball can be too short, so Rust's test against the enclosing ball decides whether it counts.
+fn isWorthEvaluating(prim: u32, at: vec3f, limit: f32, best: f32) -> bool {
+  let op = prims[prim].op;
+  if (op == OP_BOX) { return true; }
+  if (op == OP_BALL && distance(at, prims[prim].center) > best + prims[prim].k + prims[prim].radius + prims[prim].bumpAmp) { return false; }
+  return !exceeds(prim, at, limit);
 }
 
 // The rival is the nearest other shape, or -FAR where a hollow is about as near as the surface.
@@ -299,7 +303,7 @@ fn runDistance(run: Run, at: vec3f, margin: f32) -> Hit {
     }
     var limit = min(min(groupDistance, hit.distance), FIELD_LIMIT);
     if (isNegative) { limit = -hit.distance; } else if (blend > 0.0) { limit = groupDistance + blend; }
-    if (!isWorthEvaluating(prim, at, limit + margin)) { continue; }
+    if (!isWorthEvaluating(prim, at, limit + margin, select(min(groupDistance, hit.distance), FAR, isNegative))) { continue; }
     let distance = shapeDistance(prim, at);
     if (isNegative) {
       if (-distance >= hit.distance - margin) { hit.rival = -FAR; }
