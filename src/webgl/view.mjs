@@ -8,11 +8,15 @@ import {
   CHUNK_FIELDS,
   CHUNKS_PER_ROW,
   PAGE_FIELDS,
+  PAGE_KINDS,
+  PAGE_KINDS_OPAQUE,
   PAGE_OUTSIDE,
   PAGE_INSIDE,
   createPageBounds,
   refreshRow,
   classifyPage,
+  acceptsPage,
+  acceptsChunk,
   needsAlphaBlend,
   isSoftStyle,
 } from '../page-bounds.mjs';
@@ -117,7 +121,7 @@ function collectRowTransparent(cache, data, count, view, projection, splatScale,
       const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3] + cache.margin, extent = reach * bounds[b + 4];
       const vx = v0*cx + v4*cy + v8*cz + v12, vy = v1*cx + v5*cy + v9*cz + v13, vz = v2*cx + v6*cy + v10*cz + v14;
       const far = margin * (half - vz), slack = half + extent;
-      if (vz - slack > 0 || px * (Math.abs(vx) - slack) > far || py * (Math.abs(vy) - slack) > far || chunkVisible && !chunkVisible(cx, cy, cz, half, extent, row)) {
+      if (vz - slack > 0 || px * (Math.abs(vx) - slack) > far || py * (Math.abs(vy) - slack) > far || chunkVisible && !acceptsChunk(chunkVisible, bounds, b, reach, cache.margin, row)) {
         continue;
       }
       const end = Math.min(start + CHUNK, count);
@@ -163,10 +167,9 @@ function collectSpans(cache, data, count, view, projection, splatScale, depth, c
     const p = row * PAGE_FIELDS;
     if (pages[p + 7] < 0) continue;
     const pageClass = classifyPage(pages, p, view, px, py, reach, cache.margin);
-    if (pageClass === PAGE_OUTSIDE || chunkVisible && !chunkVisible((pages[p] + pages[p + 3]) / 2, (pages[p + 1] + pages[p + 4]) / 2,
-      (pages[p + 2] + pages[p + 5]) / 2, pages[p + 8], reach * pages[p + 7], row)) continue;
+    if (pageClass === PAGE_OUTSIDE || chunkVisible && !acceptsPage(chunkVisible, pages, p, reach, cache.margin, row)) continue;
     const pageInside = pageClass === PAGE_INSIDE;
-    if (pageInside && pages[p + 9] === 6) {
+    if (pageInside && pages[p + PAGE_KINDS] === PAGE_KINDS_OPAQUE) {
       const start = row * TEXTURE_ROW, end = Math.min(start + TEXTURE_ROW, count);
       if (start === curEnd) {
         curEnd = end;
@@ -191,7 +194,7 @@ function collectSpans(cache, data, count, view, projection, splatScale, depth, c
         const far = margin * (half - vz), slack = half + extent;
         if (vz - slack > 0 || px * (Math.abs(vx) - slack) > far || py * (Math.abs(vy) - slack) > far) continue;
       }
-      if (chunkVisible && !chunkVisible(cx, cy, cz, half, extent, row)) continue;
+      if (chunkVisible && !acceptsChunk(chunkVisible, bounds, b, reach, cache.margin, row)) continue;
       const end = Math.min(start + CHUNK, count);
       if (bounds[b + 6]) {
         if (start === curEnd) {
@@ -265,7 +268,7 @@ function projectCulled(cache, data, count, view, projection, splatScale, depth, 
     const cx = bounds[b], cy = bounds[b + 1], cz = bounds[b + 2], half = bounds[b + 3] + cache.margin, extent = reach * bounds[b + 4];
     const vx = v0*cx + v4*cy + v8*cz + v12, vy = v1*cx + v5*cy + v9*cz + v13, vz = v2*cx + v6*cy + v10*cz + v14;
     const far = margin * (half - vz), slack = half + extent;
-    if (vz - slack > 0 || px * (Math.abs(vx) - slack) > far || py * (Math.abs(vy) - slack) > far || chunkVisible && !chunkVisible(cx, cy, cz, half, extent, row)) {
+    if (vz - slack > 0 || px * (Math.abs(vx) - slack) > far || py * (Math.abs(vy) - slack) > far || chunkVisible && !acceptsChunk(chunkVisible, bounds, b, reach, cache.margin, row)) {
       depth.fill(NaN, start, end);
       continue;
     }

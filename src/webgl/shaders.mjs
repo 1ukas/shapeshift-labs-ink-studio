@@ -62,6 +62,15 @@ export function splatShaderSources(ascii, sampleCoverage, {
   v_as = (flags & 128) != 0 ? 1.0 : 0.0; v_ast = v_as > 0.5 ? float(((kraw >> 12) & 1) | (((kraw >> 14) & 1) << 1)) : 0.0;
   for (int i = 0; i < 4; i++) { if (i >= u_azn) break; vec4 z4 = u_az[i]; float zm = clamp(0.5 + (z4.w - distance(pos, z4.xyz)) / (2.0 * u_asoft), 0.0, 1.0); if (zm > v_as) { v_as = zm; v_ast = u_azst; } }` : `
   v_as = (flags & 128) != 0 ? 1.0 : 0.0; v_ast = v_as > 0.5 ? float(((kraw >> 12) & 1) | (((kraw >> 14) & 1) << 1)) : 0.0;`;
+  // The solid surface passes only keep density above a threshold, so their quads end there. The guard covers subpixel rounding.
+  const surfaceReachGlsl = `uniform int u_surfaceDepthPass;
+vec2 surfaceExtent(vec2 extent, float density, bool continuous) {
+  if (u_surfaceDepthPass != 1 && u_surfaceDepthPass != 2 || density < 1.0) return extent;
+  float kept = u_surfaceDepthPass == 1
+    ? (continuous ? density / ${((continuousLow + continuousHigh) / 2).toFixed(4)} : ${(1 / surfaceDepthCore).toFixed(4)})
+    : (continuous ? density / ${continuousLow.toFixed(4)} : ${(1 / surfaceDepthGapFill).toFixed(4)});
+  return min(extent, extent * sqrt(2.0 * log(kept)) / 3.0 + 1.0 / 64.0);
+}`;
   const SPLAT_QUAD_VS = surfaceQuad ? `#version 300 es
 precision highp float; precision highp int;
 uniform vec2 u_viewport;
@@ -81,9 +90,9 @@ out float v_gl; out float v_as; out float v_ast;
 flat out vec4 v_fm; flat out vec4 v_ft; flat out float v_fk; flat out float v_lit; flat out float v_ix;
 flat out int v_paint;
 ${stableDetail ? 'flat out float v_detailGeometry, v_detailTexture;' : ''}
+${surfaceReachGlsl}
 void main() {
   if (a_sfBounds.z <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-  v_d = a_corner * a_sfBounds.zw;
   v_conic = a_sfConic.xyz;
   v_pageFade = a_sfConic.w;
   v_color = a_sfColor;
@@ -102,6 +111,8 @@ void main() {
   v_coverage = int(a_sfMeta.y);
   v_as = a_sfMeta.z;
   v_ast = a_sfMeta.w;`}
+  vec2 extent = surfaceExtent(a_sfBounds.zw, v_color.a, v_coverage == ${continuousMode});
+  v_d = a_corner * extent;
   v_ownerDepth = 0.0;
   v_fm = vec4(0.0);
   v_ft = vec4(0.0);
@@ -109,7 +120,7 @@ void main() {
   v_ix = 0.0;
   v_paint = 0;
   ${stableDetail ? 'v_detailGeometry = 1.0; v_detailTexture = 1.0;' : ''}
-  gl_Position = vec4(a_sfBounds.xy + a_corner * (a_sfBounds.zw * 2.0 / u_viewport), 0.0, 1.0);
+  gl_Position = vec4(a_sfBounds.xy + a_corner * (extent * 2.0 / u_viewport), 0.0, 1.0);
 }` : '';
   const SPLAT_VS = `#version 300 es
 precision highp float; precision highp int;
@@ -168,6 +179,7 @@ uniform highp sampler2D u_surfaceNormals; uniform int u_surfaceNormalCount;
 layout(std140) uniform ShellVis { uvec4 u_shellVis[${SHELL_VIS_VECTORS}]; };
 uniform float u_hasShellVis;
 uniform vec4 u_cutPlane;
+${surfaceBuffer && !surfaceProject ? surfaceReachGlsl : ''}
 ${pointWarp ? `uniform int u_warpFirst;\n${pointWarp.glsl}` : ''}
 ${surfaceDepth ? 'flat out vec4 v_surfacePlane; flat out vec2 v_surfaceAxial;' : ''}
 ${surfaceBuffer ? 'flat out vec3 v_surfaceWorldNormal; flat out int v_swatch; flat out int v_selfLit;' : ''}
@@ -727,6 +739,7 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
     ext=(hi-lo)*0.5;
   }` : ''}
   if (snap${gaussianFilter ? ' && !filtered' : ''}) { vec2 px = floor((ndc * 0.5 + 0.5) * u_viewport) + 0.5; ndc = px / u_viewport * 2.0 - 1.0; }
+  ${surfaceBuffer && !surfaceProject ? 'ext = surfaceExtent(ext, alpha, continuous);' : ''}
   vec2 extN = ext * 2.0 / u_viewport;
   if (any(greaterThan(abs(ndc) - extN, vec2(1.0)))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   ${surfaceProject ? '' : 'v_d = a_corner * ext;'}

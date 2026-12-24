@@ -136,7 +136,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
       const raster = resources.allocate('VertexArray');
       if (initialCapacity > 0) {
         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-        gl.bufferData(gl.ARRAY_BUFFER, initialCapacity * surfacePacketBytes, gl.DYNAMIC_COPY);
+        gl.bufferData(gl.ARRAY_BUFFER, initialCapacity * surfacePacketBytes, gl.STATIC_COPY);
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, spanBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, SPAN_BYTES, gl.DYNAMIC_DRAW);
@@ -413,7 +413,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
         if (projection.capacity < orderCount) {
           projection.capacity = orderCount;
           gl.bindBuffer(gl.ARRAY_BUFFER, projection.buffer);
-          gl.bufferData(gl.ARRAY_BUFFER, orderCount * packetBytes, gl.DYNAMIC_COPY);
+          gl.bufferData(gl.ARRAY_BUFFER, orderCount * packetBytes, gl.STATIC_COPY);
           gl.bindBuffer(gl.ARRAY_BUFFER, null);
         }
         gl.bindVertexArray(projection.source);
@@ -463,7 +463,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
           const next = Math.max(total, Math.ceil(surfaceProjection.capacity * 1.5));
           surfaceProjection.capacity = next;
           gl.bindBuffer(gl.ARRAY_BUFFER, surfaceProjection.buffer);
-          gl.bufferData(gl.ARRAY_BUFFER, next * surfacePacketBytes, gl.DYNAMIC_COPY);
+          gl.bufferData(gl.ARRAY_BUFFER, next * surfacePacketBytes, gl.STATIC_COPY);
           gl.bindBuffer(gl.ARRAY_BUFFER, null);
         }
         uploadSpanBatch(spanBatch.subarray(0, batchLen));

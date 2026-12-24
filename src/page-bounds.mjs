@@ -2,9 +2,15 @@ export const CULL_MARGIN = 1.15;
 export const CULL_EXTENT_SIGMAS = 3;
 export const TEXTURE_ROW = 512;
 export const CHUNK = 64;
-export const CHUNK_FIELDS = 7;
+export const CHUNK_FIELDS = 13;
+const CHUNK_EXTENT = 7;
+const CHUNK_SIGMA = 10;
 export const CHUNKS_PER_ROW = TEXTURE_ROW / CHUNK;
-export const PAGE_FIELDS = 10;
+export const PAGE_FIELDS = 18;
+export const PAGE_KINDS = 8;
+export const PAGE_KINDS_OPAQUE = 6;
+const PAGE_BOX = 9;
+const PAGE_SIGMA = 15;
 export const PAGE_OUTSIDE = 0;
 const PAGE_STRADDLING = 1;
 export const PAGE_INSIDE = 2;
@@ -21,35 +27,48 @@ export function isSoftStyle(styles, i, coverageStride, softMode) {
 
 function chunkBounds(data, chunk, bounds, radii, styles, coverageStride, softMode) {
   const start = chunk * CHUNK, end = Math.min(start + CHUNK, data.length >> 4);
-  let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity, trace = 0, live = false, trans = 0, opaque = 0;
+  let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity, xx = 0, yy = 0, zz = 0, trace = 0, live = false, trans = 0, opaque = 0;
   for (let i = start, o = start * 16; i < end; i++, o += 16) {
-    const alpha = data[o + 3];
-    if (alpha > 0) {
-      live = true;
-      if (alpha < 1 || needsAlphaBlend(data[o + 11]) || styles && isSoftStyle(styles, i, coverageStride, softMode)) trans = 1;
-      else opaque = 1;
-    }
+    const alpha = data[o + 3], t = data[o + 4] + data[o + 8] + data[o + 10];
+    if (radii) radii[i] = t > 0 ? Math.sqrt(t) : 0;
+    if (!(alpha > 0)) continue;
+    live = true;
+    if (alpha < 1 || needsAlphaBlend(data[o + 11]) || styles && isSoftStyle(styles, i, coverageStride, softMode)) trans = 1;
+    else opaque = 1;
     const x = data[o], y = data[o + 1], z = data[o + 2];
     if (x < lx) lx = x; if (x > hx) hx = x;
     if (y < ly) ly = y; if (y > hy) hy = y;
     if (z < lz) lz = z; if (z > hz) hz = z;
-    const t = data[o + 4] + data[o + 8] + data[o + 10];
-    if (radii) radii[i] = t > 0 ? Math.sqrt(t) : 0;
+    if (data[o + 4] > xx) xx = data[o + 4];
+    if (data[o + 8] > yy) yy = data[o + 8];
+    if (data[o + 10] > zz) zz = data[o + 10];
     if (t > trace) trace = t;
   }
   const b = chunk * CHUNK_FIELDS;
+  if (!live) {
+    bounds.fill(0, b, b + CHUNK_FIELDS);
+    bounds[b + 4] = -1;
+    return;
+  }
   bounds[b] = (lx + hx) / 2;
   bounds[b + 1] = (ly + hy) / 2;
   bounds[b + 2] = (lz + hz) / 2;
   bounds[b + 3] = Math.hypot(hx - lx, hy - ly, hz - lz) / 2;
-  bounds[b + 4] = live ? Math.sqrt(trace) : -1;
+  bounds[b + 4] = Math.sqrt(trace);
   bounds[b + 5] = trans;
   bounds[b + 6] = opaque;
+  bounds[b + CHUNK_EXTENT] = (hx - lx) / 2;
+  bounds[b + CHUNK_EXTENT + 1] = (hy - ly) / 2;
+  bounds[b + CHUNK_EXTENT + 2] = (hz - lz) / 2;
+  bounds[b + CHUNK_SIGMA] = Math.sqrt(xx);
+  bounds[b + CHUNK_SIGMA + 1] = Math.sqrt(yy);
+  bounds[b + CHUNK_SIGMA + 2] = Math.sqrt(zz);
 }
 
 function pageBounds(bounds, pages, row, chunks) {
   const first = row * CHUNKS_PER_ROW, last = Math.min(first + CHUNKS_PER_ROW, chunks), p = row * PAGE_FIELDS;
   let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity, half = 0, trace = -1;
+  pages.fill(0, p + PAGE_BOX, p + PAGE_FIELDS);
   let hasTrans = 0, hasOpaque = 0, allLiveOpaque = 1;
   for (let b = first * CHUNK_FIELDS, end = last * CHUNK_FIELDS; b < end; b += CHUNK_FIELDS) {
     if (bounds[b + 4] < 0) { allLiveOpaque = 0; continue; }
@@ -64,21 +83,39 @@ function pageBounds(bounds, pages, row, chunks) {
     if (bounds[b + 4] > trace) trace = bounds[b + 4];
   }
   pages[p + 7] = trace;
-  pages[p + 9] = hasTrans | (hasOpaque << 1) | (allLiveOpaque << 2);
+  pages[p + PAGE_KINDS] = hasTrans | (hasOpaque << 1) | (allLiveOpaque << 2);
   if (trace < 0) return;
-  const mx = (lx + hx) / 2, my = (ly + hy) / 2, mz = (lz + hz) / 2;
-  let radius = 0;
-  for (let b = first * CHUNK_FIELDS, end = last * CHUNK_FIELDS; b < end; b += CHUNK_FIELDS) {
-    if (bounds[b + 4] < 0) continue;
-    const r = Math.hypot(bounds[b] - mx, bounds[b + 1] - my, bounds[b + 2] - mz) + bounds[b + 3];
-    if (r > radius) radius = r;
+  for (let axis = 0; axis < 3; axis++) {
+    let lo = Infinity, hi = -Infinity, sigma = 0;
+    for (let b = first * CHUNK_FIELDS, end = last * CHUNK_FIELDS; b < end; b += CHUNK_FIELDS) {
+      if (bounds[b + 4] < 0) continue;
+      lo = Math.min(lo, bounds[b + axis] - bounds[b + CHUNK_EXTENT + axis]);
+      hi = Math.max(hi, bounds[b + axis] + bounds[b + CHUNK_EXTENT + axis]);
+      sigma = Math.max(sigma, bounds[b + CHUNK_SIGMA + axis]);
+    }
+    pages[p + PAGE_BOX + axis] = lo;
+    pages[p + PAGE_BOX + 3 + axis] = hi;
+    pages[p + PAGE_SIGMA + axis] = sigma;
   }
   // Pad so floating-point rounding never lets a page test reject a chunk its own test would keep.
-  const pad = 1e-6 * (1 + Math.max(-lx, hx, -ly, hy, -lz, hz, radius));
+  const pad = 1e-6 * (1 + Math.max(-lx, hx, -ly, hy, -lz, hz, half));
   pages[p] = lx; pages[p + 1] = ly; pages[p + 2] = lz;
   pages[p + 3] = hx; pages[p + 4] = hy; pages[p + 5] = hz;
   pages[p + 6] = half + pad;
-  pages[p + 8] = radius + pad;
+}
+
+export function acceptsPage(accept, pages, p, reach, margin, row) {
+  const box = p + PAGE_BOX, sigma = p + PAGE_SIGMA;
+  const ex = reach * pages[sigma] + margin, ey = reach * pages[sigma + 1] + margin, ez = reach * pages[sigma + 2] + margin;
+  return accept(pages[box] - ex, pages[box + 1] - ey, pages[box + 2] - ez, pages[box + 3] + ex, pages[box + 4] + ey, pages[box + 5] + ez, row);
+}
+
+export function acceptsChunk(accept, bounds, b, reach, margin, row) {
+  const extent = b + CHUNK_EXTENT, sigma = b + CHUNK_SIGMA, x = bounds[b], y = bounds[b + 1], z = bounds[b + 2];
+  const ex = bounds[extent] + reach * bounds[sigma] + margin;
+  const ey = bounds[extent + 1] + reach * bounds[sigma + 1] + margin;
+  const ez = bounds[extent + 2] + reach * bounds[sigma + 2] + margin;
+  return accept(x - ex, y - ey, z - ez, x + ex, y + ey, z + ez, row);
 }
 
 export function refreshRow(cache, data, row, chunks, styles, coverageStride, softMode) {
@@ -170,8 +207,7 @@ export function selectVisiblePages({ bounds, pages, view, projection, splatScale
     const p = row * PAGE_FIELDS;
     if (pageData[p + 7] < 0) continue;
     if (classifyPage(pageData, p, view, px, py, reach, margin) === PAGE_OUTSIDE) continue;
-    if (accept && !accept((pageData[p] + pageData[p + 3]) / 2, (pageData[p + 1] + pageData[p + 4]) / 2,
-      (pageData[p + 2] + pageData[p + 5]) / 2, pageData[p + 8], reach * pageData[p + 7], row)) continue;
+    if (accept && !acceptsPage(accept, pageData, p, reach, margin, row)) continue;
     out[written++] = row;
   }
   return written;

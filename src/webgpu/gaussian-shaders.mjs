@@ -638,6 +638,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false,
   visibility = false, opaqueDepth = false, surface = false) =>
   camera(ray, local, contours, art, surface) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + (surface ? surfaceIdWgsl : '') + /* wgsl */ `
+${surface ? 'const solidDensity = 0.5;' : ''}
 ${contours || surface ? `const screenDoor = array<f32,16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
 fn doorOpen(pixel: vec2f, opacity: f32) -> bool {
   let native = vec2u(pixel);
@@ -670,6 +671,12 @@ fn footprintCoverage(style: u32, p: vec2f) -> f32 {
   if (softness == 0.0) { return select(0.0,1.0,distance<=0.0); }
   return 1.0-smoothstep(-softness,softness,distance);
 }
+${surface ? `
+// A solid splat only draws where its density passes solidDensity, so its quad ends there. The guard covers subpixel rounding.
+fn solidReach(ellipse: Ellipse) -> vec2f {
+  let cutoff = sqrt(log(ellipse.alpha / solidDensity) / 4.5);
+  return min(vec2f(1.0), cutoff + 1.0 / (64.0 * vec2f(length(ellipse.axisX), length(ellipse.axisY))));
+}` : ''}
 struct Vertex {
   @builtin(position) position: vec4f,
   @location(0) uv: vec2f,
@@ -716,7 +723,7 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) ->
   let tag = (ellipse.rgb >> 24u) ${contours ? '& 127u' : ''};
   ${ray ? `let raySlot = select(slot, slot | ${raySlotBit}, tag == ${rayTag}u);
   let style = select(tag,0u,tag == ${rayTag}u);` : 'let style = tag;'}
-  let quad = uv;
+  ${surface ? 'let quad = select(uv, uv * solidReach(ellipse), style == 0u && ellipse.alpha >= 1.0);' : 'let quad = uv;'}
   `}
   let color = unpack4x8unorm(ellipse.rgb);
   var sampleUV = quad;
@@ -814,7 +821,7 @@ fn fragment(input: Vertex) -> ${contours || surface ? 'Fragment' : preview ? 'Pr
   ${contours ? 'let dithered = input.color.a >= 1.0 && input.opacity < 1.0;' : ''}
   if (input.color.a >= 1.0) {
     let density = input.color.a * coverage;
-    alpha = ${surface ? 'select(0.0,1.0,density > .5)' : 'select(.99 * smoothstep(.38,.62,density), select(0.0,1.0,density > .5), nativeGrid)'};
+    alpha = ${surface ? 'select(0.0,1.0,density > solidDensity)' : 'select(.99 * smoothstep(.38,.62,density), select(0.0,1.0,density > .5), nativeGrid)'};
   } else {
     alpha *= input.opacity;
   }
