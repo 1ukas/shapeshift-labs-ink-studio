@@ -9,9 +9,8 @@ use ink_bake::arena::Arena;
 use ink_bake::post::{self, PostScratch};
 use ink_bake::sdf::{Scene, INFINITE_SOLID_RADIUS};
 use ink_bake::shade::BuilderNoise;
-use ink_bake::{bake_window, BakeScratch, BakeWindow};
+use ink_bake::{bake_window, BakeScratch, BakeWindow, INFLUENCE_MARGIN};
 
-const INFLUENCE_MARGIN: f32 = 4.0;
 const EDGE_EPS: f32 = 1e-3;
 const MIN_BANDS: usize = 8;
 const JOBS_PER_THREAD_TARGET: f64 = 6.0;

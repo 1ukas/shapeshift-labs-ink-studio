@@ -155,6 +155,7 @@ function makeSculpt(B, rest) {
     p.g = o.g || gid++;
     p.bump = o.bump || null;
     if (o.bumpPhase !== undefined) p.bumpPhase = o.bumpPhase;
+    if (o.tile) p.tile = o.tile;
     p.tag = o.tag || null;
     p.renderOwner = o.objectId ?? p.tag;
     p.renderTarget = o.surfaceId !== undefined ? { surface: o.surfaceId, ...o.target } : o.target;

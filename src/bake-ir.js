@@ -3,6 +3,14 @@ const BakeIR = (() => {
   const OP = SCHEMA.opcodes;
   const PAT = SCHEMA.patterns;
   const FLAG = SCHEMA.primFlags;
+  const TILE_FLAGS = {
+    true: FLAG.TILE,
+    stone: FLAG.TILE | FLAG.STONE,
+    pier: FLAG.TILE | FLAG.STONE | FLAG.PIER_LOW | FLAG.PIER_HIGH,
+    pierLeft: FLAG.TILE | FLAG.STONE | FLAG.PIER_LOW,
+    pierRight: FLAG.TILE | FLAG.STONE | FLAG.PIER_HIGH
+  };
+  const tileFlags = ({ tile, mat }) => TILE_FLAGS[tile] ?? (mat?.tile ? FLAG.TILE : 0);
   const HEADER_STRIDE = SCHEMA.headerStride;
   const LAYER_STRIDE = SCHEMA.layerStride;
   const PRIM_META_STRIDE = SCHEMA.primMetaStride;
@@ -415,7 +423,7 @@ const BakeIR = (() => {
         let cflags = 0;
         if (chir?.ax) cflags |= FLAG.HAS_AXES;
         if (ch.bump) cflags |= FLAG.HAS_BUMP;
-        if (ch.mat?.tile) cflags |= FLAG.TILE;
+        cflags |= tileFlags(ch);
         const bc = ch.bc || [0, 0, 0];
         const br = Number.isFinite(ch.br) ? ch.br : 1e9;
         const aabb = ch.aabb;
@@ -530,6 +538,12 @@ const BakeIR = (() => {
           materialFloats.push(mir.scale, mir.width);
           pushRamp(mir.crack);
           pushRamp(mir.base);
+        } else if (mir.kind === 'aged') {
+          patternKind = PAT.AGED;
+          materialFloats.push(mir.foot, mir.streak, mir.edge);
+          pushRamp(mir.dark);
+          pushRamp(mir.worn);
+          pushRamp(mir.base);
         }
       }
       const patternLen = materialFloats.length - patternOffset;
@@ -562,7 +576,7 @@ const BakeIR = (() => {
       if (p.bump) flags |= FLAG.HAS_BUMP;
       if (p.shadowCaster === false) flags |= FLAG.NO_SHADOW_CAST;
       if (p.maxThickness !== undefined) flags |= FLAG.HAS_MAX_THICKNESS;
-      if (p.mat?.tile) flags |= FLAG.TILE;
+      flags |= tileFlags(p);
       if (ir?.ax || p.analytic?.frame) flags |= FLAG.HAS_AXES;
       if (opcode === OP.HEIGHTFIELD) heightfieldCount++;
 

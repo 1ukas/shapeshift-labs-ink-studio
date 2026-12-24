@@ -1,8 +1,40 @@
 export const SPLAT_TILE = 8192;
+export const SPLAT_JOINT = 16384;
 export const TILE_OVERLAP = 0.0005;
 export const TILE_GAP_PIXELS = 0.6;
 export const TILE_GAP_DEPTH_PIXELS = 4;
 export const TILE_MARGIN_PIXELS = 2;
+
+// The front of a stone grows over its joints, the face of a pier over its courses, and the sides in the joint go.
+const JOINT = { closed: 1, side: 2, course: 3 };
+const JOINT_CLOSES = { from: '17.0', to: '25.0', reach: '0.11', swallowed: '0.06', corner: '0.05' };
+
+export const closeJointsGLSL = `
+vec2 closeJoints(int joint, vec3 u, vec3 v, vec2 halves, float distance) {
+  float shut = ${JOINT_CLOSES.reach} * smoothstep(${JOINT_CLOSES.from}, ${JOINT_CLOSES.to}, distance);
+  bool swallowed = shut > ${JOINT_CLOSES.swallowed};
+  if (joint == ${JOINT.closed}) return halves + shut;
+  if (joint == ${JOINT.side}) return swallowed ? vec2(0.0) : halves;
+  if (joint == ${JOINT.course}) {
+    float corner = swallowed ? ${JOINT_CLOSES.corner} : 0.0;
+    return halves + (abs(u.y) > abs(v.y) ? vec2(shut, corner) : vec2(corner, shut));
+  }
+  return halves;
+}`;
+
+export const closeJointsWGSL = /* wgsl */ `
+fn closeJoints(joint: u32, u: vec3f, v: vec3f, halves: vec2f, distance: f32) -> vec2f {
+  let shut = ${JOINT_CLOSES.reach} * smoothstep(${JOINT_CLOSES.from}, ${JOINT_CLOSES.to}, distance);
+  let swallowed = shut > ${JOINT_CLOSES.swallowed};
+  if (joint == ${JOINT.closed}u) { return halves + shut; }
+  if (joint == ${JOINT.side}u) { return select(halves, vec2f(0.0), swallowed); }
+  if (joint == ${JOINT.course}u) {
+    let corner = select(0.0, ${JOINT_CLOSES.corner}, swallowed);
+    return halves + select(vec2f(corner, shut), vec2f(shut, corner), abs(u.y) > abs(v.y));
+  }
+  return halves;
+}
+`;
 
 export const tileFrameGLSL = `
 struct TileFrame { vec3 u, v, n; vec2 halves; };

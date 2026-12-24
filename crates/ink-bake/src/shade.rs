@@ -6,8 +6,13 @@ use crate::tiles::Patch;
 pub const AO_R: f32 = 0.14;
 pub const AO_K: f32 = 1.5;
 pub const TILE_FLAG: f32 = 8192.0;
+pub const JOINT_FLAG: f32 = 16384.0;
 const EMISSIVE_FLAG: f32 = 32.0;
 const SOLID_ALPHA: f32 = 3.0;
+const EDGE_PROBE: f32 = 0.1;
+const LEDGE_STEP: f32 = 0.09;
+const LEDGE_OUT: f32 = 0.07;
+const LEDGE_NEAR: f32 = 0.2;
 const MEADOW_FREQ: f32 = 0.7;
 const MEADOW_THRESHOLD: f32 = 0.15;
 const PATH_REACH_BAND: f32 = 0.3;
@@ -340,17 +345,75 @@ fn ramp_rgb(scene: &Scene, (ramp_off, ramp_len): (usize, usize), shade: f32) -> 
     scene.palette.get(pal_idx).copied().unwrap_or(0) as f32
 }
 
-pub fn ramp_tone(scene: &Scene, mat: &Material, [x, y, z]: [f32; 3], shade: f32) -> Option<Tone> {
-    let ramp = select_ramp(scene, mat, x, y, z);
+pub fn open_sky(scene: &Scene, grid: &SpatialGrid, noise: &BuilderNoise, [x, y, z]: [f32; 3], [nx, ny, nz]: [f32; 3]) -> f32 {
+    let mut occ = 0.0f32;
+    let mut w = 1.0f32;
+    for j in 1..=3 {
+        let h = AO_R * j as f32;
+        let d = grid.field_dist(scene, noise, x + nx * h, y + ny * h, z + nz * h);
+        occ += (h - d).max(0.0) * w / h;
+        w *= 0.6;
+    }
+    (1.0 - (AO_K * occ) / 1.96).clamp(0.0, 1.0)
+}
+
+fn ramp_at(scene: &Scene, grid: &SpatialGrid, noise: &BuilderNoise, mat: &Material, at: [f32; 3], n: [f32; 3]) -> (usize, usize) {
+    if mat.pattern_kind == schema::PAT_AGED && mat.pattern_len >= 6 {
+        aged_ramp(scene, grid, noise, mat, at, n)
+    } else {
+        select_ramp(scene, mat, at[0], at[1], at[2])
+    }
+}
+
+// Edges are worn, the foot of a wall and the runs below a ledge are dark.
+fn aged_ramp(scene: &Scene, grid: &SpatialGrid, noise: &BuilderNoise, mat: &Material, [x, y, z]: [f32; 3], [nx, ny, nz]: [f32; 3]) -> (usize, usize) {
+    let mf = &scene.material_floats;
+    let start = mat.pattern_off;
+    let (foot, streak, edge) = (mf[start], mf[start + 1], mf[start + 2]);
+    let mut next = start + 3;
+    let [dark, worn, base]: [(usize, usize); 3] = std::array::from_fn(|_| {
+        let len = mf[next] as usize;
+        let ramp = (next + 1, len);
+        next += 1 + len;
+        ramp
+    });
+    let field = |x: f32, y: f32, z: f32| grid.field_dist(scene, noise, x, y, z);
+    let blot = kit_noise3(x * 1.7, y * 1.7, z * 1.7);
+    let depth = field(x - nx * EDGE_PROBE, y - ny * EDGE_PROBE, z - nz * EDGE_PROBE);
+    if (EDGE_PROBE + depth) / EDGE_PROBE * edge * (0.45 + 0.8 * blot) > 0.42 {
+        return worn;
+    }
+    if ny.abs() < 0.5 {
+        let reach = streak * (kit_noise3(x * 3.4 + 9.0, 0.5, z * 3.4) * 1.25 - 0.1);
+        let mut h = 0.12f32;
+        while h < streak {
+            if field(x + nx * LEDGE_OUT, y + h, z + nz * LEDGE_OUT) < 0.0 {
+                if h < reach || h < LEDGE_NEAR {
+                    return dark;
+                }
+                break;
+            }
+            h += LEDGE_STEP;
+        }
+    }
+    if y + (blot - 0.5) * 0.9 < foot && ny < 0.5 {
+        return dark;
+    }
+    base
+}
+
+pub fn tile_tone(scene: &Scene, grid: &SpatialGrid, noise: &BuilderNoise, mat: &Material, at: [f32; 3], n: [f32; 3], face_shade: f32) -> Option<Tone> {
+    let ramp = ramp_at(scene, grid, noise, mat, at, n);
+    let shade = if mat.pattern_kind == schema::PAT_FLAT { face_shade } else { shade_of(scene, noise, at, n, open_sky(scene, grid, noise, at, n)) };
     let shade = if mat.is_em() { mat.em_value } else { shade };
     (ramp.1 > 0).then(|| Tone { rgb: ramp_rgb(scene, ramp, shade), is_emissive: mat.is_em() })
 }
 
 pub fn pack_tile(tone: Tone, patch: &Patch, owner_id: u32, out: &mut Splats) {
-    let Patch { c, u, v, n, hu, hv } = *patch;
+    let Patch { c, u, v, n, hu, hv, joint } = *patch;
     let (su, sv) = (hu * hu / 3.0, hv * hv / 3.0);
     let cov = |i: usize, j: usize| su * u[i] * u[j] + sv * v[i] * v[j];
-    let kind = TILE_FLAG + if tone.is_emissive { EMISSIVE_FLAG } else { 0.0 };
+    let kind = TILE_FLAG + JOINT_FLAG * joint as u32 as f32 + if tone.is_emissive { EMISSIVE_FLAG } else { 0.0 };
     out.data.extend_from_slice(&[
         c[0], c[1], c[2], SOLID_ALPHA,
         cov(0, 0), cov(0, 1), cov(0, 2), tone.rgb,
@@ -380,7 +443,7 @@ pub fn shade_and_pack(
     owner_id: u32,
     out: &mut Splats,
 ) {
-    let ramp = select_ramp(scene, mat, x, y, z);
+    let ramp = ramp_at(scene, grid, noise, mat, [x, y, z], [nx, ny, nz]);
     if ramp.1 == 0 {
         return;
     }
@@ -388,16 +451,7 @@ pub fn shade_and_pack(
     let t = if mat.is_em() {
         mat.em_value
     } else {
-        let mut occ = 0.0f32;
-        let mut w = 1.0f32;
-        for j in 1..=3 {
-            let h = AO_R * j as f32;
-            let d = grid.field_dist(scene, noise, x + nx * h, y + ny * h, z + nz * h);
-            occ += (h - d).max(0.0) * w / h;
-            w *= 0.6;
-        }
-        let ao = (1.0 - (AO_K * occ) / 1.96).clamp(0.0, 1.0);
-        shade_of(scene, noise, [x, y, z], [nx, ny, nz], ao)
+        shade_of(scene, noise, [x, y, z], [nx, ny, nz], open_sky(scene, grid, noise, [x, y, z], [nx, ny, nz]))
     };
     let packed_rgb = ramp_rgb(scene, ramp, t);
 

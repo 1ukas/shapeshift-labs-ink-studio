@@ -1,6 +1,6 @@
 use crate::arena::Arena;
 use crate::schema;
-use crate::shade::TILE_FLAG;
+use crate::shade::{JOINT_FLAG, TILE_FLAG};
 
 const MORTON_BITS: f64 = 1024.0;
 const MORTON_MASK: u32 = 1023;
@@ -13,6 +13,7 @@ const OWNER_HASH_PRIME: u32 = 2_654_435_761;
 const MIN_FOOTPRINT: f64 = 1e-12;
 const MAX_ALPHA: f64 = 0.99;
 const FACING_STEPS: f32 = 2.0;
+const FACING_BITS: u32 = 10;
 const LIKE_A_SQUARE: f64 = 0.04;
 
 pub struct LevelRecord {
@@ -254,6 +255,10 @@ fn tile_area(splat: &[f32]) -> f64 {
     squared.max(MIN_FOOTPRINT * MIN_FOOTPRINT).sqrt()
 }
 
+fn joint_of(splat: &[f32]) -> u32 {
+    (splat[11] / JOINT_FLAG) as u32
+}
+
 fn facing_of(normal: &[f32]) -> u32 {
     normal.iter().fold(1, |code, k| code * 8 + ((k * FACING_STEPS).round() + FACING_STEPS) as u32)
 }
@@ -314,7 +319,7 @@ pub fn coarsen(
         let owner = owners[row];
         let normal = &normals[row * NORMAL_STRIDE..][..NORMAL_STRIDE];
         let splat = &data[at..at + SPLAT_STRIDE];
-        let (facing, weight) = if is_tile(splat) { (facing_of(normal), tile_area(splat)) } else { (0, 1.0) };
+        let (facing, weight) = if is_tile(splat) { (facing_of(normal) | joint_of(splat) << FACING_BITS, tile_area(splat)) } else { (0, 1.0) };
         let ix = floor_i32(x / voxel_f64);
         let iy = floor_i32(y / voxel_f64);
         let iz = floor_i32(z / voxel_f64);
