@@ -1,3 +1,5 @@
+import { SPLAT_WORDS, decodeAlpha, decodeBasis, decodeScales, isTileWord } from './splat-record.mjs';
+
 export const CULL_MARGIN = 1.15;
 export const CULL_EXTENT_SIGMAS = 3;
 export const TEXTURE_ROW = 512;
@@ -25,23 +27,60 @@ export function isSoftStyle(styles, i, coverageStride, softMode) {
   return Math.floor(styles[i * 4] / coverageStride) - 1 === softMode;
 }
 
+const tmpBasis = new Float32Array(9);
+const tmpScales = new Float32Array(3);
+const f32Views = new WeakMap();
+function f32Of(data) {
+  let view = f32Views.get(data);
+  if (!view) {
+    view = new Float32Array(data.buffer, data.byteOffset, data.length);
+    f32Views.set(data, view);
+  }
+  return view;
+}
+
 function chunkBounds(data, chunk, bounds, radii, styles, coverageStride, softMode) {
-  const start = chunk * CHUNK, end = Math.min(start + CHUNK, data.length >> 4);
+  const isPacked = data instanceof Uint32Array;
+  const stride = isPacked ? SPLAT_WORDS : 16;
+  const f32 = isPacked ? f32Of(data) : data;
+  const start = chunk * CHUNK, end = Math.min(start + CHUNK, Math.floor(data.length / stride));
   let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity, xx = 0, yy = 0, zz = 0, trace = 0, live = false, trans = 0, opaque = 0;
-  for (let i = start, o = start * 16; i < end; i++, o += 16) {
-    const alpha = data[o + 3], t = data[o + 4] + data[o + 8] + data[o + 10];
-    if (radii) radii[i] = t > 0 ? Math.sqrt(t) : 0;
-    if (!(alpha > 0)) continue;
+  for (let i = start, o = start * stride; i < end; i++, o += stride) {
+    let alpha, t, cxx, cyy, czz, alphaBlend;
+    if (isPacked) {
+      const w6 = data[o + 6], w7 = data[o + 7];
+      alpha = decodeAlpha(w6, w7);
+      decodeScales(data[o + 4], data[o + 5], tmpScales);
+      const div = isTileWord(w7) ? 3 : 1;
+      const s0 = tmpScales[0] * tmpScales[0] / div;
+      const s1 = tmpScales[1] * tmpScales[1] / div;
+      const s2 = tmpScales[2] * tmpScales[2] / div;
+      t = s0 + s1 + s2;
+      if (radii) radii[i] = t > 0 ? Math.sqrt(t) : 0;
+      if (!(alpha > 0)) continue;
+      decodeBasis(data[o + 3], data[o + 4], tmpBasis);
+      cxx = s0 * tmpBasis[0] * tmpBasis[0] + s1 * tmpBasis[3] * tmpBasis[3] + s2 * tmpBasis[6] * tmpBasis[6];
+      cyy = s0 * tmpBasis[1] * tmpBasis[1] + s1 * tmpBasis[4] * tmpBasis[4] + s2 * tmpBasis[7] * tmpBasis[7];
+      czz = s0 * tmpBasis[2] * tmpBasis[2] + s1 * tmpBasis[5] * tmpBasis[5] + s2 * tmpBasis[8] * tmpBasis[8];
+      alphaBlend = (w7 & 255) < 255;
+    } else {
+      alpha = data[o + 3];
+      cxx = data[o + 4]; cyy = data[o + 8]; czz = data[o + 10];
+      t = cxx + cyy + czz;
+      if (radii) radii[i] = t > 0 ? Math.sqrt(t) : 0;
+      if (!(alpha > 0)) continue;
+      alphaBlend = needsAlphaBlend(data[o + 11]);
+    }
     live = true;
-    if (alpha < 1 || needsAlphaBlend(data[o + 11]) || styles && isSoftStyle(styles, i, coverageStride, softMode)) trans = 1;
+    if (alpha < 1 || alphaBlend || styles && isSoftStyle(styles, i, coverageStride, softMode)) trans = 1;
     else opaque = 1;
-    const x = data[o], y = data[o + 1], z = data[o + 2];
+    const x = f32[o], y = f32[o + 1], z = f32[o + 2];
     if (x < lx) lx = x; if (x > hx) hx = x;
     if (y < ly) ly = y; if (y > hy) hy = y;
     if (z < lz) lz = z; if (z > hz) hz = z;
-    if (data[o + 4] > xx) xx = data[o + 4];
-    if (data[o + 8] > yy) yy = data[o + 8];
-    if (data[o + 10] > zz) zz = data[o + 10];
+    if (cxx > xx) xx = cxx;
+    if (cyy > yy) yy = cyy;
+    if (czz > zz) zz = czz;
     if (t > trace) trace = t;
   }
   const b = chunk * CHUNK_FIELDS;

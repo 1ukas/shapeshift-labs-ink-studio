@@ -204,8 +204,7 @@ fn run_once(
     window_override: Option<[f32; 6]>,
     threads: usize,
 ) -> (usize, u32) {
-    let mut data = Vec::<f32>::new();
-    let mut normals = Vec::<f32>::new();
+    let mut data = Vec::<u32>::new();
     let mut owners = Vec::<u32>::new();
 
     if threads <= 1 {
@@ -231,13 +230,12 @@ fn run_once(
         };
         bake_window(scene, noise, &mut scratch, window);
         data = scratch.out.data;
-        normals = scratch.out.normals;
         owners = scratch.out.owners;
     } else if let Some(bounds) = window_override.or_else(|| scene_bounds(scene)) {
         let jobs = build_tile_windows(bounds, threads);
         let worker_count = threads.min(jobs.len());
         let cursor = AtomicUsize::new(0);
-        let chunks: Vec<(Vec<f32>, Vec<f32>, Vec<u32>)> = thread::scope(|scope| {
+        let chunks: Vec<(Vec<u32>, Vec<u32>)> = thread::scope(|scope| {
             let mut handles = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
                 let jobs_ref = &jobs;
@@ -245,7 +243,6 @@ fn run_once(
                 handles.push(scope.spawn(move || {
                     let mut scratch = BakeScratch::new();
                     let mut local_data = Vec::new();
-                    let mut local_normals = Vec::new();
                     let mut local_owners = Vec::new();
                     loop {
                         let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
@@ -254,22 +251,19 @@ fn run_once(
                         }
                         if bake_window(scene, noise, &mut scratch, jobs_ref[idx]) > 0 {
                             local_data.extend_from_slice(&scratch.out.data);
-                            local_normals.extend_from_slice(&scratch.out.normals);
                             local_owners.extend_from_slice(&scratch.out.owners);
                         }
                     }
-                    (local_data, local_normals, local_owners)
+                    (local_data, local_owners)
                 }));
             }
             handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
         });
-        let total_rows: usize = chunks.iter().map(|(_, _, o)| o.len()).sum();
-        data.reserve(total_rows * ink_bake::schema::SPLAT_STRIDE);
-        normals.reserve(total_rows * ink_bake::schema::NORMAL_STRIDE);
+        let total_rows: usize = chunks.iter().map(|(_, o)| o.len()).sum();
+        data.reserve(total_rows * ink_bake::schema::SPLAT_WORDS);
         owners.reserve(total_rows);
-        for (d, n, o) in chunks {
+        for (d, o) in chunks {
             data.extend_from_slice(&d);
-            normals.extend_from_slice(&n);
             owners.extend_from_slice(&o);
         }
     } else {
@@ -281,7 +275,6 @@ fn run_once(
         };
         bake_window(scene, noise, &mut scratch, window);
         data = scratch.out.data;
-        normals = scratch.out.normals;
         owners = scratch.out.owners;
     }
 
@@ -290,7 +283,6 @@ fn run_once(
     let mut post_scratch = PostScratch::new();
     let records = post::post_process_records(
         &mut data,
-        &mut normals,
         &mut owners,
         count,
         true,

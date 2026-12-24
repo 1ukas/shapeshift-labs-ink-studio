@@ -62,6 +62,10 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   contours = pointAdapter?.contours ?? false, surface = pointAdapter?.surface ?? false, chunkArenaBytes = 0, opaqueDepthCull = false } = {}) {
   if (!device?.createComputePipelineAsync || !globalThis.GPUBufferUsage)
     throw new TypeError('A WebGPU device is required');
+  const splatWords = surface ? 8 : 16;
+  const splatBytes = splatWords * wordBytes;
+  const chunkBytes = count => count * splatBytes + 4 * wordBytes;
+  const SplatArray = surface ? Uint32Array : Float32Array;
   if (typeof opaqueDepthCull!=='boolean') throw new TypeError('Opaque depth culling must be a boolean');
   if (surface && contours) throw new TypeError('Surface and contour modes cannot both be enabled');
   const usage = GPUBufferUsage;
@@ -174,7 +178,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   ]);
   const surfacePipeline = surface && drawPipeline('Gaussian surface buffer', surfaceModule, format, true, undefined, true);
   const projectPipeline = (label, ray, local, contour, radix = false, withSurface = false) =>
-    compute(label, shader(label, projectionShader(ray, local, contour, pointAdapter, artCamera, false, radix, false, withSurface)));
+    compute(label, shader(label, projectionShader(ray, local, contour, pointAdapter?.surface && !withSurface ? undefined : pointAdapter, artCamera, false, radix, false, withSurface)));
   const packedProjects = new Map(), radixProjects = new Map();
   const maxRadixChunks = Math.floor(limits.maxBufferSize / alignment);
   const [projection, rayProjection, localProjection, localRayProjection, seed, crossTile, finishTile,
@@ -228,7 +232,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   const noPages = buffer('Empty Gaussian page selection', 2 * wordBytes, usage.STORAGE);
 
   const maxStorage = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
-  const maxSplats = Math.min(4_000_000, Math.floor((maxStorage - gaussianChunkBytes(0)) / splatBytes),
+  const maxSplats = Math.min(4_000_000, Math.floor((maxStorage - chunkBytes(0)) / splatBytes),
     limits.maxComputeWorkgroupsPerDimension * (sortTile / 2));
 
   function assertOpen() {
@@ -284,21 +288,21 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     }
   }
 
-  function uploadChunk(data, { order = 0, footprints = false, capacity = data?.length / 16, transient = false } = {}) {
+  function uploadChunk(data, { order = 0, footprints = false, capacity = data?.length / splatWords, transient = false, pageBase = 0 } = {}) {
     assertOpen();
-    const count = data?.length / 16;
-    if (!(data instanceof Float32Array) || !Number.isInteger(count) || count < 0 ||
+    const count = data?.length / splatWords;
+    if (!(data instanceof SplatArray) || !Number.isInteger(count) || count < 0 ||
         !Number.isInteger(order) || order < 0 || order > 0xffffffff || typeof footprints !== 'boolean' ||
         !Number.isInteger(capacity) || capacity < 1 || capacity < count || typeof transient !== 'boolean')
       throw new TypeError('Supply packed Gaussian records and an unsigned chunk order');
     if (capacity > maxSplats)
       throw new RangeError('Gaussian cloud exceeds this WebGPU device limit of ' + maxSplats + ' splats');
-    const bytes = gaussianChunkBytes(capacity);
+    const bytes = chunkBytes(capacity);
     const began = performance.now();
     const storage = pointStorage('Gaussian resident chunk', bytes, !transient);
     try {
-      queue.writeBuffer(storage.buffer, storage.offset, Uint32Array.of(order, Number(footprints), count, 0));
-      if (count) queue.writeBuffer(storage.buffer, storage.offset + gaussianChunkBytes(0), data);
+      queue.writeBuffer(storage.buffer, storage.offset, Uint32Array.of(order, Number(footprints), count, pageBase >>> 0));
+      if (count) queue.writeBuffer(storage.buffer, storage.offset + chunkBytes(0), data);
       return attachChunk({ ...storage, footprints, capacity, count, transient, selectedCount: null, selectedPageCount: -1 }, order, bytes, began, data);
     } catch (error) {
       storage.release();
@@ -386,11 +390,11 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   function updateChunk(handle, data) {
     assertOpen();
     const slot = chunks.get(handle);
-    const count = data?.length / 16;
-    if (!slot || slot.packed || slot.cloth || slot.instances || !(data instanceof Float32Array) || !Number.isInteger(count) || count > slot.capacity)
+    const count = data?.length / splatWords;
+    if (!slot || slot.packed || slot.cloth || slot.instances || !(data instanceof SplatArray) || !Number.isInteger(count) || count > slot.capacity)
       throw new TypeError('Supply packed Gaussian records that fit the resident allocation');
     invalidateProjection(handle);
-    if (count) queue.writeBuffer(slot.buffer, slot.offset + gaussianChunkBytes(0), data);
+    if (count) queue.writeBuffer(slot.buffer, slot.offset + chunkBytes(0), data);
     slot.bounds?.destroy();
     slot.bounds = null;
     if (count !== slot.count) writeCount(slot, count);
@@ -487,14 +491,14 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   function updateChunkRange(handle, offsetSplats, data, nextCount) {
     assertOpen();
     const slot = chunks.get(handle);
-    const count = data?.length / 16;
+    const count = data?.length / splatWords;
     const finalCount = nextCount ?? Math.max(slot?.count ?? 0, offsetSplats + count);
-    if (!slot || slot.packed || slot.cloth || slot.instances || !(data instanceof Float32Array) || !Number.isInteger(count) ||
+    if (!slot || slot.packed || slot.cloth || slot.instances || !(data instanceof SplatArray) || !Number.isInteger(count) ||
         !Number.isInteger(offsetSplats) || offsetSplats < 0 || offsetSplats + count > slot.capacity ||
         !Number.isInteger(finalCount) || finalCount < 0 || finalCount > slot.capacity)
       throw new TypeError('Supply packed Gaussian records and range that fit the resident allocation');
     invalidateProjection(handle);
-    if (count) queue.writeBuffer(slot.buffer, slot.offset + gaussianChunkBytes(offsetSplats), data);
+    if (count) queue.writeBuffer(slot.buffer, slot.offset + chunkBytes(offsetSplats), data);
     slot.bounds?.destroy();
     slot.bounds = null;
     if (finalCount !== slot.count) writeCount(slot, finalCount);

@@ -3,6 +3,7 @@ pub mod claims;
 pub mod first_hit;
 pub mod grid;
 pub mod post;
+pub mod record;
 pub mod schema;
 pub mod sdf;
 pub mod shade;
@@ -46,7 +47,7 @@ impl BakeScratch {
             pos_buf: Vec::new(),
             neg_buf: Vec::new(),
             active_map: Vec::new(),
-            out: Splats { data: Vec::new(), normals: Vec::new(), owners: Vec::new() },
+            out: Splats { data: Vec::new(), owners: Vec::new() },
         }
     }
 }
@@ -64,8 +65,7 @@ struct PartitionScratch {
     tile_counts: Vec<u32>,
     tile_offsets: Vec<u32>,
     tile_cursor: Vec<u32>,
-    part_data: Vec<f32>,
-    part_normals: Vec<f32>,
+    part_data: Vec<u32>,
     part_owners: Vec<u32>,
     owner_map: Vec<i32>,
     owner_touched: Vec<u32>,
@@ -86,7 +86,6 @@ impl PartitionScratch {
             tile_offsets: Vec::new(),
             tile_cursor: Vec::new(),
             part_data: Vec::new(),
-            part_normals: Vec::new(),
             part_owners: Vec::new(),
             owner_map: Vec::new(),
             owner_touched: Vec::new(),
@@ -196,13 +195,8 @@ pub extern "C" fn load_scene(ptr: *const u8, len: usize) -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn bake_out_data_ptr() -> *const f32 {
+pub extern "C" fn bake_out_data_ptr() -> *const u32 {
     with_state(|state| state.bake.out.data.as_ptr())
-}
-
-#[no_mangle]
-pub extern "C" fn bake_out_normals_ptr() -> *const f32 {
-    with_state(|state| state.bake.out.normals.as_ptr())
 }
 
 #[no_mangle]
@@ -340,7 +334,6 @@ pub fn bake_window(
     window: BakeWindow,
 ) -> usize {
     state.out.data.clear();
-    state.out.normals.clear();
     state.out.owners.clear();
 
     let layer_count = scene.layers.len();
@@ -630,7 +623,6 @@ pub extern "C" fn bake_tile(
     with_state(|state| {
         let (Some(scene), Some(noise)) = (state.scene.as_ref(), state.noise.as_ref()) else {
             state.bake.out.data.clear();
-            state.bake.out.normals.clear();
             state.bake.out.owners.clear();
             return 0;
         };
@@ -645,30 +637,27 @@ pub extern "C" fn bake_tile(
 
 #[no_mangle]
 pub extern "C" fn post_process(
-    data_ptr: *mut f32,
-    normals_ptr: *mut f32,
+    data_ptr: *mut u32,
     owners_ptr: *mut u32,
     count: usize,
     generate_lods: u32,
 ) -> u32 {
-    if count == 0 || data_ptr.is_null() || normals_ptr.is_null() || owners_ptr.is_null() {
+    if count == 0 || data_ptr.is_null() || owners_ptr.is_null() {
         with_state(|state| {
             state.arena.reset_out();
             state.level_meta.clear();
         });
         return 0;
     }
-    let (data, normals, owners) = unsafe {
+    let (data, owners) = unsafe {
         (
-            std::slice::from_raw_parts_mut(data_ptr, count * schema::SPLAT_STRIDE),
-            std::slice::from_raw_parts_mut(normals_ptr, count * schema::NORMAL_STRIDE),
+            std::slice::from_raw_parts_mut(data_ptr, count * schema::SPLAT_WORDS),
             std::slice::from_raw_parts_mut(owners_ptr, count),
         )
     };
     with_state(|state| {
         post::post_process(
             data,
-            normals,
             owners,
             count,
             generate_lods != 0,
@@ -746,16 +735,14 @@ pub extern "C" fn partition_baked_tiles(
         let rows_i = rows as i32;
         let layers_i = layers as i32;
         let src_data = &state.bake.out.data;
-        let src_normals = &state.bake.out.normals;
         let src_owners = &state.bake.out.owners;
-        let stride = schema::SPLAT_STRIDE;
-        let n_stride = schema::NORMAL_STRIDE;
+        let stride = schema::SPLAT_WORDS;
 
         for i in 0..n {
             let off = i * stride;
-            let x = src_data[off];
-            let y = src_data[off + 1];
-            let z = src_data[off + 2];
+            let x = f32::from_bits(src_data[off]);
+            let y = f32::from_bits(src_data[off + 1]);
+            let z = f32::from_bits(src_data[off + 2]);
             let t = if x < lb_x0 || x >= lb_x1 || z < lb_z0 || z >= lb_z1 || y < lb_y0 || y >= lb_y1 {
                 sky_id
             } else {
@@ -825,12 +812,8 @@ pub extern "C" fn partition_baked_tiles(
         let total_usize = total as usize;
 
         let need_data = total_usize * stride;
-        let need_normals = total_usize * n_stride;
         if state.part.part_data.len() < need_data {
-            state.part.part_data.resize(need_data, 0.0);
-        }
-        if state.part.part_normals.len() < need_normals {
-            state.part.part_normals.resize(need_normals, 0.0);
+            state.part.part_data.resize(need_data, 0);
         }
         if state.part.part_owners.len() < total_usize {
             state.part.part_owners.resize(total_usize, 0);
@@ -847,9 +830,6 @@ pub extern "C" fn partition_baked_tiles(
             let src_d = i * stride;
             let dst_d = to * stride;
             state.part.part_data[dst_d..dst_d + stride].copy_from_slice(&src_data[src_d..src_d + stride]);
-            let src_n = i * n_stride;
-            let dst_n = to * n_stride;
-            state.part.part_normals[dst_n..dst_n + n_stride].copy_from_slice(&src_normals[src_n..src_n + n_stride]);
             state.part.part_owners[to] = src_owners[i];
         }
 
@@ -892,17 +872,15 @@ pub extern "C" fn partition_baked_tiles(
             state.part.tile_owner_spans.push((owner_off, owner_len));
 
             let data_slice = &mut state.part.part_data[start * stride..(start + count) * stride];
-            let normals_slice = &mut state.part.part_normals[start * n_stride..(start + count) * n_stride];
             let owners_slice = &mut state.part.part_owners[start..start + count];
 
-            post::order_spatially(data_slice, normals_slice, owners_slice, count, &mut state.scratch);
+            post::order_spatially(data_slice, owners_slice, count, &mut state.scratch);
 
             let mut lod_count = 0u32;
             if gen_lods && t != sky_id {
                 for (&voxel, &voxel_f64) in schema::LOD_VOXELS.iter().zip(schema::LOD_VOXELS_F64.iter()) {
                     if let Some(rec) = post::coarsen(
                         data_slice,
-                        normals_slice,
                         owners_slice,
                         count,
                         voxel,
@@ -919,7 +897,6 @@ pub extern "C" fn partition_baked_tiles(
         }
 
         let base_data_ptr = state.part.part_data.as_ptr();
-        let base_normals_ptr = state.part.part_normals.as_ptr();
         let base_owners_ptr = state.part.part_owners.as_ptr();
         let lod_base = state.arena.out_base_ptr();
         let mut lod_cursor = 0usize;
@@ -934,7 +911,6 @@ pub extern "C" fn partition_baked_tiles(
                 state.part.tile_meta.push(t);
                 state.part.tile_meta.push(count);
                 state.part.tile_meta.push(base_data_ptr.add(start * stride) as usize as u32);
-                state.part.tile_meta.push(base_normals_ptr.add(start * n_stride) as usize as u32);
                 state.part.tile_meta.push(base_owners_ptr.add(start) as usize as u32);
                 state.part.tile_meta.push(owner_off);
                 state.part.tile_meta.push(owner_len);
@@ -945,7 +921,6 @@ pub extern "C" fn partition_baked_tiles(
                     state.part.tile_meta.push(rec.voxel_bits);
                     state.part.tile_meta.push(rec.count as u32);
                     state.part.tile_meta.push(lod_base.add(rec.data_off) as usize as u32);
-                    state.part.tile_meta.push(lod_base.add(rec.normals_off) as usize as u32);
                     state.part.tile_meta.push(lod_base.add(rec.owners_off) as usize as u32);
                 }
             }

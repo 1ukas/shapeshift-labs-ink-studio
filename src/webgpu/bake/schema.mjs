@@ -1,8 +1,7 @@
 export const SCHEMA = {
   "magic": 1229867842,
-  "version": 1,
-  "splatStride": 16,
-  "normalStride": 3,
+  "version": 2,
+  "splatStride": 8,
   "headerStride": 20,
   "layerStride": 4,
   "primMetaStride": 8,
