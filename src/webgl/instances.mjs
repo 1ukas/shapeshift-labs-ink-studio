@@ -19,7 +19,7 @@ function bounds(data, count) {
   for (let i = 0; i < count * 16; i += 16) {
     const x=data[i], y=data[i+1], z=data[i+2], alpha=data[i+3], xx=data[i+4], xy=data[i+5],
       xz=data[i+6], rgb=data[i+7], yy=data[i+8], yz=data[i+9], zz=data[i+10], kind=data[i+11];
-    if (![x,y,z,alpha,xx,xy,xz,yy,yz,zz].every(Number.isFinite) || Math.max(Math.abs(x),Math.abs(y),Math.abs(z)) > 1e6 ||
+    if (!Number.isFinite(x + y + z + alpha + xx + xy + xz + yy + yz + zz) || Math.max(Math.abs(x),Math.abs(y),Math.abs(z)) > 1e6 ||
         alpha < 0 || alpha > 1e6 || !Number.isInteger(rgb) || rgb < 0 || rgb > maxCount ||
         !Number.isInteger(kind) || kind < 0 || kind % 16 || (kind & 1536) || xx < 0 || yy < 0 || zz < 0)
       throw new TypeError('Instance prototypes need finite, stationary baked splats');
@@ -37,6 +37,28 @@ function bounds(data, count) {
   return { center: empty ? zero : lo.map((x, i) => (x + hi[i]) * .5),
     extent: empty ? 0 : Math.hypot(...lo.map((x, i) => (hi[i] - x) * .5)),
     spread: 3 * Math.sqrt(reach), empty, sortLo, sortHi };
+}
+
+const bakedPrototypes = new WeakMap();
+
+function bakedPrototype(world) {
+  const known = bakedPrototypes.get(world);
+  if (known?.source === world.data && known.asset.count === world.count) return known.asset;
+  const data = world.data.slice(0, world.count * 16);
+  const sourceStyles = world.materialPixelStyles;
+  if (sourceStyles != null && (!(sourceStyles instanceof Float32Array) || sourceStyles.length < world.count * 4))
+    throw new TypeError('Instance material pixel styles are shorter than their prototype');
+  if (world.opticalSplats != null && (!(world.opticalSplats instanceof Float32Array) ||
+      world.opticalSplats.length !== world.count * 12))
+    throw new TypeError('Instance optical materials must match the prototype splat count');
+  const asset = { count:world.count, data,
+    engraving:world.engraving&&{...world.engraving,indices:world.engraving.indices.slice(),anchors:world.engraving.anchors.slice(),restFrames:world.engraving.restFrames.slice()},
+    opticalSplats: world.opticalSplats?.slice(0, world.count * 12),
+    splatFootprints: world.splatFootprints && {version:1,styles:world.splatFootprints.styles.map(v=>JSON.parse(JSON.stringify(v))),indices:world.splatFootprints.indices.slice(),...(world.splatFootprints.frames&&{frames:world.splatFootprints.frames.slice()})},
+    normals: world.renderMetadata?.normals?.slice(0, world.count * 3),
+    materialPixelStyles: sourceStyles?.slice(0, world.count * 4), ...bounds(data,world.count) };
+  bakedPrototypes.set(world, { source: world.data, asset });
+  return asset;
 }
 
 function parsePalette(palette) {
@@ -144,19 +166,7 @@ export function createSplatInstances(prototypes, instances) {
       throw new TypeError('Expected a stationary baked splat prototype for ' + id);
     let asset = unique.get(world);
     if (!asset) {
-      const data = world.data.slice(0, world.count * 16);
-      const sourceStyles = world.materialPixelStyles;
-      if (sourceStyles != null && (!(sourceStyles instanceof Float32Array) || sourceStyles.length < world.count * 4))
-        throw new TypeError('Instance material pixel styles are shorter than their prototype');
-      if (world.opticalSplats != null && (!(world.opticalSplats instanceof Float32Array) ||
-          world.opticalSplats.length !== world.count * 12))
-        throw new TypeError('Instance optical materials must match the prototype splat count');
-      asset = { offset:sharedCount, count:world.count, data,
-        engraving:world.engraving&&{...world.engraving,indices:world.engraving.indices.slice(),anchors:world.engraving.anchors.slice(),restFrames:world.engraving.restFrames.slice()},
-        opticalSplats: world.opticalSplats?.slice(0, world.count * 12),
-        splatFootprints: world.splatFootprints && {version:1,styles:world.splatFootprints.styles.map(v=>JSON.parse(JSON.stringify(v))),indices:world.splatFootprints.indices.slice(),...(world.splatFootprints.frames&&{frames:world.splatFootprints.frames.slice()})},
-        normals: world.renderMetadata?.normals?.slice(0, world.count * 3),
-        materialPixelStyles: sourceStyles?.slice(0, world.count * 4), ...bounds(data,world.count) };
+      asset = { offset: sharedCount, ...bakedPrototype(world) };
       sharedCount += asset.count;
       if (sharedCount > maxCount) throw new RangeError('Too many shared splats');
       unique.set(world, asset);
