@@ -367,31 +367,44 @@ export function packFromLegacy(data, normals, count, out) {
     const nz0 = normals ? normals[i * 3 + 2] : 0;
     const nLen = Math.hypot(nx0, ny0, nz0);
     const hasNormal = nLen > 1e-6;
-    jacobiEigen3(data[s + 4], data[s + 5], data[s + 6], data[s + 8], data[s + 9], data[s + 10], tmpVals, tmpVecs);
-    let cols = [0, 1, 2];
+    const c00 = data[s + 4], c01 = data[s + 5], c02 = data[s + 6];
+    const c11 = data[s + 8], c12 = data[s + 9], c22 = data[s + 10];
+    let ux, uy, uz, vx, vy, vz, nx, ny, nz, v0, v1, v2;
     if (hasNormal) {
-      const rnx = nx0 / nLen, rny = ny0 / nLen, rnz = nz0 / nLen;
-      let bestC = 0, bestD = -1;
-      for (let c = 0; c < 3; c++) {
-        const dp = Math.abs(tmpVecs[c] * rnx + tmpVecs[3 + c] * rny + tmpVecs[6 + c] * rnz);
-        if (dp > bestD) { bestD = dp; bestC = c; }
-      }
-      cols = [0, 1, 2].filter(c => c !== bestC);
-      cols.push(bestC);
+      nx = nx0 / nLen; ny = ny0 / nLen; nz = nz0 / nLen;
+      let px = Math.abs(ny) < 0.9 ? -nz : 0, py = Math.abs(ny) < 0.9 ? 0 : nz, pz = Math.abs(ny) < 0.9 ? nx : -ny;
+      const pl = Math.hypot(px, py, pz) || 1;
+      px /= pl; py /= pl; pz /= pl;
+      const qx = ny * pz - nz * py, qy = nz * px - nx * pz, qz = nx * py - ny * px;
+      const spread = (ax, ay, az, bx, by, bz) =>
+        ax * (c00 * bx + c01 * by + c02 * bz) +
+        ay * (c01 * bx + c11 * by + c12 * bz) +
+        az * (c02 * bx + c12 * by + c22 * bz);
+      const pp = spread(px, py, pz, px, py, pz);
+      const pq = spread(px, py, pz, qx, qy, qz);
+      const qq = spread(qx, qy, qz, qx, qy, qz);
+      const phi = 0.5 * Math.atan2(2 * pq, pp - qq);
+      const cs = Math.cos(phi), sn = Math.sin(phi);
+      ux = px * cs + qx * sn; uy = py * cs + qy * sn; uz = pz * cs + qz * sn;
+      vx = ny * uz - nz * uy; vy = nz * ux - nx * uz; vz = nx * uy - ny * ux;
+      v0 = Math.max(0, spread(ux, uy, uz, ux, uy, uz));
+      v1 = Math.max(0, spread(vx, vy, vz, vx, vy, vz));
+      v2 = Math.max(0, spread(nx, ny, nz, nx, ny, nz));
     } else {
-      cols.sort((a, b) => tmpVals[b] - tmpVals[a]);
+      jacobiEigen3(c00, c01, c02, c11, c12, c22, tmpVals, tmpVecs);
+      const cols = [0, 1, 2].sort((a, b) => tmpVals[b] - tmpVals[a]);
+      const c0 = cols[0], c1 = cols[1], c2 = cols[2];
+      ux = tmpVecs[c0]; uy = tmpVecs[3 + c0]; uz = tmpVecs[6 + c0];
+      vx = tmpVecs[c1]; vy = tmpVecs[3 + c1]; vz = tmpVecs[6 + c1];
+      nx = tmpVecs[c2]; ny = tmpVecs[3 + c2]; nz = tmpVecs[6 + c2];
+      v0 = tmpVals[c0]; v1 = tmpVals[c1]; v2 = tmpVals[c2];
     }
-    const c0 = cols[0], c1 = cols[1], c2 = cols[2];
-    let ux = tmpVecs[c0], uy = tmpVecs[3 + c0], uz = tmpVecs[6 + c0];
-    let vx = tmpVecs[c1], vy = tmpVecs[3 + c1], vz = tmpVecs[6 + c1];
-    let nx = tmpVecs[c2], ny = tmpVecs[3 + c2], nz = tmpVecs[6 + c2];
-    if (hasNormal && nx * nx0 + ny * ny0 + nz * nz0 < 0) { nx = -nx; ny = -ny; nz = -nz; }
     const det = ux * (vy * nz - vz * ny) - uy * (vx * nz - vz * nx) + uz * (vx * ny - vy * nx);
     if (det < 0) { ux = -ux; uy = -uy; uz = -uz; }
     const scaleFactor = isTile ? Math.sqrt(3) : 1;
-    const sx = Math.sqrt(tmpVals[c0]) * scaleFactor;
-    const sy = Math.sqrt(tmpVals[c1]) * scaleFactor;
-    const sz = isTile ? 0 : Math.sqrt(tmpVals[c2]);
+    const sx = Math.sqrt(v0) * scaleFactor;
+    const sy = Math.sqrt(v1) * scaleFactor;
+    const sz = isTile ? 0 : Math.sqrt(v2);
     const flags = (isTile ? ${r.flagTile} : 0) | (joint << ${r.jointShift}) | (isEmissive ? ${r.flagEmissive} : 0) | (hasNormal ? ${r.flagHasNormal} : 0);
     writeRecord(dst, d, data[s], data[s + 1], data[s + 2], ux, uy, uz, vx, vy, vz, nx, ny, nz, sx, sy, sz, Math.round(data[s + 7]), data[s + 3], opacity, flags, 0);
   }

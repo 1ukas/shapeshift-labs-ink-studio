@@ -474,33 +474,50 @@ pub fn coarsen(
         let rec = if scratch.g_facing[g] != 0 {
             let (u, v, nf, s) = flatten_tile_basis([v0, v1, v2, v3, v4, v5], avg_n);
             pack_record([x as f32, y as f32, z as f32], u, v, nf, s, color, alpha, 1.0, flags, 0)
+        } else if has_n {
+            let (nx_f, ny_f, nz_f) = (avg_n[0], avg_n[1], avg_n[2]);
+            let (mut px, mut py, mut pz) = if ny_f.abs() < 0.9 { (-nz_f, 0.0, nx_f) } else { (0.0, nz_f, -ny_f) };
+            let pl = (px * px + py * py + pz * pz).sqrt();
+            let inv = if pl == 0.0 { 1.0 } else { 1.0 / pl };
+            px *= inv; py *= inv; pz *= inv;
+            let (qx, qy, qz) = (ny_f * pz - nz_f * py, nz_f * px - nx_f * pz, nx_f * py - ny_f * px);
+            let spread = |a: [f64; 3], b: [f64; 3]| {
+                a[0] * (v0 * b[0] + v1 * b[1] + v2 * b[2])
+                    + a[1] * (v1 * b[0] + v3 * b[1] + v4 * b[2])
+                    + a[2] * (v2 * b[0] + v4 * b[1] + v5 * b[2])
+            };
+            let p = [px, py, pz];
+            let q = [qx, qy, qz];
+            let pp = spread(p, p);
+            let pq = spread(p, q);
+            let qq = spread(q, q);
+            let (sn, cs) = (0.5 * (2.0 * pq).atan2(pp - qq)).sin_cos();
+            let u = [px * cs + qx * sn, py * cs + qy * sn, pz * cs + qz * sn];
+            let v = [ny_f * u[2] - nz_f * u[1], nz_f * u[0] - nx_f * u[2], nx_f * u[1] - ny_f * u[0]];
+            let s = [
+                spread(u, u).max(0.0).sqrt() as f32,
+                spread(v, v).max(0.0).sqrt() as f32,
+                spread(avg_n, avg_n).max(0.0).sqrt() as f32,
+            ];
+            pack_record(
+                [x as f32, y as f32, z as f32],
+                u.map(|k| k as f32),
+                v.map(|k| k as f32),
+                avg_n.map(|k| k as f32),
+                s,
+                color,
+                alpha,
+                1.0,
+                flags,
+                0,
+            )
         } else {
             let (cols, vals) = jacobi_eigen3([v0, v1, v2, v3, v4, v5]);
             let mut order = [0usize, 1, 2];
-            if has_n {
-                let mut best_c = 0;
-                let mut best_d = -1.0;
-                for c in 0..3 {
-                    let dp = (cols[c][0] * avg_n[0] + cols[c][1] * avg_n[1] + cols[c][2] * avg_n[2]).abs();
-                    if dp > best_d {
-                        best_d = dp;
-                        best_c = c;
-                    }
-                }
-                order = match best_c {
-                    0 => [1, 2, 0],
-                    1 => [0, 2, 1],
-                    _ => [0, 1, 2],
-                };
-            } else {
-                order.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]));
-            }
+            order.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]));
             let u = cols[order[0]].map(|k| k as f32);
             let v = cols[order[1]].map(|k| k as f32);
-            let mut nf = cols[order[2]].map(|k| k as f32);
-            if has_n && nf[0] * avg_n[0] as f32 + nf[1] * avg_n[1] as f32 + nf[2] * (avg_n[2] as f32) < 0.0 {
-                nf = [-nf[0], -nf[1], -nf[2]];
-            }
+            let nf = cols[order[2]].map(|k| k as f32);
             let s = [vals[order[0]].sqrt() as f32, vals[order[1]].sqrt() as f32, vals[order[2]].sqrt() as f32];
             pack_record([x as f32, y as f32, z as f32], u, v, nf, s, color, alpha, 1.0, flags, 0)
         };

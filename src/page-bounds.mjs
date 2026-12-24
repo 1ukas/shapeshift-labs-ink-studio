@@ -29,11 +29,20 @@ export function isSoftStyle(styles, i, coverageStride, softMode) {
 
 const tmpBasis = new Float32Array(9);
 const tmpScales = new Float32Array(3);
+const f32Views = new WeakMap();
+function f32Of(data) {
+  let view = f32Views.get(data);
+  if (!view) {
+    view = new Float32Array(data.buffer, data.byteOffset, data.length);
+    f32Views.set(data, view);
+  }
+  return view;
+}
 
 function chunkBounds(data, chunk, bounds, radii, styles, coverageStride, softMode) {
   const isPacked = data instanceof Uint32Array;
   const stride = isPacked ? SPLAT_WORDS : 16;
-  const f32 = isPacked ? new Float32Array(data.buffer, data.byteOffset, data.length) : data;
+  const f32 = isPacked ? f32Of(data) : data;
   const start = chunk * CHUNK, end = Math.min(start + CHUNK, Math.floor(data.length / stride));
   let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity, xx = 0, yy = 0, zz = 0, trace = 0, live = false, trans = 0, opaque = 0;
   for (let i = start, o = start * stride; i < end; i++, o += stride) {
