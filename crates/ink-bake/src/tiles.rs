@@ -3,22 +3,12 @@ use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 use crate::claims::LayerGrid;
 use crate::grid::SpatialGrid;
 use crate::schema;
+use crate::schema::tile_counts::*;
+// Floors break by tile centers, so LARGEST_LEVEL_HALF stays smaller than the pieces of a broken floor.
+use crate::schema::tile_layout::*;
 use crate::sdf::{Prim, PrimPayload, Scene};
 use crate::shade::{open_sky, pack_tile, shade_of, tile_tone, BuilderNoise, Splats, Tone};
 use crate::{is_claimed, painted_by};
-
-const LARGEST_HALF: f32 = 0.65;
-// Floors break by tile centers, so a level tile stays smaller than the pieces of a broken floor.
-const LARGEST_LEVEL_HALF: f32 = 0.3;
-const SMALLEST_HALF: f32 = 0.002;
-const SCAN_STEP: f32 = 0.05;
-const MAX_SCAN: usize = 26;
-const EDGE_INSET: f32 = 0.006;
-const ON_SURFACE: f32 = 0.013;
-const FACET_SAG: f32 = 0.01;
-const BISECTIONS: usize = 10;
-const STRAIGHT_PROBE: f32 = 0.01;
-const LIKE_A_SQUARE: f32 = 0.02;
 
 type Vec3 = [f32; 3];
 
@@ -364,7 +354,7 @@ impl TileBaker<'_> {
     }
 
     fn lay(&self, index: usize, patch: Patch, tone: Tone, out: &mut Splats) {
-        if (patch.hu / patch.hv - 1.0).abs() < LIKE_A_SQUARE {
+        if (patch.hu / patch.hv - 1.0).abs() < SQUARE_TOLERANCE {
             for half in patch.split(0, 0.0) {
                 self.lay(index, half, tone, out);
             }

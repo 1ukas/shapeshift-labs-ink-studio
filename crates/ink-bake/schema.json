@@ -102,5 +102,43 @@
     "hashPrimeY": 19349663,
     "hashPrimeZ": 83492791,
     "claimCell": 4
+  },
+  "tileLayout": {
+    "largestHalf": 0.65,
+    "largestLevelHalf": 0.3,
+    "smallestHalf": 0.002,
+    "scanStep": 0.05,
+    "edgeInset": 0.006,
+    "onSurface": 0.013,
+    "facetSag": 0.01,
+    "straightProbe": 0.01,
+    "squareTolerance": 0.02
+  },
+  "tileCounts": {
+    "maxScan": 26,
+    "bisections": 10
+  },
+  "shading": {
+    "aoR": 0.14,
+    "aoK": 1.5,
+    "tileFlag": 8192,
+    "jointFlag": 16384,
+    "emissiveFlag": 32,
+    "solidAlpha": 3,
+    "edgeProbe": 0.1,
+    "ledgeStep": 0.09,
+    "ledgeOut": 0.07,
+    "ledgeNear": 0.2,
+    "meadowFreq": 0.7,
+    "meadowThreshold": 0.15,
+    "pathReachBand": 0.3,
+    "pathGrainCell": 0.14,
+    "pathEdgeSplit": 0.5,
+    "pathBareSplit": 0.2,
+    "rippleSpacing": 2.4,
+    "rippleShadow": 0.3,
+    "rippleSlant": 0.4,
+    "rippleWarpFreq": 0.15,
+    "rippleWarp": 3
   }
 }

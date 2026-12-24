@@ -1,26 +1,10 @@
 use crate::grid::SpatialGrid;
 use crate::schema;
+use crate::schema::shading::*;
 use crate::sdf::{Material, Scene};
 use crate::tiles::Patch;
 
-pub const AO_R: f32 = 0.14;
-pub const AO_K: f32 = 1.5;
 const SOLID_ALPHA: f32 = schema::REC_ALPHA_SOLID;
-const EDGE_PROBE: f32 = 0.1;
-const LEDGE_STEP: f32 = 0.09;
-const LEDGE_OUT: f32 = 0.07;
-const LEDGE_NEAR: f32 = 0.2;
-const MEADOW_FREQ: f32 = 0.7;
-const MEADOW_THRESHOLD: f32 = 0.15;
-const PATH_REACH_BAND: f32 = 0.3;
-const PATH_GRAIN_CELL: f32 = 0.14;
-const PATH_EDGE_SPLIT: f32 = 0.5;
-const PATH_BARE_SPLIT: f32 = 0.2;
-const RIPPLE_SPACING: f32 = 2.4;
-const RIPPLE_SHADOW: f32 = 0.3;
-const RIPPLE_SLANT: f32 = 0.4;
-const RIPPLE_WARP_FREQ: f32 = 0.15;
-const RIPPLE_WARP: f32 = 3.0;
 
 struct Mulberry32 {
     a: u32,
