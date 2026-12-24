@@ -17,7 +17,8 @@ const wordBytes = 4;
 const splatBytes = 16 * wordBytes;
 const ellipseBytes = 8 * wordBytes, rayEllipseBytes = 20 * wordBytes;
 const keyBytes = 4 * wordBytes;
-const drawBytes = 4 * wordBytes;
+const tileDrawOffset = 4 * wordBytes;
+const drawBytes = 2 * tileDrawOffset;
 export const gaussianChunkBytes = count => count * splatBytes + 4 * wordBytes;
 const instanceTableBytes = count => (Math.max(count, 1) * instanceFloats + 4) * wordBytes;
 const cameraBytes = 24 * wordBytes;
@@ -113,7 +114,17 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         ...(translucent && { blend: { color: blend, alpha: blend } }) }, ...(contour ?
           [{ format: grid ? 'rgba16float' : 'rgba8unorm', blend: { color: blend, alpha: blend } }] : []), ...(grid ?
           [{ format: 'r8unorm', blend: { color: blend, alpha: blend } }] : [])] },
+      ...(withSurface && { depthStencil: { format: 'depth32float', depthCompare: 'greater-equal', depthWriteEnabled: false } }),
       primitive: { topology: translucent ? 'triangle-strip' : 'triangle-list' }
+    };
+  }
+  function tileSettings(module) {
+    const settings = drawSettings('Gaussian surface tiles', module, format, true, undefined, true);
+    return {
+      ...settings,
+      vertex: { module, entryPoint: 'tileVertex' },
+      fragment: { ...settings.fragment, entryPoint: 'tileFragment' },
+      depthStencil: { format: 'depth32float', depthCompare: 'greater', depthWriteEnabled: true }
     };
   }
   const drawPipeline = (...args) => device.createRenderPipelineAsync(drawSettings(...args));
@@ -168,7 +179,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   const packedProjects = new Map(), radixProjects = new Map();
   const maxRadixChunks = Math.floor(limits.maxBufferSize / alignment);
   const [projection, rayProjection, localProjection, localRayProjection, seed, crossTile, finishTile,
-    affineDraw, exactDraw, resolve, selectiveDraw, contourProject, contourDraw, surfaceProject, surfaceDraw, mergeDepth, radix, radixProjection] = await Promise.all([
+    affineDraw, exactDraw, resolve, selectiveDraw, contourProject, contourDraw, surfaceProject, surfaceDraw, tileDraw, mergeDepth, radix, radixProjection] = await Promise.all([
     projectPipeline('Gaussian project and compact', false, false, false),
     projectPipeline('Gaussian ray bounds and compact', true, false, false),
     projectPipeline('Selective affine projection', false, true, false),
@@ -183,6 +194,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     contourPipelines,
     surface && projectPipeline('Gaussian surface projection', false, false, false, false, true),
     surfacePipeline,
+    surface && device.createRenderPipelineAsync(tileSettings(surfaceModule)),
     !pointAdapter && compute('Gaussian stable depth merge', shader('Gaussian merge retained order', mergeDepthShader)),
     createRadixSorter(device),
     projectPipeline('Gaussian project radix keys', false, false, false, true)
@@ -205,13 +217,13 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   const attachmentViews = new WeakMap();
   const countWord = new Uint32Array(1);
   const instanceHeader = new Uint32Array(4);
-  let scene, work, accumulation, tileRaster, disposed = false, cloudUpload = emptyUpload;
+  let scene, work, accumulation, surfaceDepth, tileRaster, disposed = false, cloudUpload = emptyUpload;
   let previewTarget, previewPipeline, visibilityProbe;
   const chunks = new Map(), atlases = new Map();
   let clothPipeline;
   const emptyAtlas=buffer('Empty Gaussian footprint atlas',(64*8+4)*4,usage.STORAGE);
   const emptyDraw = buffer('Empty Gaussian draw arguments', drawBytes, usage.COPY_SRC, true);
-  new Uint32Array(emptyDraw.getMappedRange())[0] = 4;
+  new Uint32Array(emptyDraw.getMappedRange()).set([4, 0, 0, 0, 4]);
   emptyDraw.unmap();
   const noInstances = buffer('Empty Gaussian instance table', instanceTableBytes(0), usage.STORAGE);
   const noPages = buffer('Empty Gaussian page selection', 2 * wordBytes, usage.STORAGE);
@@ -658,6 +670,16 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     return accumulation;
   }
 
+  function surfaceDepthView(width, height) {
+    if (surfaceDepth?.texture.width !== width || surfaceDepth.texture.height !== height) {
+      if (surfaceDepth) retired.push(surfaceDepth.texture);
+      const texture = device.createTexture({ label: 'Gaussian surface depth',
+        size: [width, height], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      surfaceDepth = { texture, view: texture.createView() };
+    }
+    return surfaceDepth.view;
+  }
+
   function previewResources(width, height) {
     if (!previewPipeline) {
       const module = shader('Stochastic Gaussian preview', rasterShader(false, false, false, artCamera, false, true));
@@ -1079,6 +1101,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       if (workspace.atlas !== atlas) {
         workspace.atlas = atlas;
         workspace.surfaceBindings = group(surfaceDraw, camera, workspace.ellipses, workspace.keys, atlas);
+        workspace.tileBindings = group(tileDraw, camera, workspace.ellipses, workspace.keys);
       }
       const loadOp = (frame.clear ?? true) ? 'clear' : 'load';
       const pass = encoder.beginRenderPass({
@@ -1087,8 +1110,12 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         colorAttachments: [
           { view: output, clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' },
           { view: attachmentView(normal), clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }
-        ]
+        ],
+        depthStencilAttachment: { view: surfaceDepthView(width, height), depthLoadOp: 'clear', depthClearValue: 0, depthStoreOp: 'discard' }
       });
+      pass.setPipeline(tileDraw);
+      pass.setBindGroup(0, workspace.tileBindings);
+      pass.drawIndirect(draw, tileDrawOffset);
       pass.setPipeline(surfaceDraw);
       pass.setBindGroup(0, workspace.surfaceBindings);
       pass.drawIndirect(draw, 0);
@@ -1217,6 +1244,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     work?.destroy();
     opaquePyramid?.dispose();
     accumulation?.texture.destroy();
+    surfaceDepth?.texture.destroy();
     previewTarget?.destroy();
     for (const resource of [...retired, ...readbacks]) resource.destroy();
     uniformSource.destroy();

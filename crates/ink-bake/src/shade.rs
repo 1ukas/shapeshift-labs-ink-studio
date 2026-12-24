@@ -1,9 +1,13 @@
 use crate::grid::SpatialGrid;
 use crate::schema;
 use crate::sdf::{Material, Scene};
+use crate::tiles::Patch;
 
 pub const AO_R: f32 = 0.14;
 pub const AO_K: f32 = 1.5;
+pub const TILE_FLAG: f32 = 8192.0;
+const EMISSIVE_FLAG: f32 = 32.0;
+const SOLID_ALPHA: f32 = 3.0;
 const MEADOW_FREQ: f32 = 0.7;
 const MEADOW_THRESHOLD: f32 = 0.15;
 const PATH_REACH_BAND: f32 = 0.3;
@@ -307,6 +311,56 @@ pub fn select_ramp(scene: &Scene, mat: &Material, x: f32, y: f32, z: f32) -> (us
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct Tone {
+    rgb: f32,
+    is_emissive: bool,
+}
+
+#[derive(Default)]
+pub struct Splats {
+    pub data: Vec<f32>,
+    pub normals: Vec<f32>,
+    pub owners: Vec<u32>,
+}
+
+#[inline]
+pub fn shade_of(scene: &Scene, noise: &BuilderNoise, [x, y, z]: [f32; 3], [nx, ny, nz]: [f32; 3], ao: f32) -> f32 {
+    let sunlight = scene.sun.as_ref().map_or(0.0, |sun| {
+        sun.strength * (nx * sun.dir[0] + ny * sun.dir[1] + nz * sun.dir[2]).max(0.0)
+    });
+    let v = ao * (scene.amb + scene.sky * (0.5 + 0.5 * ny)) + sunlight;
+    v + scene.wob * (noise.n3(x * 3.1 + 7.0, y * 3.1, z * 3.1) - 0.5)
+}
+
+#[inline]
+fn ramp_rgb(scene: &Scene, (ramp_off, ramp_len): (usize, usize), shade: f32) -> f32 {
+    let idx = (shade * ramp_len as f32).floor().clamp(0.0, (ramp_len - 1) as f32) as usize;
+    let pal_idx = scene.material_floats[ramp_off + idx] as usize;
+    scene.palette.get(pal_idx).copied().unwrap_or(0) as f32
+}
+
+pub fn ramp_tone(scene: &Scene, mat: &Material, [x, y, z]: [f32; 3], shade: f32) -> Option<Tone> {
+    let ramp = select_ramp(scene, mat, x, y, z);
+    let shade = if mat.is_em() { mat.em_value } else { shade };
+    (ramp.1 > 0).then(|| Tone { rgb: ramp_rgb(scene, ramp, shade), is_emissive: mat.is_em() })
+}
+
+pub fn pack_tile(tone: Tone, patch: &Patch, owner_id: u32, out: &mut Splats) {
+    let Patch { c, u, v, n, hu, hv } = *patch;
+    let (su, sv) = (hu * hu / 3.0, hv * hv / 3.0);
+    let cov = |i: usize, j: usize| su * u[i] * u[j] + sv * v[i] * v[j];
+    let kind = TILE_FLAG + if tone.is_emissive { EMISSIVE_FLAG } else { 0.0 };
+    out.data.extend_from_slice(&[
+        c[0], c[1], c[2], SOLID_ALPHA,
+        cov(0, 0), cov(0, 1), cov(0, 2), tone.rgb,
+        cov(1, 1), cov(1, 2), cov(2, 2), kind,
+        0.0, 0.0, 0.0, 0.0,
+    ]);
+    out.normals.extend_from_slice(&n);
+    out.owners.push(owner_id);
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn shade_and_pack(
@@ -324,12 +378,10 @@ pub fn shade_and_pack(
     ny: f32,
     nz: f32,
     owner_id: u32,
-    out_data: &mut Vec<f32>,
-    out_normals: &mut Vec<f32>,
-    out_owners: &mut Vec<u32>,
+    out: &mut Splats,
 ) {
-    let (ramp_off, ramp_len) = select_ramp(scene, mat, x, y, z);
-    if ramp_len == 0 {
+    let ramp = select_ramp(scene, mat, x, y, z);
+    if ramp.1 == 0 {
         return;
     }
 
@@ -345,16 +397,9 @@ pub fn shade_and_pack(
             w *= 0.6;
         }
         let ao = (1.0 - (AO_K * occ) / 1.96).clamp(0.0, 1.0);
-        let sunlight = scene.sun.as_ref().map_or(0.0, |sun| {
-            sun.strength * (nx * sun.dir[0] + ny * sun.dir[1] + nz * sun.dir[2]).max(0.0)
-        });
-        let v = ao * (scene.amb + scene.sky * (0.5 + 0.5 * ny)) + sunlight;
-        v + scene.wob * (noise.n3(x * 3.1 + 7.0, y * 3.1, z * 3.1) - 0.5)
+        shade_of(scene, noise, [x, y, z], [nx, ny, nz], ao)
     };
-
-    let idx = (t * ramp_len as f32).floor().clamp(0.0, (ramp_len - 1) as f32) as usize;
-    let pal_idx = scene.material_floats[ramp_off + idx] as usize;
-    let packed_rgb = scene.palette.get(pal_idx).copied().unwrap_or(0) as f32;
+    let packed_rgb = ramp_rgb(scene, ramp, t);
 
     let fat = if mat.has_fat() { mat.fat } else { scene.fat };
     let radius = res * fat;
@@ -363,17 +408,17 @@ pub fn shade_and_pack(
     } else {
         res * 0.3
     };
-    let kind = if mat.is_em() { 32.0f32 } else { 0.0f32 };
+    let kind = if mat.is_em() { EMISSIVE_FLAG } else { 0.0 };
 
     if nx == 0.0 && ny == 0.0 && nz == 0.0 {
         let v = radius * radius;
-        out_data.extend_from_slice(&[
-            x, y, z, 3.0,
+        out.data.extend_from_slice(&[
+            x, y, z, SOLID_ALPHA,
             v, 0.0, 0.0, packed_rgb,
             v, 0.0, v, kind,
             0.0, 0.0, 0.0, 0.0,
         ]);
-        out_normals.extend_from_slice(&[0.0, 0.0, 0.0]);
+        out.normals.extend_from_slice(&[0.0, 0.0, 0.0]);
     } else {
         let len_sq = nx * nx + ny * ny + nz * nz;
         let (u, v, w) = if (len_sq - 1.0).abs() > 4.0 * f32::EPSILON {
@@ -385,13 +430,13 @@ pub fn shade_and_pack(
         };
         let p = radius * radius;
         let d = thickness * thickness - p;
-        out_data.extend_from_slice(&[
-            x, y, z, 3.0,
+        out.data.extend_from_slice(&[
+            x, y, z, SOLID_ALPHA,
             p + d * u * u, d * u * v, d * u * w, packed_rgb,
             p + d * v * v, d * v * w, p + d * w * w, kind,
             0.0, 0.0, 0.0, 0.0,
         ]);
-        out_normals.extend_from_slice(&[u, v, w]);
+        out.normals.extend_from_slice(&[u, v, w]);
     }
-    out_owners.push(owner_id);
+    out.owners.push(owner_id);
 }

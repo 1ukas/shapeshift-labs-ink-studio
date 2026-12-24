@@ -1,5 +1,6 @@
 use crate::arena::Arena;
 use crate::schema;
+use crate::shade::TILE_FLAG;
 
 const MORTON_BITS: f64 = 1024.0;
 const MORTON_MASK: u32 = 1023;
@@ -11,6 +12,8 @@ const NORMAL_STRIDE: usize = schema::NORMAL_STRIDE;
 const OWNER_HASH_PRIME: u32 = 2_654_435_761;
 const MIN_FOOTPRINT: f64 = 1e-12;
 const MAX_ALPHA: f64 = 0.99;
+const FACING_STEPS: f32 = 2.0;
+const LIKE_A_SQUARE: f64 = 0.04;
 
 pub struct LevelRecord {
     pub voxel_bits: u32,
@@ -32,9 +35,10 @@ pub struct PostScratch {
     g_iy: Vec<i32>,
     g_iz: Vec<i32>,
     g_owner: Vec<u32>,
+    g_facing: Vec<u32>,
     g_first: Vec<usize>,
     g_rep: Vec<usize>,
-    g_count: Vec<u32>,
+    g_weight: Vec<f64>,
     g_sum_x: Vec<f64>,
     g_sum_y: Vec<f64>,
     g_sum_z: Vec<f64>,
@@ -64,9 +68,10 @@ impl PostScratch {
             g_iy: Vec::new(),
             g_iz: Vec::new(),
             g_owner: Vec::new(),
+            g_facing: Vec::new(),
             g_first: Vec::new(),
             g_rep: Vec::new(),
-            g_count: Vec::new(),
+            g_weight: Vec::new(),
             g_sum_x: Vec::new(),
             g_sum_y: Vec::new(),
             g_sum_z: Vec::new(),
@@ -110,9 +115,10 @@ impl PostScratch {
             self.g_iy.resize(next, 0);
             self.g_iz.resize(next, 0);
             self.g_owner.resize(next, 0);
+            self.g_facing.resize(next, 0);
             self.g_first.resize(next, 0);
             self.g_rep.resize(next, 0);
-            self.g_count.resize(next, 0);
+            self.g_weight.resize(next, 0.0);
             self.g_sum_x.resize(next, 0.0);
             self.g_sum_y.resize(next, 0.0);
             self.g_sum_z.resize(next, 0.0);
@@ -237,6 +243,46 @@ fn floor_i32(v: f64) -> i32 {
     v.floor() as i32
 }
 
+#[inline]
+fn is_tile(splat: &[f32]) -> bool {
+    splat[11] >= TILE_FLAG
+}
+
+fn tile_area(splat: &[f32]) -> f64 {
+    let c = |i: usize| splat[4 + i] as f64;
+    let squared = c(0) * c(4) - c(1) * c(1) + c(0) * c(6) - c(2) * c(2) + c(4) * c(6) - c(5) * c(5);
+    squared.max(MIN_FOOTPRINT * MIN_FOOTPRINT).sqrt()
+}
+
+fn facing_of(normal: &[f32]) -> u32 {
+    normal.iter().fold(1, |code, k| code * 8 + ((k * FACING_STEPS).round() + FACING_STEPS) as u32)
+}
+
+fn flatten_tile(splat: &mut [f32], n: [f64; 3]) {
+    let c = [4, 5, 6, 8, 9, 10].map(|at| splat[at] as f64);
+    let level = (n[0] * n[0] + n[2] * n[2]).sqrt();
+    let u = if level < 1e-3 { [1.0, 0.0, 0.0] } else { [n[2] / level, 0.0, -n[0] / level] };
+    let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+    let spread = |p: [f64; 3], q: [f64; 3]| {
+        let cq = [
+            c[0] * q[0] + c[1] * q[1] + c[2] * q[2],
+            c[1] * q[0] + c[3] * q[1] + c[4] * q[2],
+            c[2] * q[0] + c[4] * q[1] + c[5] * q[2],
+        ];
+        p[0] * cq[0] + p[1] * cq[1] + p[2] * cq[2]
+    };
+    let (uu, uv, vv) = (spread(u, u), spread(u, v), spread(v, v));
+    let (sin, cos) = (0.5 * (2.0 * uv).atan2(uu - vv)).sin_cos();
+    let difference = ((uu - vv) * (uu - vv) + 4.0 * uv * uv).sqrt();
+    let short = ((uu + vv - difference) * 0.5).max(MIN_FOOTPRINT);
+    let long = ((uu + vv + difference) * 0.5).max(short * (1.0 + LIKE_A_SQUARE));
+    let along: [f64; 3] = std::array::from_fn(|i| u[i] * cos + v[i] * sin);
+    let across: [f64; 3] = std::array::from_fn(|i| v[i] * cos - u[i] * sin);
+    for (at, i, j) in [(4, 0, 0), (5, 0, 1), (6, 0, 2), (8, 1, 1), (9, 1, 2), (10, 2, 2)] {
+        splat[at] = (long * along[i] * along[j] + short * across[i] * across[j]) as f32;
+    }
+}
+
 pub fn coarsen(
     data: &[f32],
     normals: &[f32],
@@ -266,13 +312,16 @@ pub fn coarsen(
         let y = data[at + 1] as f64;
         let z = data[at + 2] as f64;
         let owner = owners[row];
+        let normal = &normals[row * NORMAL_STRIDE..][..NORMAL_STRIDE];
+        let splat = &data[at..at + SPLAT_STRIDE];
+        let (facing, weight) = if is_tile(splat) { (facing_of(normal), tile_area(splat)) } else { (0, 1.0) };
         let ix = floor_i32(x / voxel_f64);
         let iy = floor_i32(y / voxel_f64);
         let iz = floor_i32(z / voxel_f64);
         let mut h = (ix.wrapping_mul(schema::CLAIM_HASH_PRIME_X) as u32
             ^ iy.wrapping_mul(schema::CLAIM_HASH_PRIME_Y) as u32
             ^ iz.wrapping_mul(schema::CLAIM_HASH_PRIME_Z) as u32
-            ^ owner.wrapping_mul(OWNER_HASH_PRIME)) as usize
+            ^ (owner ^ (facing << 20)).wrapping_mul(OWNER_HASH_PRIME)) as usize
             & mask;
         let mut g = scratch.slots[h];
         while g != -1 {
@@ -281,6 +330,7 @@ pub fn coarsen(
                 && scratch.g_iy[gi] == iy
                 && scratch.g_iz[gi] == iz
                 && scratch.g_owner[gi] == owner
+                && scratch.g_facing[gi] == facing
             {
                 break;
             }
@@ -295,9 +345,10 @@ pub fn coarsen(
             scratch.g_iy[gi] = iy;
             scratch.g_iz[gi] = iz;
             scratch.g_owner[gi] = owner;
+            scratch.g_facing[gi] = facing;
             scratch.g_first[gi] = row;
             scratch.g_rep[gi] = row;
-            scratch.g_count[gi] = 0;
+            scratch.g_weight[gi] = 0.0;
             scratch.g_sum_x[gi] = 0.0;
             scratch.g_sum_y[gi] = 0.0;
             scratch.g_sum_z[gi] = 0.0;
@@ -321,28 +372,29 @@ pub fn coarsen(
         let dy = y - data[first_at + 1] as f64;
         let dz = z - data[first_at + 2] as f64;
         let alpha = data[at + 3] as f64;
-        if alpha > data[scratch.g_rep[gi] * SPLAT_STRIDE + 3] as f64 {
+        let representative = &data[scratch.g_rep[gi] * SPLAT_STRIDE..][..SPLAT_STRIDE];
+        let is_better = if facing != 0 { weight > tile_area(representative) } else { alpha > representative[3] as f64 };
+        if is_better {
             scratch.g_rep[gi] = row;
         }
-        scratch.g_count[gi] += 1;
-        scratch.g_sum_x[gi] += x;
-        scratch.g_sum_y[gi] += y;
-        scratch.g_sum_z[gi] += z;
+        scratch.g_weight[gi] += weight;
+        scratch.g_sum_x[gi] += weight * x;
+        scratch.g_sum_y[gi] += weight * y;
+        scratch.g_sum_z[gi] += weight * z;
         let c0 = data[at + 4] as f64;
         let c3 = data[at + 8] as f64;
         let c5 = data[at + 10] as f64;
-        scratch.g_c0[gi] += c0 + dx * dx;
-        scratch.g_c1[gi] += data[at + 5] as f64 + dx * dy;
-        scratch.g_c2[gi] += data[at + 6] as f64 + dx * dz;
-        scratch.g_c3[gi] += c3 + dy * dy;
-        scratch.g_c4[gi] += data[at + 9] as f64 + dy * dz;
-        scratch.g_c5[gi] += c5 + dz * dz;
+        scratch.g_c0[gi] += weight * (c0 + dx * dx);
+        scratch.g_c1[gi] += weight * (data[at + 5] as f64 + dx * dy);
+        scratch.g_c2[gi] += weight * (data[at + 6] as f64 + dx * dz);
+        scratch.g_c3[gi] += weight * (c3 + dy * dy);
+        scratch.g_c4[gi] += weight * (data[at + 9] as f64 + dy * dz);
+        scratch.g_c5[gi] += weight * (c5 + dz * dz);
         let footprint = (c0 + c3 + c5).max(MIN_FOOTPRINT);
         scratch.g_thick[gi] -= (-alpha.clamp(0.0, MAX_ALPHA)).ln_1p() * footprint;
-        let normal_at = row * NORMAL_STRIDE;
-        scratch.g_nx[gi] += normals[normal_at] as f64;
-        scratch.g_ny[gi] += normals[normal_at + 1] as f64;
-        scratch.g_nz[gi] += normals[normal_at + 2] as f64;
+        scratch.g_nx[gi] += weight * normal[0] as f64;
+        scratch.g_ny[gi] += weight * normal[1] as f64;
+        scratch.g_nz[gi] += weight * normal[2] as f64;
     }
 
     if group_count == n {
@@ -367,10 +419,10 @@ pub fn coarsen(
     for g in 0..group_count {
         let target = g * SPLAT_STRIDE;
         let first = scratch.g_first[g] * SPLAT_STRIDE;
-        let count = scratch.g_count[g] as f64;
-        let x = scratch.g_sum_x[g] / count;
-        let y = scratch.g_sum_y[g] / count;
-        let z = scratch.g_sum_z[g] / count;
+        let weight = scratch.g_weight[g];
+        let x = scratch.g_sum_x[g] / weight;
+        let y = scratch.g_sum_y[g] / weight;
+        let z = scratch.g_sum_z[g] / weight;
         out_data[target] = x as f32;
         out_data[target + 1] = y as f32;
         out_data[target + 2] = z as f32;
@@ -380,14 +432,14 @@ pub fn coarsen(
         let dx = x - data[first] as f64;
         let dy = y - data[first + 1] as f64;
         let dz = z - data[first + 2] as f64;
-        let v0 = (scratch.g_c0[g] / count - dx * dx).max(0.0);
-        let v3 = (scratch.g_c3[g] / count - dy * dy).max(0.0);
-        let v5 = (scratch.g_c5[g] / count - dz * dz).max(0.0);
+        let v0 = (scratch.g_c0[g] / weight - dx * dx).max(0.0);
+        let v3 = (scratch.g_c3[g] / weight - dy * dy).max(0.0);
+        let v5 = (scratch.g_c5[g] / weight - dz * dz).max(0.0);
         out_data[target + 4] = v0 as f32;
-        out_data[target + 5] = (scratch.g_c1[g] / count - dx * dy) as f32;
-        out_data[target + 6] = (scratch.g_c2[g] / count - dx * dz) as f32;
+        out_data[target + 5] = (scratch.g_c1[g] / weight - dx * dy) as f32;
+        out_data[target + 6] = (scratch.g_c2[g] / weight - dx * dz) as f32;
         out_data[target + 8] = v3 as f32;
-        out_data[target + 9] = (scratch.g_c4[g] / count - dy * dz) as f32;
+        out_data[target + 9] = (scratch.g_c4[g] / weight - dy * dz) as f32;
         out_data[target + 10] = v5 as f32;
         let footprint = (v0 + v3 + v5).max(MIN_FOOTPRINT);
         let density = data[rep_at + 3];
@@ -401,6 +453,9 @@ pub fn coarsen(
         let nz = scratch.g_nz[g];
         let len = (nx * nx + ny * ny + nz * nz).sqrt();
         let normal_len = if len == 0.0 { 1.0 } else { len };
+        if scratch.g_facing[g] != 0 {
+            flatten_tile(&mut out_data[target..target + SPLAT_STRIDE], [nx, ny, nz].map(|k| k / normal_len));
+        }
         let normal_target = g * NORMAL_STRIDE;
         out_normals[normal_target] = (nx / normal_len) as f32;
         out_normals[normal_target + 1] = (ny / normal_len) as f32;

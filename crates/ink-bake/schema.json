@@ -40,7 +40,8 @@
     "HAS_AXES": 8,
     "HAS_BUMP": 16,
     "NO_SHADOW_CAST": 32,
-    "HAS_MAX_THICKNESS": 64
+    "HAS_MAX_THICKNESS": 64,
+    "TILE": 128
   },
   "surfaceClaims": {
     "touch": 0.005,

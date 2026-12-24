@@ -327,7 +327,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     };
     const projectDrawUniforms = { u_viewport: viewportScratch, u_focal: 1, u_snap: 0, u_materialGridScale: 1, u_gpuCull: 1 };
     const quadDrawUniforms = {
-      u_viewport: viewportScratch, u_focal: 1, u_ortho: 0, u_surfaceDepthFar: 0,
+      u_viewport: viewportScratch, u_focal: 1, u_near: 0, u_ortho: 0, u_surfaceDepthFar: 0,
       u_surfaceDepthPass: 1, u_surfaceAccum: 0, u_crisp: 1, u_hard: 0, u_gly: 0,
       u_fpal: null, u_fog: fogColorScratch, u_idx: 0, u_gaussianNormalCutoff: 0,
       u_paintPass: false, u_historyOwner: false
@@ -1218,6 +1218,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
           if (options.clear !== false) gl.clearBufferfv(gl.DEPTH, 0, depthClearOne);
           gl.useProgram(tf.quad.p);
           quadDrawUniforms.u_focal = focal;
+          quadDrawUniforms.u_near = splatBaseUniforms.u_near;
           quadDrawUniforms.u_ortho = splatBaseUniforms.u_ortho;
           quadDrawUniforms.u_surfaceDepthFar = surfaceDepthUniformScratch.u_surfaceDepthFar;
           quadDrawUniforms.u_surfaceDepthPass = 1;

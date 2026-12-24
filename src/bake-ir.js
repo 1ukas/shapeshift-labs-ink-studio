@@ -415,6 +415,7 @@ const BakeIR = (() => {
         let cflags = 0;
         if (chir?.ax) cflags |= FLAG.HAS_AXES;
         if (ch.bump) cflags |= FLAG.HAS_BUMP;
+        if (ch.mat?.tile) cflags |= FLAG.TILE;
         const bc = ch.bc || [0, 0, 0];
         const br = Number.isFinite(ch.br) ? ch.br : 1e9;
         const aabb = ch.aabb;
@@ -561,6 +562,7 @@ const BakeIR = (() => {
       if (p.bump) flags |= FLAG.HAS_BUMP;
       if (p.shadowCaster === false) flags |= FLAG.NO_SHADOW_CAST;
       if (p.maxThickness !== undefined) flags |= FLAG.HAS_MAX_THICKNESS;
+      if (p.mat?.tile) flags |= FLAG.TILE;
       if (ir?.ax || p.analytic?.frame) flags |= FLAG.HAS_AXES;
       if (opcode === OP.HEIGHTFIELD) heightfieldCount++;
 

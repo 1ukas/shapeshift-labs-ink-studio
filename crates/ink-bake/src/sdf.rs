@@ -20,6 +20,7 @@ pub fn hypot3(a: f32, b: f32, c: f32) -> f32 {
 pub const INFINITE_SOLID_RADIUS: f32 = 1e8;
 
 const LATHE_DISTANCE_SCALE: f32 = 0.8;
+const BEVEL_DISTANCE_SCALE: f32 = 0.577;
 const COORDINATE_ROUNDING: f32 = 16.0 * f32::EPSILON;
 
 #[inline]
@@ -961,7 +962,7 @@ impl Scene {
             }
         }
 
-        let bound = self.lower_bound(&payload, bc, axes, bump_amp);
+        let bound = self.lower_bound(&payload, bc, axes, bump_amp, (flags & schema::FLAG_TILE) != 0);
 
         Prim {
             opcode,
@@ -988,7 +989,7 @@ impl Scene {
         }
     }
 
-    fn lower_bound(&self, payload: &PrimPayload, bc: [f32; 3], axes: Option<Axes>, bump_amp: f32) -> Option<Bound> {
+    fn lower_bound(&self, payload: &PrimPayload, bc: [f32; 3], axes: Option<Axes>, bump_amp: f32, is_beveled: bool) -> Option<Bound> {
         let placed = |local: [f32; 6], slope: f32| Bound {
             aabb: local_box_to_world_aabb(bc, axes, local),
             slope,
@@ -996,7 +997,7 @@ impl Scene {
         };
         let centered = |x: f32, y: f32, z: f32, slope: f32| placed([-x, -y, -z, x, y, z], slope);
         match *payload {
-            PrimPayload::Box { hx, hy, hz, .. } => Some(centered(hx, hy, hz, 1.0)),
+            PrimPayload::Box { hx, hy, hz, .. } => Some(centered(hx, hy, hz, if is_beveled { BEVEL_DISTANCE_SCALE } else { 1.0 })),
             PrimPayload::Ball { rx, ry, rz, .. } => Some(centered(rx, ry, rz, rx.min(ry).min(rz) / rx.max(ry).max(rz))),
             PrimPayload::Lathe { h, radii_off, radii_len } => {
                 let r = self.extra_floats[radii_off..radii_off + radii_len].iter().fold(0.0f32, |a, &b| a.max(b));
@@ -1102,7 +1103,7 @@ impl Scene {
     }
 
     #[inline]
-    fn sd2(&self, edges_off: usize, edges_len: usize, x: f32, y: f32) -> f32 {
+    pub fn sd2(&self, edges_off: usize, edges_len: usize, x: f32, y: f32) -> f32 {
         let ee = &self.extrude_edges;
         let end = edges_off + edges_len;
         #[cfg(target_arch = "wasm32")]
@@ -1306,6 +1307,10 @@ impl Scene {
                 let my = qy.max(0.0);
                 let mz = qz.max(0.0);
                 let inner = qx.max(qy).max(qz);
+                if rd > 0.0 && (p.flags & schema::FLAG_TILE) != 0 {
+                    let bevel = (qx + qy).max(qy + qz).max(qz + qx) - rd;
+                    return (inner - rd).max(bevel * core::f32::consts::FRAC_1_SQRT_2);
+                }
                 (mx * mx + my * my + mz * mz).sqrt() + inner.min(0.0) - rd
             }
             PrimPayload::Ball { rx, ry, rz, is_sphere } => {
@@ -1484,6 +1489,7 @@ impl Scene {
                     None
                 }
             }
+            PrimPayload::Box { rd, .. } if rd > 0.0 && (p.flags & schema::FLAG_TILE) != 0 => None,
             PrimPayload::Box { hx, hy, hz, rd } => {
                 let dx = x - p.bc[0];
                 let dy = y - p.bc[1];

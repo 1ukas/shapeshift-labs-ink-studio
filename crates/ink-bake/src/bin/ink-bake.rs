@@ -231,9 +231,9 @@ fn run_once(
             },
         };
         bake_window(scene, noise, &mut scratch, window);
-        data = scratch.out_data;
-        normals = scratch.out_normals;
-        owners = scratch.out_owners;
+        data = scratch.out.data;
+        normals = scratch.out.normals;
+        owners = scratch.out.owners;
     } else if let Some(bounds) = window_override.or_else(|| scene_bounds(scene)) {
         let jobs = build_tile_windows(bounds, threads);
         let worker_count = threads.min(jobs.len());
@@ -254,9 +254,9 @@ fn run_once(
                             break;
                         }
                         if bake_window(scene, noise, &mut scratch, jobs_ref[idx]) > 0 {
-                            local_data.extend_from_slice(&scratch.out_data);
-                            local_normals.extend_from_slice(&scratch.out_normals);
-                            local_owners.extend_from_slice(&scratch.out_owners);
+                            local_data.extend_from_slice(&scratch.out.data);
+                            local_normals.extend_from_slice(&scratch.out.normals);
+                            local_owners.extend_from_slice(&scratch.out.owners);
                         }
                     }
                     (local_data, local_normals, local_owners)
@@ -281,9 +281,9 @@ fn run_once(
             near: [0.0; 6],
         };
         bake_window(scene, noise, &mut scratch, window);
-        data = scratch.out_data;
-        normals = scratch.out_normals;
-        owners = scratch.out_owners;
+        data = scratch.out.data;
+        normals = scratch.out.normals;
+        owners = scratch.out.owners;
     }
 
     let count = owners.len();

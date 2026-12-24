@@ -470,28 +470,28 @@ impl SpatialGrid {
         let mut near_neg = false;
         if !self.neg_indices.is_empty() {
             if in_grid {
-                    for &ni in self.neg_cells.at(cell_idx) {
-                        let ni = ni as usize;
-                        let p = unsafe { scene.prims.get_unchecked(ni) };
-                        let dx = x - p.bc[0];
-                        let dy = y - p.bc[1];
-                        let dz = z - p.bc[2];
-                        let m = p.br + NEG_MARG;
-                        if dx * dx + dy * dy + dz * dz > m * m {
-                            continue;
-                        }
-                        if p.exceeds(x, y, z, GRAD_ISOLATION_MARGIN - d) {
-                            continue;
-                        }
-                        let nd = -scene.eval_prim(p, noise, x, y, z);
-                        if nd > d {
-                            d = nd;
-                            own_neg = ni;
-                            near_neg = true;
-                        } else if d - nd <= GRAD_ISOLATION_MARGIN {
-                            near_neg = true;
-                        }
+                for &ni in self.neg_cells.at(cell_idx) {
+                    let ni = ni as usize;
+                    let p = unsafe { scene.prims.get_unchecked(ni) };
+                    let dx = x - p.bc[0];
+                    let dy = y - p.bc[1];
+                    let dz = z - p.bc[2];
+                    let m = p.br + NEG_MARG;
+                    if dx * dx + dy * dy + dz * dz > m * m {
+                        continue;
                     }
+                    if p.exceeds(x, y, z, GRAD_ISOLATION_MARGIN - d) {
+                        continue;
+                    }
+                    let nd = -scene.eval_prim(p, noise, x, y, z);
+                    if nd > d {
+                        d = nd;
+                        own_neg = ni;
+                        near_neg = true;
+                    } else if d - nd <= GRAD_ISOLATION_MARGIN {
+                        near_neg = true;
+                    }
+                }
                 for &ni in &self.neg_always {
                     let p = unsafe { scene.prims.get_unchecked(ni) };
                     if p.exceeds(x, y, z, GRAD_ISOLATION_MARGIN - d) {

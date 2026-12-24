@@ -6,16 +6,18 @@ pub mod post;
 pub mod schema;
 pub mod sdf;
 pub mod shade;
+pub mod tiles;
 
 use std::cell::RefCell;
 
 use arena::Arena;
 use claims::ClaimsState;
 use first_hit::{compute_first_hit, FirstHitPlane, FirstHitScratch};
-use grid::SpatialGrid;
+use grid::{FieldHit, SpatialGrid};
 use post::PostScratch;
-use sdf::{Prim, Scene, INFINITE_SOLID_RADIUS};
-use shade::{shade_and_pack, BuilderNoise};
+use sdf::{Material, Prim, Scene, INFINITE_SOLID_RADIUS};
+use shade::{shade_and_pack, BuilderNoise, Splats};
+use tiles::{is_tiled, TileBaker};
 
 #[derive(Clone, Copy)]
 pub struct BakeWindow {
@@ -30,9 +32,7 @@ pub struct BakeScratch {
     pos_buf: Vec<usize>,
     neg_buf: Vec<usize>,
     active_map: Vec<usize>,
-    pub out_data: Vec<f32>,
-    pub out_normals: Vec<f32>,
-    pub out_owners: Vec<u32>,
+    pub out: Splats,
 }
 
 impl BakeScratch {
@@ -43,9 +43,7 @@ impl BakeScratch {
             pos_buf: Vec::new(),
             neg_buf: Vec::new(),
             active_map: Vec::new(),
-            out_data: Vec::new(),
-            out_normals: Vec::new(),
-            out_owners: Vec::new(),
+            out: Splats { data: Vec::new(), normals: Vec::new(), owners: Vec::new() },
         }
     }
 }
@@ -196,17 +194,17 @@ pub extern "C" fn load_scene(ptr: *const u8, len: usize) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn bake_out_data_ptr() -> *const f32 {
-    with_state(|state| state.bake.out_data.as_ptr())
+    with_state(|state| state.bake.out.data.as_ptr())
 }
 
 #[no_mangle]
 pub extern "C" fn bake_out_normals_ptr() -> *const f32 {
-    with_state(|state| state.bake.out_normals.as_ptr())
+    with_state(|state| state.bake.out.normals.as_ptr())
 }
 
 #[no_mangle]
 pub extern "C" fn bake_out_owners_ptr() -> *const u32 {
-    with_state(|state| state.bake.out_owners.as_ptr())
+    with_state(|state| state.bake.out.owners.as_ptr())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,15 +289,56 @@ pub extern "C" fn first_hit_depths_ptr() -> *const f32 {
     })
 }
 
+#[inline]
+pub(crate) fn painted_by<'a>(scene: &'a Scene, noise: &BuilderNoise, hit: &FieldHit, [x, y, z]: [f32; 3]) -> Option<(&'a Prim, &'a Material)> {
+    if hit.own == usize::MAX {
+        return None;
+    }
+    let is_painted = |index: usize| scene.material(scene.prims[index].mat_id).is_some_and(|m| m.ramp_len > 0);
+    let source = &scene.prims[if hit.own_neg != usize::MAX && is_painted(hit.own_neg) { hit.own_neg } else { hit.own }];
+    let mat_id = if source.opcode == schema::OP_CUT {
+        scene.cut_material_at(source, noise, x, y, z)
+    } else {
+        source.mat_id
+    };
+    let mat = scene.material(mat_id)?;
+    (mat.ramp_len > 0 && !mat.is_skip()).then_some((source, mat))
+}
+
+#[inline]
+pub(crate) fn is_claimed(
+    scene: &Scene,
+    noise: &BuilderNoise,
+    grids: &[SpatialGrid],
+    candidates: &[u32],
+    current: usize,
+    [x, y, z]: [f32; 3],
+    n: [f32; 3],
+) -> bool {
+    let probe = schema::CLAIM_PROBE;
+    let half_probe = schema::CLAIM_HALF_PROBE;
+    let (px, py, pz) = (x + n[0] * probe, y + n[1] * probe, z + n[2] * probe);
+    candidates.iter().any(|&candidate| {
+        let index = candidate as usize;
+        let grid = &grids[index];
+        let is_buried = || grid.field_dist(scene, noise, px, py, pz) < -half_probe;
+        if index == current {
+            return is_buried();
+        }
+        let other = grid.field_dist(scene, noise, x, y, z);
+        other < -schema::CLAIM_TOUCH || (other < half_probe && is_buried())
+    })
+}
+
 pub fn bake_window(
     scene: &Scene,
     noise: &BuilderNoise,
     state: &mut BakeScratch,
     window: BakeWindow,
 ) -> usize {
-    state.out_data.clear();
-    state.out_normals.clear();
-    state.out_owners.clear();
+    state.out.data.clear();
+    state.out.normals.clear();
+    state.out.owners.clear();
 
     let layer_count = scene.layers.len();
     if layer_count == 0 {
@@ -368,9 +407,6 @@ pub fn bake_window(
     }
     state.claims.layers.build_grid();
 
-    let probe = schema::CLAIM_PROBE;
-    let half_probe = schema::CLAIM_HALF_PROBE;
-    let touch = schema::CLAIM_TOUCH;
     let surface_eps = schema::CLAIM_SURFACE_EPS;
     let check_x = |x: f32, z: f32| -> bool {
         if window_mode == 1 {
@@ -406,6 +442,18 @@ pub fn bake_window(
                 {
                     continue;
                 }
+            }
+            if is_tiled(scene, p) {
+                let mut baker = TileBaker {
+                    scene,
+                    noise,
+                    grids: &state.layer_grids[..active_count],
+                    layers: &mut state.claims.layers,
+                    current,
+                    keep: window_keep,
+                };
+                baker.bake(pi, &mut state.out);
+                continue;
             }
             let res = p.res;
             let bump = p.bump_amp;
@@ -477,9 +525,7 @@ pub fn bake_window(
                         has_mt,
                         x, y, z, nx, ny, nz,
                         p.owner_id,
-                        &mut state.out_data,
-                        &mut state.out_normals,
-                        &mut state.out_owners,
+                        &mut state.out,
                     );
                     state.claims.dabs.add(x, y, z, nx, ny, nz, res);
                     return;
@@ -524,31 +570,9 @@ pub fn bake_window(
                 let nx = n[0];
                 let ny = n[1];
                 let nz = n[2];
-                if hit.own == usize::MAX {
-                    return;
-                }
-                let source_idx = if hit.own_neg != usize::MAX {
-                    let neg_p = &scene.prims[hit.own_neg];
-                    if scene.material(neg_p.mat_id).is_some_and(|m| m.ramp_len > 0) {
-                        hit.own_neg
-                    } else {
-                        hit.own
-                    }
-                } else {
-                    hit.own
-                };
-                let source = &scene.prims[source_idx];
-                let eff_mat_id = if source.opcode == schema::OP_CUT {
-                    scene.cut_material_at(source, noise, x, y, z)
-                } else {
-                    source.mat_id
-                };
-                let Some(eff_mat) = scene.material(eff_mat_id) else {
+                let Some((source, eff_mat)) = painted_by(scene, noise, &hit, [x, y, z]) else {
                     return;
                 };
-                if eff_mat.ramp_len == 0 || eff_mat.is_skip() {
-                    return;
-                }
 
                 let cand_count = state.claims.check_point(x, y, z, nx, ny, nz);
                 if cand_count < 0 {
@@ -556,25 +580,8 @@ pub fn bake_window(
                 }
                 if cand_count > 0 {
                     let cands = state.claims.layers.candidates_slice(cand_count as usize);
-                    let px = x + nx * probe;
-                    let py = y + ny * probe;
-                    let pz = z + nz * probe;
-                    for &cand_u32 in cands {
-                        let ci = cand_u32 as usize;
-                        let cg = &state.layer_grids[ci];
-                        if ci == current {
-                            if cg.field_dist(scene, noise, px, py, pz) < -half_probe {
-                                return;
-                            }
-                            continue;
-                        }
-                        let other = cg.field_dist(scene, noise, x, y, z);
-                        if other < -touch {
-                            return;
-                        }
-                        if other < half_probe && cg.field_dist(scene, noise, px, py, pz) < -half_probe {
-                            return;
-                        }
+                    if is_claimed(scene, noise, &state.layer_grids, cands, current, [x, y, z], n) {
+                        return;
                     }
                 }
 
@@ -589,16 +596,14 @@ pub fn bake_window(
                     has_mt,
                     x, y, z, nx, ny, nz,
                     source.owner_id,
-                    &mut state.out_data,
-                    &mut state.out_normals,
-                    &mut state.out_owners,
+                    &mut state.out,
                 );
                 state.claims.dabs.add(x, y, z, nx, ny, nz, res);
             });
         }
     }
 
-    state.out_owners.len()
+    state.out.owners.len()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,9 +623,9 @@ pub extern "C" fn bake_tile(
 ) -> u32 {
     with_state(|state| {
         let (Some(scene), Some(noise)) = (state.scene.as_ref(), state.noise.as_ref()) else {
-            state.bake.out_data.clear();
-            state.bake.out_normals.clear();
-            state.bake.out_owners.clear();
+            state.bake.out.data.clear();
+            state.bake.out.normals.clear();
+            state.bake.out.owners.clear();
             return 0;
         };
         let window = BakeWindow {
@@ -711,7 +716,7 @@ pub extern "C" fn partition_baked_tiles(
     coarse_levels: u32,
 ) -> u32 {
     with_state(|state| {
-        let n = state.bake.out_owners.len();
+        let n = state.bake.out.owners.len();
         state.part.tile_meta.clear();
         state.part.owner_ids.clear();
         state.arena.reset_out();
@@ -734,9 +739,9 @@ pub extern "C" fn partition_baked_tiles(
         let cols_i = cols as i32;
         let rows_i = rows as i32;
         let layers_i = layers as i32;
-        let src_data = &state.bake.out_data;
-        let src_normals = &state.bake.out_normals;
-        let src_owners = &state.bake.out_owners;
+        let src_data = &state.bake.out.data;
+        let src_normals = &state.bake.out.normals;
+        let src_owners = &state.bake.out.owners;
         let stride = schema::SPLAT_STRIDE;
         let n_stride = schema::NORMAL_STRIDE;
 

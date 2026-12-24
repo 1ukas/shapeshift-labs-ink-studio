@@ -39,6 +39,7 @@ pub const FLAG_HAS_AXES: u32 = 8;
 pub const FLAG_HAS_BUMP: u32 = 16;
 pub const FLAG_NO_SHADOW_CAST: u32 = 32;
 pub const FLAG_HAS_MAX_THICKNESS: u32 = 64;
+pub const FLAG_TILE: u32 = 128;
 
 pub const CLAIM_TOUCH: f32 = 0.005;
 pub const CLAIM_PROBE: f32 = 0.04;

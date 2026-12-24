@@ -13,6 +13,8 @@ const SplatCodec = (() => {
   const QUANTIZED = 2;
 
   const AXIAL = 3;
+  const TILE_FLAG = 8192;
+  const KIND_MASK = 15;
   const COV_FIELDS = [4, 5, 6, 8, 9, 10];
   const AXIS_LEVELS = 2047;
   const LOG_STEPS = 512;
@@ -27,6 +29,16 @@ const SplatCodec = (() => {
     // Exact columns use at most four bytes per row plus one tag per block.
     // The encoder only uses other column representations when they fit.
     return HEADER_BYTES + STRIDE * (count * 4 + Math.ceil(count / BLOCK_ROWS));
+  }
+
+  function isTile(data, index) {
+    const code = data[index + 11];
+    return (code & TILE_FLAG) !== 0 && (code & KIND_MASK) === 0;
+  }
+
+  function hasTile(data, first, rows) {
+    for (let i = 0, index = first * STRIDE; i < rows; i++, index += STRIDE) if (isTile(data, index)) return true;
+    return false;
   }
 
   function variance(log) {
@@ -141,7 +153,7 @@ const SplatCodec = (() => {
     mask.fill(0, 0, maskBytes);
     let compact = 0;
     for (let i = 0, index = first * STRIDE; i < rows; i++, index += STRIDE) {
-      if (!axialWords(data, index, tolerance, direction, result)) continue;
+      if (isTile(data, index) || !axialWords(data, index, tolerance, direction, result)) continue;
       mask[i >>> 3] |= 1 << (i & 7);
       axes[compact] = result[0];
       plane[compact] = result[1];
@@ -267,6 +279,7 @@ const SplatCodec = (() => {
       const rows = Math.min(BLOCK_ROWS, count - first);
       let at = 0,
         packedCovariance = false;
+      const positionError = hasTile(data, first, rows) ? 0 : maxPositionError;
       for (let field = 0; field < STRIDE; field++) {
         if (field === 4) {
           const written = encodeCovariance(data, words, first, rows, maxCovarianceError, scratch, at, covariance);
@@ -297,12 +310,12 @@ const SplatCodec = (() => {
         }
 
         const step = (max - min) / POSITION_LEVELS;
-        let useQuantized = position && rows > 4 && maxPositionError > 0 && step > 0 && step * 0.5 <= maxPositionError;
+        let useQuantized = position && rows > 4 && positionError > 0 && step > 0 && step * 0.5 <= positionError;
         if (useQuantized) {
           for (let i = 0, index = start; i < rows; i++, index += STRIDE) {
             const value = data[index];
             const q = Math.round((value - min) / step);
-            if (Object.is(value, -0) || Math.abs(Math.fround(min + q * step) - value) > maxPositionError) {
+            if (Object.is(value, -0) || Math.abs(Math.fround(min + q * step) - value) > positionError) {
               useQuantized = false;
               break;
             }

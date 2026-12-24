@@ -12,6 +12,8 @@ import { waterGLSL } from './water-optics.mjs';
 import { environmentMediaGLSL,environmentMediaSource } from './environment-shaders.mjs';
 import { coverageSource, policyUniforms, maskUniforms, maskVaryings, maskFragment, maskVertex, ownerMaskWrite } from './contribution-shaders.mjs';
 
+import { SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, tileFrameGLSL } from '../splat-tiles.mjs';
+
 export const scenePaletteSize = 64;
 export const MAX_LAMPS = 64;
 export const LIGHT_GRID = [16, 8, 16];
@@ -48,6 +50,7 @@ export function splatShaderSources(ascii, sampleCoverage, {
   if (footprints && typeof footprintGLSL !== 'string') throw new Error('Footprint shaders need SplatFootprints.glsl');
   const coverageStride = coverageRules?.coverageStride ?? 4;
   const continuousMode = coverageRules?.continuousCoverage ?? 1, softMode = coverageRules?.softCoverage ?? 2;
+  const tileMode = 3;
   const nonSurface = coverageRules?.nonSurface ?? 2559;
   const variance = coverageRules?.continuousVariance ?? .25;
   const continuousLow = coverageRules?.continuousLow ?? .16, continuousHigh = coverageRules?.continuousHigh ?? .30;
@@ -72,9 +75,18 @@ vec2 surfaceExtent(vec2 extent, float density, bool continuous) {
     : (continuous ? density / ${continuousLow.toFixed(4)} : max(${(1 / surfaceDepthGapFill).toFixed(4)}, density / ${surfaceDepthSolid}));
   return min(extent, extent * sqrt(2.0 * log(kept)) / 3.0 + 1.0 / 64.0);
 }`;
+  const placeTileGlsl = `
+void placeTile(vec2 corner, vec3 centre, vec3 u, vec3 v, vec2 halves) {
+  float margin = ${TILE_MARGIN_PIXELS.toFixed(1)} * max(-centre.z, u_near) / u_focal;
+  v_conic = vec3(halves, 0.0);
+  v_d = corner * (halves + margin);
+  vec3 at = centre + u * v_d.x + v * v_d.y;
+  gl_Position = vec4(at.xy * u_focal * 2.0 / u_viewport, -at.z - 2.0 * u_near, -at.z);
+}`;
   const SPLAT_QUAD_VS = surfaceQuad ? `#version 300 es
 precision highp float; precision highp int;
 uniform vec2 u_viewport;
+${surfaceBuffer ? 'uniform float u_focal, u_near;' : ''}
 layout(location=0) in vec2 a_corner;
 layout(location=1) in vec4 a_sfBounds;
 layout(location=2) in vec4 a_sfConic;
@@ -92,6 +104,7 @@ flat out vec4 v_fm; flat out vec4 v_ft; flat out float v_fk; flat out float v_li
 flat out int v_paint;
 ${stableDetail ? 'flat out float v_detailGeometry, v_detailTexture;' : ''}
 ${surfaceReachGlsl}
+${surfaceBuffer ? placeTileGlsl : ''}
 void main() {
   if (a_sfBounds.z <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   v_conic = a_sfConic.xyz;
@@ -122,6 +135,11 @@ void main() {
   v_paint = 0;
   ${stableDetail ? 'v_detailGeometry = 1.0; v_detailTexture = 1.0;' : ''}
   gl_Position = vec4(a_sfBounds.xy + a_corner * (extent * 2.0 / u_viewport), 0.0, 1.0);
+  ${surfaceBuffer ? `if (v_coverage == ${tileMode}) {
+    float halfLength = length(a_sfConic.xyz);
+    vec3 u = a_sfConic.xyz / halfLength;
+    placeTile(a_corner, vec3(a_sfBounds.xy, a_sfBounds.w), u, cross(a_sfPlane.xyz, u), vec2(halfLength, a_sfBounds.z));
+  }` : ''}
 }` : '';
   const SPLAT_VS = `#version 300 es
 precision highp float; precision highp int;
@@ -254,6 +272,7 @@ void projectGrid(vec2 ndc, vec3 screenCov, bool continuous, bool snap, vec2 view
   conic = vec4(vec3(C, -B, A) / det, 1.0);
 }
 ` : ''}
+${surfaceBuffer ? tileFrameGLSL + (surfaceProject ? '' : placeTileGlsl) : ''}
 ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMeta;\n' : ''}void main(){
   ${surfaceProject ? 'sfBounds = sfConic = sfColor = sfPlane = sfAxial = sfMeta = vec4(0.0);' : ''}
   ${sharedContours ? `
@@ -314,6 +333,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   vec4 t1 = texelFetch(u_data, ivec2(col + 1, row), 0);
   vec4 t2 = texelFetch(u_data, ivec2(col + 2, row), 0);
   int kraw = int(t2.w), flags = kraw / 16, kind = kraw - flags * 16;
+  ${surfaceBuffer ? `bool isTile = kind == 0 && (kraw & ${SPLAT_TILE}) != 0 && u_ortho < 0.5;` : ''}
   float authoredOpacity = 1.0 - 4.0 * fract(t2.w);
   if (authoredOpacity <= 0.0 || (u_gpuCull > 0.5 && authoredOpacity < 1.0)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -323,7 +343,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     if (kind == 1 || kind == 2 || kind == 3 || kind == 7 || kind == 15) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
     float trace = t1.x + t2.x + t2.z;
     float baseRadius = trace > 0.0 ? sqrt(trace) : 0.0;
-    if (kind == 0) {
+    if (kind == 0${surfaceBuffer ? ' && !isTile' : ''}) {
       vec3 viewPos = (u_view * vec4(pos, 1.0)).xyz;
       if (viewPos.z > -u_near) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
       if (u_ortho < 0.5) {
@@ -516,6 +536,30 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   cov *= sc * sc;
 
   vec4 cam = u_view * vec4(pos, 1.0);
+  ${surfaceBuffer ? `if (isTile) {
+    vec3 toEye = u_camPos - pos;
+    vec3 outward = ${instances ? 'instId != 0 || ' : ''}splatIndex >= u_surfaceNormalCount ? toEye
+      : FM * (hasCachedSurfaceNormal ? cachedSurfaceNormal.xyz : texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0).xyz);
+    TileFrame tile = tileFrame(cov, outward);
+    float facing = dot(tile.n, toEye);
+    if (u_cullBackfaces > 0.5 && facing <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+    v_surfaceWorldNormal = facing < 0.0 ? -tile.n : tile.n;
+    v_swatch = swatch;
+    v_selfLit = (flags & 2) != 0${pointWarp ? ' || isSelfLitInk(warpInk)' : ''} ? 1 : 0;
+    v_coverage = ${tileMode};
+    v_color = vec4(min(color, 1.0), alpha);
+    vec3 normal = mat3(u_view) * tile.n, u = mat3(u_view) * tile.u;
+    v_surfacePlane = vec4(normal, dot(normal, cam.xyz));
+    v_surfaceAxial = vec2(-cam.z, 1e9);
+    ${surfaceProject ? `sfBounds = vec4(cam.xy, tile.halves.y, cam.z);
+    sfConic = vec4(u * tile.halves.x, v_pageFade);
+    sfColor = v_color;
+    sfPlane = v_surfacePlane;
+    sfAxial = vec4(v_surfaceAxial, 0.0, 0.0);
+    sfMeta = vec4(v_surfaceWorldNormal, float(v_swatch + v_selfLit * 256 + v_coverage * 1024));
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);` : 'placeTile(a_corner, cam.xyz, u, cross(normal, u), tile.halves);'}
+    return;
+  }` : ''}
   if (cam.z > -u_near) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
 ${water && !portal ? '  v_waterAxial = -cam.z;' : ''}
 ${environment ? '  v_envAxial = -cam.z;' : ''}
@@ -1173,11 +1217,15 @@ float doorThreshold(vec2 pixel, vec2 viewport) {
   return (SCREEN_DOOR[x + (y << 2)] + 0.5) / 16.0;
 }
 void main() {
+  bool isTile = v_coverage == ${tileMode};
+  vec2 pixelStep = vec2(length(vec2(dFdx(v_d.x), dFdy(v_d.x))), length(vec2(dFdx(v_d.y), dFdy(v_d.y))));
+  vec2 beyondTile = isTile ? abs(v_d) - v_conic.xy - ${TILE_OVERLAP} : vec2(0.0);
+  if (isTile && any(greaterThan(beyondTile, u_surfaceDepthPass == 2 ? pixelStep * ${TILE_GAP_PIXELS} : vec2(0.0)))) discard;
   if (v_pageFade != 0.0) {
     float b = doorThreshold(gl_FragCoord.xy, u_viewport);
     if (v_pageFade > 0.0 ? b >= v_pageFade : b < -v_pageFade) discard;
   }
-  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + v_conic.z * v_d.y * v_d.y) - v_conic.y * v_d.x * v_d.y;
+  float power = isTile ? 0.0 : -0.5 * (v_conic.x * v_d.x * v_d.x + v_conic.z * v_d.y * v_d.y) - v_conic.y * v_d.x * v_d.y;
   if (power > 0.0 || power < -4.5) discard;
   float g = v_color.a * exp(power);
   bool continuous = v_coverage == ${continuousMode};
@@ -1196,7 +1244,8 @@ void main() {
   } else if (u_surfaceDepthPass == 2) {
     if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.05 : g < min(v_color.a * ${surfaceDepthGapFill}, ${surfaceDepthSolid}))) discard;
     float pixelDepth = (u_ortho > 0.5 ? 1.0 : axial) / u_focal;
-    gl_FragDepth = clamp((axial + pixelDepth * 0.5) / u_surfaceDepthFar, 0.0, 1.0);
+    float pixelsBehind = isTile && any(greaterThan(beyondTile, vec2(0.0))) ? ${TILE_GAP_DEPTH_PIXELS.toFixed(1)} : 0.5;
+    gl_FragDepth = clamp((axial + pixelDepth * pixelsBehind) / u_surfaceDepthFar, 0.0, 1.0);
   } else if (u_surfaceDepthPass == 3) {
     if (v_coverage == ${softMode} || v_color.a < 1.0) {
       if (g < 0.004 || doorThreshold(gl_FragCoord.xy, u_viewport) >= min(0.99, g)) discard;
