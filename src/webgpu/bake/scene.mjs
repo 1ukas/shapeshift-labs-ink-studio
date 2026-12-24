@@ -1,11 +1,14 @@
 import { SCHEMA } from './schema.mjs';
-import { buildSearchGrid } from './search-grid.mjs';
+import { buildSearchGrid, orderedLayers } from './search-grid.mjs';
 import { noiseTables } from './noise-tables.mjs';
+import { sampleRows } from './sample-rows.mjs';
 
 const { opcodes: OP, primFlags: FLAG } = SCHEMA;
 const OP_NAMES = Object.fromEntries(Object.entries(OP).map(([name, op]) => [op, name]));
 const SMALLEST_LENGTH = 2 * SCHEMA.tileLayout.smallestHalf;
 const FACET_SAG = SCHEMA.tileLayout.facetSag;
+
+export const PARAM_BYTES = 256;
 
 const MATERIAL_SKIP = 2;
 const PRIM_WORDS = 40;
@@ -21,7 +24,7 @@ const HEIGHTFIELD_SLOPE = 0.7;
 const LOOSE_SLOPE = 0.5;
 const ENDLESS = 1e9;
 const NEAR_REACH = 0.1;
-const SKY_REACH = 0.43;
+const LEAST_SKY_REACH = 0.43;
 const NEAR_CELL = 0.5;
 const SKY_CELL = 1;
 
@@ -63,7 +66,7 @@ function readPrims(ir) {
     prims.push({
       op: meta[m], flags: meta[m + 1], layer: meta[m + 2], owner: meta[m + 3], mat: meta[m + 4],
       extra: meta[m + 5], extraCount: meta[m + 6], group: meta[m + 7],
-      center: floats.subarray(f, f + 3), radius: floats[f + 3], res: floats[f + 4], k: floats[f + 5],
+      center: floats.subarray(f, f + 3), radius: floats[f + 3], res: floats[f + 4], k: floats[f + 5], maxThickness: floats[f + 6],
       bump: floats.subarray(f + 7, f + 10), box: floats.subarray(f + 10, f + 16), reach: floats[f + 16]
     });
   }
@@ -207,7 +210,7 @@ function describe(prim, extras, derived) {
   }
 }
 
-function boxInWorld({ center, axes, local }) {
+export function boxInWorld({ center, axes, local }) {
   const box = [];
   for (let i = 0; i < 3; i++) {
     let low = center[i];
@@ -279,14 +282,22 @@ function addFaces(root, shapeIndex, flip, { prims, extras }, sources) {
   }
 }
 
+const isShown = ({ mat }, ir) => mat > 0 && (ir.materials[(mat - 1) * SCHEMA.materialStride + 2] & MATERIAL_SKIP) === 0;
+
 function faceSources(ir, prims) {
   const sources = [];
   for (let index = 0; index < ir.primCount; index++) {
     const prim = prims[index];
-    if (!prim.mat || ir.materials[(prim.mat - 1) * SCHEMA.materialStride + 2] & MATERIAL_SKIP || !isTiled(prim, prims)) continue;
+    if (!isShown(prim, ir) || !isTiled(prim, prims)) continue;
     addFaces(index, index, prim.flags & FLAG.NEG ? FLIPPED : 0, { prims, extras: ir.extras }, sources);
   }
   return Uint32Array.from(sources);
+}
+
+// Which of two samples stays depends on the order in which Rust visits the shapes.
+function sampledPrims(ir, prims) {
+  return orderedLayers(ir.layers, prims).flatMap(({ positives, negatives }) => [...positives, ...negatives])
+    .filter(index => isShown(prims[index], ir) && !isTiled(prims[index], prims));
 }
 
 function packPrims(prims) {
@@ -310,6 +321,9 @@ function packPrims(prims) {
     floats[at + 31] = prim.bump[1];
     floats.set(prim.shape, at + 32);
     floats[at + 36] = prim.bump[2];
+    floats[at + 37] = prim.flags & FLAG.HAS_MAX_THICKNESS ? prim.maxThickness : ENDLESS;
+    floats[at + 38] = prim.reach;
+    floats[at + 39] = prim.radius;
   });
   return words;
 }
@@ -326,18 +340,27 @@ function joinWords(parts) {
   return { words, offsets };
 }
 
-export function prepareScene(packed) {
+// A shape with broken numbers has no box and leaves no splats in Rust either.
+const hasPlace = ({ world }) => world[0] <= world[3];
+
+// The farthest from the surface that a sample still starts its way to it.
+const farthestStart = shapes => shapes.reduce((most, { res, bump, reach }) => Math.max(most, res * 0.7 + bump[0] + reach), LEAST_SKY_REACH);
+
+export function readShapes(packed) {
   const ir = openIr(packed);
   const prims = readPrims(ir);
   const derived = [];
   for (const prim of prims) describe(prim, ir.extras, derived);
   for (const prim of prims.slice(ir.primCount)) bound(prim, prims);
   for (const prim of prims.slice(0, ir.primCount)) bound(prim, prims);
-  const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
-  const sky = buildSearchGrid(ir.layers, prims, SKY_REACH, SKY_CELL);
+  return { ir, prims, derived: Float32Array.from(derived) };
+}
+
+// Everything a shader needs to measure the distance to a shape. `tables` go into the world buffer behind it.
+export function packShapes({ ir, prims, derived }, tables = {}) {
   const { words, offsets } = joinWords({
     floats: ir.extras,
-    derived: Float32Array.from(derived),
+    derived,
     materials: ir.materials,
     materialFloats: ir.materialFloats,
     palette: ir.palette,
@@ -345,23 +368,46 @@ export function prepareScene(packed) {
     maskPolys: ir.maskPolys,
     maskVerts: ir.maskVerts,
     ...noiseTables(ir.settings[10]),
-    nearBricks: near.bricks,
-    nearCells: near.cells,
-    nearItems: near.items,
-    skyBricks: sky.bricks,
-    skyCells: sky.cells,
-    skyItems: sky.items
+    ...tables
   });
   return {
     prims: packPrims(prims),
-    sources: faceSources(ir, prims),
-    sourceWords: SOURCE_WORDS,
     world: words,
     offsets,
-    grids: { near, sky },
     pathCount: ir.settings[1],
     paletteCount: ir.settings[0],
-    maskCount: ir.maskPolys.length / SCHEMA.maskPolyStride,
+    maskCount: ir.maskPolys.length / SCHEMA.maskPolyStride
+  };
+}
+
+export function writeTablePlaces(words, { offsets, pathCount, paletteCount, maskCount }) {
+  words.set([
+    offsets.materials, offsets.materialFloats, offsets.palette, offsets.paths,
+    offsets.maskPolys, offsets.maskVerts, offsets.noiseOrder, offsets.noiseValues,
+    pathCount, paletteCount, maskCount
+  ], 40);
+}
+
+export function prepareScene(packed) {
+  const shapes = readShapes(packed);
+  const { ir, prims } = shapes;
+  const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
+  const sampled = sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape]));
+  const sky = buildSearchGrid(ir.layers, prims, farthestStart(sampled.map(shape => prims[shape])), SKY_CELL);
+  return {
+    ...packShapes(shapes, {
+      nearBricks: near.bricks,
+      nearCells: near.cells,
+      nearItems: near.items,
+      skyBricks: sky.bricks,
+      skyCells: sky.cells,
+      skyItems: sky.items
+    }),
+    sources: faceSources(ir, prims),
+    sourceWords: SOURCE_WORDS,
+    samples: sampleRows(sampled, prims, ir.extras),
+    boxes: prims.map(prim => prim.world),
+    grids: { near, sky },
     light: ir.light,
     hasSun: ir.settings[11] === 1
   };

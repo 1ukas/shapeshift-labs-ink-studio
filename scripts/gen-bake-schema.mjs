@@ -113,11 +113,12 @@ function renderWgsl(schema) {
     ...named('PAT_', 'patterns', 'u32'),
     ...named('FLAG_', 'primFlags', 'u32'),
     ...named('CLAIM_', 'surfaceClaims', 'f32').filter(line => !line.includes('HASH_PRIME')),
+    `const REC_ALPHA_SOLID: f32 = ${formatRsFloat(schema.splatRecord.alphaSolid)};`,
     ...CONSTANT_GROUPS.flatMap(([group, type]) => named('', group, type === 'f32' ? 'f32' : 'u32'))
   ];
-  const { magic, version, opcodes, patterns, primFlags, tileLayout, tileCounts } = schema;
+  const { magic, version, splatBytes, lodVoxels, opcodes, patterns, primFlags, tileLayout, tileCounts } = schema;
   return [
-    `export const SCHEMA = ${JSON.stringify({ magic, version, ...strides, opcodes, patterns, primFlags, tileLayout, tileCounts }, null, 2)};`,
+    `export const SCHEMA = ${JSON.stringify({ magic, version, splatBytes, lodVoxels, ...strides, opcodes, patterns, primFlags, tileLayout, tileCounts }, null, 2)};`,
     '',
     'export const schemaWgsl = /* wgsl */ `',
     ...lines,
@@ -610,6 +611,56 @@ fn recShell(w7: u32) -> u32 {
 
 fn recJoint(w7: u32) -> u32 {
   return (w7 >> REC_JOINT_SHIFT) & REC_JOINT_MASK;
+}
+\`;
+
+export const splatRecordWriterWGSL = /* wgsl */ \`
+fn recNearest(x: f32) -> f32 { return floor(x + 0.5); }
+
+fn recPackUf16(v: f32) -> u32 {
+  if (!(v > 0.0)) { return 0u; }
+  let bits = bitcast<u32>(v);
+  if (bits < ${113 << 23}u) { return min(u32(recNearest(v * 33554432.0)), 2047u); }
+  return min((bits - ${112 << 23}u + 2048u) >> 12u, ${r.scaleMask}u);
+}
+
+fn recPackAlpha(a: f32) -> u32 {
+  if (!(a > 0.0)) { return 0u; }
+  if (a < 1.0) { return u32(clamp(recNearest(a * ${r.alphaMid}.0), 1.0, ${r.alphaMid - 1}.0)); }
+  return u32(min(recNearest(${r.alphaMid}.0 + (a - 1.0) * ${(r.alphaMax - r.alphaMid) / (r.alphaSolid - 1)}), ${r.alphaMax}.0));
+}
+
+fn recPackQuat(basis: mat3x3f) -> vec2u {
+  let u = basis[0];
+  let v = basis[1];
+  let n = basis[2];
+  var q: vec4f;
+  if (u.x + v.y + n.z > 0.0) { q = vec4f(v.z - n.y, n.x - u.z, u.y - v.x, 1.0 + u.x + v.y + n.z); }
+  else if (u.x > v.y && u.x > n.z) { q = vec4f(1.0 + u.x - v.y - n.z, v.x + u.y, n.x + u.z, v.z - n.y); }
+  else if (v.y > n.z) { q = vec4f(v.x + u.y, 1.0 + v.y - u.x - n.z, n.y + v.z, n.x - u.z); }
+  else { q = vec4f(n.x + u.z, n.y + v.z, 1.0 + n.z - u.x - v.y, u.y - v.x); }
+  q = normalize(q);
+  var largest = 0u;
+  for (var i = 1u; i < 4u; i++) { if (abs(q[i]) > abs(q[largest])) { largest = i; } }
+  let scale = select(1.0, -1.0, q[largest] < 0.0) * ${Math.SQRT2 * r.quatMax};
+  let rest = vec3f(q[(largest + 1u) & 3u], q[(largest + 2u) & 3u], q[(largest + 3u) & 3u]);
+  let code = vec3u(clamp(floor(rest * scale + ${r.quatMax}.5), vec3f(0.0), vec3f(${r.quatMax * 2}.0)));
+  return vec2u(largest | (code.x << ${r.quatC0Shift}u) | (code.y << ${r.quatC1Shift}u), code.z);
+}
+
+fn recPack(at: vec3f, basis: mat3x3f, scales: vec3f, color: u32, alpha: f32, flags: u32) -> array<u32, ${r.words}> {
+  let turn = recPackQuat(mat3x3f(basis[0], basis[1] * select(1.0, -1.0, determinant(basis) < 0.0), basis[2]));
+  let code = recPackAlpha(alpha);
+  var record: array<u32, ${r.words}>;
+  record[${r.posX}] = bitcast<u32>(at.x);
+  record[${r.posY}] = bitcast<u32>(at.y);
+  record[${r.posZ}] = bitcast<u32>(at.z);
+  record[${r.quatLo}] = turn.x;
+  record[${r.quatHiSx}] = turn.y | (recPackUf16(scales.x) << ${r.sxShift}u);
+  record[${r.sySz}] = recPackUf16(scales.y) | (recPackUf16(scales.z) << ${r.szShift}u);
+  record[${r.colorAlpha}] = (color & REC_COLOR_MASK) | ((code & ${r.alphaLoMask}u) << ${r.alphaLoShift}u);
+  record[${r.meta}] = REC_OPACITY_MASK | flags | ((code >> 8u) << ${r.alphaHiShift}u);
+  return record;
 }
 \`;
 `;

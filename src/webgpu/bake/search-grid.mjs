@@ -9,20 +9,25 @@ const LAYER_STRIDE = SCHEMA.layerStride;
 
 const range = (from, to) => Array.from({ length: to - from }, (_, i) => from + i);
 
-// Blends depend on the order inside a group, and a shape without end comes last unless it shares a group.
-function orderedLayers(layers, prims) {
+export function orderedLayers(layers, prims) {
   const ordered = [];
   for (let layer = 0; layer * LAYER_STRIDE < layers.length; layer++) {
     const [from, to, negativeFrom, negativeTo] = layers.subarray(layer * LAYER_STRIDE);
     const positives = range(from, to).sort((a, b) => prims[a].group - prims[b].group);
-    if (!positives.length) continue;
+    if (positives.length) ordered.push({ layer, positives, negatives: range(negativeFrom, negativeTo) });
+  }
+  return ordered;
+}
+
+// Blends depend on the order inside a group, and a shape without end comes last unless it shares a group.
+function searchedLayers(layers, prims) {
+  return orderedLayers(layers, prims).map(({ layer, positives, negatives }) => {
     const isEndless = index => prims[index].radius > FAR;
     const endless = positives.filter(isEndless);
     const local = positives.filter(index => !isEndless(index));
     const isApart = !endless.some(a => local.some(b => prims[a].group === prims[b].group));
-    ordered.push({ layer, positives: isApart ? [...local, ...endless] : positives, negatives: range(negativeFrom, negativeTo) });
-  }
-  return ordered;
+    return { layer, positives: isApart ? [...local, ...endless] : positives, negatives };
+  });
 }
 
 function levelBox(prims, reach) {
@@ -42,7 +47,7 @@ export function buildSearchGrid(layers, prims, reach, cell) {
   const dims = [0, 1, 2].map(i => Math.max(1, Math.ceil((box[i + 3] - box[i]) / cell / BRICK)));
   const limits = dims.map(count => count * BRICK - 1);
   const ranges = new Int32Array(prims.length * 6);
-  const ordered = orderedLayers(layers, prims);
+  const ordered = searchedLayers(layers, prims);
   const members = ordered.flatMap(({ positives, negatives }) => [...positives, ...negatives]);
   const bricks = new Int32Array(dims[0] * dims[1] * dims[2]).fill(-1);
   let brickCount = 0;
