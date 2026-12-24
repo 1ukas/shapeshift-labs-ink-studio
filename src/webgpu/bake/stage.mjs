@@ -36,10 +36,10 @@ export async function createStage(device, label, code, kernels) {
     entries: bindings.map(binding => ({ binding, resource: buffers[binding] instanceof GPUBuffer ? { buffer: buffers[binding] } : buffers[binding] }))
   })]));
 
-  function run(pass, groups, name, count = GROUPS) {
+  function run(pass, groups, name, count = GROUPS, rows = 1) {
     pass.setPipeline(pipelines[name]);
     pass.setBindGroup(0, groups[name]);
-    pass.dispatchWorkgroups(count);
+    pass.dispatchWorkgroups(count, rows);
   }
 
   return { bind, run };

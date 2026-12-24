@@ -11,7 +11,7 @@
   K.stage = W => {
     K.seed(0x9e3779b9 ^ W.count);
     const D = W.data,
-      N = W.count,
+      N = D.length / 16,
       base = Float32Array.from(D),
       rows = new Uint8Array(Math.ceil(N / 512)),
       st = {

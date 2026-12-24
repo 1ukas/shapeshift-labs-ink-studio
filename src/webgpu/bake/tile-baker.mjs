@@ -4,6 +4,7 @@ import { fieldWgsl } from './field.wgsl.mjs';
 import { createLevelTiles, levelMemory } from './level-tiles.mjs';
 import { ROW_WORDS } from './sample-rows.mjs';
 import { BATCH, HASH_SLOTS, samplesWgsl } from './samples.wgsl.mjs';
+import { PARAM_BYTES, writeTablePlaces } from './scene.mjs';
 import { SCHEMA, schemaWgsl } from './schema.mjs';
 import { shadeWgsl } from './shade.wgsl.mjs';
 import { createStage, layOut, mapValues } from './stage.mjs';
@@ -11,7 +12,6 @@ import { DIVIDE_GROUPS, tilesWgsl } from './tiles.wgsl.mjs';
 
 const ROUNDS_PER_SUBMIT = 32;
 const MOST_SUBMITS = 16;
-const PARAM_BYTES = 256;
 const HALO = 1;
 const SAMPLES_PER_DAB = 0.85;
 
@@ -45,7 +45,7 @@ const SAMPLE_BATCH = ['placeSamples', 'approachOwnShape', 'settleSamples', 'drop
 export const DEFAULT_CAPACITY = { faces: 1 << 19, patches: 1 << 20, samples: 1 << 23, tiles: 1 << 19, dabs: 7 << 19, splats: 7 << 19 };
 
 function writeParams(scene, bounds, capacity, { sampleCount, rowCount }) {
-  const { offsets, grids, light, hasSun, pathCount, paletteCount, maskCount, sources, sourceWords } = scene;
+  const { offsets, grids, light, hasSun, sources, sourceWords } = scene;
   const words = new Uint32Array(PARAM_BYTES / 4);
   const floats = new Float32Array(words.buffer);
   floats.set(bounds.slice(0, 3), 0);
@@ -58,13 +58,12 @@ function writeParams(scene, bounds, capacity, { sampleCount, rowCount }) {
     floats.set([...grid.origin, 1 / grid.cell], at);
     words.set([...grid.dims, offsets[`${name}Bricks`], offsets[`${name}Cells`], offsets[`${name}Items`]], at + 4);
   }
+  writeTablePlaces(words, scene);
   words.set([
-    offsets.materials, offsets.materialFloats, offsets.palette, offsets.paths,
-    offsets.maskPolys, offsets.maskVerts, offsets.noiseOrder, offsets.noiseValues,
-    pathCount, paletteCount, maskCount, sources.length / sourceWords,
+    sources.length / sourceWords,
     capacity.faces, capacity.tiles, capacity.splats, capacity.dabs,
     sampleCount, rowCount
-  ], 40);
+  ], 51);
   floats[58] = light[9];
   return words;
 }

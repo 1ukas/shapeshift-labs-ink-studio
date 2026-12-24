@@ -8,6 +8,8 @@ const OP_NAMES = Object.fromEntries(Object.entries(OP).map(([name, op]) => [op, 
 const SMALLEST_LENGTH = 2 * SCHEMA.tileLayout.smallestHalf;
 const FACET_SAG = SCHEMA.tileLayout.facetSag;
 
+export const PARAM_BYTES = 256;
+
 const MATERIAL_SKIP = 2;
 const PRIM_WORDS = 40;
 const SOURCE_WORDS = 8;
@@ -208,7 +210,7 @@ function describe(prim, extras, derived) {
   }
 }
 
-function boxInWorld({ center, axes, local }) {
+export function boxInWorld({ center, axes, local }) {
   const box = [];
   for (let i = 0; i < 3; i++) {
     let low = center[i];
@@ -344,17 +346,18 @@ const hasPlace = ({ world }) => world[0] <= world[3];
 // The farthest from the surface that a sample still starts its way to it.
 const farthestStart = shapes => shapes.reduce((most, { res, bump, reach }) => Math.max(most, res * 0.7 + bump[0] + reach), LEAST_SKY_REACH);
 
-export function prepareScene(packed) {
+export function readShapes(packed) {
   const ir = openIr(packed);
   const prims = readPrims(ir);
   const derived = [];
   for (const prim of prims) describe(prim, ir.extras, derived);
   for (const prim of prims.slice(ir.primCount)) bound(prim, prims);
   for (const prim of prims.slice(0, ir.primCount)) bound(prim, prims);
-  const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
-  const sampled = sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape]));
-  const sky = buildSearchGrid(ir.layers, prims, farthestStart(sampled.map(shape => prims[shape])), SKY_CELL);
-  const samples = sampleRows(sampled, prims, ir.extras, derived);
+  return { ir, prims, derived };
+}
+
+// Everything a shader needs to measure the distance to a shape. `tables` go into the world buffer behind it.
+export function packShapes({ ir, prims, derived }, tables = {}) {
   const { words, offsets } = joinWords({
     floats: ir.extras,
     derived: Float32Array.from(derived),
@@ -365,25 +368,47 @@ export function prepareScene(packed) {
     maskPolys: ir.maskPolys,
     maskVerts: ir.maskVerts,
     ...noiseTables(ir.settings[10]),
-    nearBricks: near.bricks,
-    nearCells: near.cells,
-    nearItems: near.items,
-    skyBricks: sky.bricks,
-    skyCells: sky.cells,
-    skyItems: sky.items
+    ...tables
   });
   return {
     prims: packPrims(prims),
+    world: words,
+    offsets,
+    pathCount: ir.settings[1],
+    paletteCount: ir.settings[0],
+    maskCount: ir.maskPolys.length / SCHEMA.maskPolyStride
+  };
+}
+
+export function writeTablePlaces(words, { offsets, pathCount, paletteCount, maskCount }) {
+  words.set([
+    offsets.materials, offsets.materialFloats, offsets.palette, offsets.paths,
+    offsets.maskPolys, offsets.maskVerts, offsets.noiseOrder, offsets.noiseValues,
+    pathCount, paletteCount, maskCount
+  ], 40);
+}
+
+export function prepareScene(packed) {
+  const shapes = readShapes(packed);
+  const { ir, prims } = shapes;
+  const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
+  const sampled = sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape]));
+  const sky = buildSearchGrid(ir.layers, prims, farthestStart(sampled.map(shape => prims[shape])), SKY_CELL);
+  const samples = sampleRows(sampled, prims, ir.extras, shapes.derived);
+  return {
+    ...packShapes(shapes, {
+      nearBricks: near.bricks,
+      nearCells: near.cells,
+      nearItems: near.items,
+      skyBricks: sky.bricks,
+      skyCells: sky.cells,
+      skyItems: sky.items
+    }),
     sources: faceSources(ir, prims),
     sourceWords: SOURCE_WORDS,
     samples,
     boxes: prims.map(prim => prim.world),
-    world: words,
-    offsets,
     grids: { near, sky },
-    pathCount: ir.settings[1],
-    paletteCount: ir.settings[0],
-    maskCount: ir.maskPolys.length / SCHEMA.maskPolyStride,
     light: ir.light.slice(),
     hasSun: ir.settings[11] === 1
   };
