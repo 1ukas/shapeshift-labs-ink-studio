@@ -354,6 +354,7 @@ export function prepareScene(packed) {
   const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
   const sampled = sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape]));
   const sky = buildSearchGrid(ir.layers, prims, farthestStart(sampled.map(shape => prims[shape])), SKY_CELL);
+  const samples = sampleRows(sampled, prims, ir.extras, derived);
   const { words, offsets } = joinWords({
     floats: ir.extras,
     derived: Float32Array.from(derived),
@@ -375,7 +376,7 @@ export function prepareScene(packed) {
     prims: packPrims(prims),
     sources: faceSources(ir, prims),
     sourceWords: SOURCE_WORDS,
-    samples: sampleRows(sampled, prims, ir.extras),
+    samples,
     boxes: prims.map(prim => prim.world),
     world: words,
     offsets,

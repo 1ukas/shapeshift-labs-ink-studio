@@ -117,8 +117,8 @@ fn onEdge(shape: u32, row: Row, i: u32) -> Place {
   return placed(shape, vec3f(f(e) + f(e + 2u) * along, f(e + 1u) + f(e + 3u) * along, ((f32(i % row.m) + 0.5) / f32(row.m) - 0.5) * depth));
 }
 
-fn onCap(shape: u32, row: Row, i: u32, res: f32) -> Place {
-  let at = row.at.xy + vec2f(f32(i / 2u / row.m) * res, f32(i / 2u % row.m) * (res * ROW_SPACING));
+fn onCap(shape: u32, row: Row, i: u32) -> Place {
+  let at = vec2f(f(row.item + i / 2u / row.m), f(row.item + row.n + i / 2u % row.m));
   if (outline(prims[shape].data, prims[shape].count, at) >= 0.0) { return Place(vec3f(0.0), false); }
   return placed(shape, vec3f(at, (f32(i % 2u) - 0.5) * prims[shape].shape.x));
 }
@@ -193,7 +193,7 @@ fn placeOf(row: Row, i: u32) -> Place {
     }
     case ROW_TUBE_RING: { return onTube(row, i); }
     case ROW_EDGE: { return onEdge(shape, row, i); }
-    case ROW_CAP: { return onCap(shape, row, i, res); }
+    case ROW_CAP: { return onCap(shape, row, i); }
     case ROW_VAULT: { return onVault(shape, row, i); }
     case ROW_ARC: {
       let angle = HALF_TURN * (f32(i) / f32(row.n) - 0.5);
