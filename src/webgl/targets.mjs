@@ -88,37 +88,6 @@ export function createTargets(gl, resources) {
     };
   }
 
-  function sharedTarget(textures, depthSource) {
-    const framebuffer = resources.allocate('Framebuffer');
-    depthSource.ensureDepth();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-    const attachments = textures.map((texture, i) => {
-      const attachment = gl.COLOR_ATTACHMENT0 + i;
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, attachment, gl.TEXTURE_2D, texture, 0);
-      return attachment;
-    });
-    gl.drawBuffers(attachments);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthSource.depthBuffer);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    let w = 0, h = 0;
-    return {
-      framebuffer, textures,
-      get width() { return w; },
-      get height() { return h; },
-      dispose() { resources.free(framebuffer); },
-      resize(width, height) {
-        width = Math.max(1, Math.floor(width));
-        height = Math.max(1, Math.floor(height));
-        if (w === width && h === height) return;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
-          throw new Error('Ink Studio could not build a complete shared WebGL render target');
-        w = width;
-        h = height;
-      }
-    };
-  }
-
   // The shader addresses an entire sample in one row. An incomplete final row
   // is zero-padded without copying the complete scene on every upload.
   function table(width, unit, maxSize) {
@@ -191,5 +160,5 @@ export function createTargets(gl, resources) {
     return { bind: (at = unit) => textureUnit(at, texture), upload, uploadRows };
   }
 
-  return { target, sharedTarget, table, textureUnit, supportsHalfFloatFbo };
+  return { target, table, textureUnit, supportsHalfFloatFbo };
 }

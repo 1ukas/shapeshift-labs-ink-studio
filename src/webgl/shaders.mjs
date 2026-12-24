@@ -42,8 +42,9 @@ vec4 relightAt(int row) { return texelFetch(u_relight, ivec2(row & 511, row >> 9
 export function splatShaderSources(ascii, sampleCoverage, {
   water = false, airPockets = false, layered = false, atlas = false, portal = false, instances = false,
   contributions = false, masked = false, textured = false, layeredGlass = false, coverageRules, materialStyles = false,
-  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false, surfaceDepth = false, surfaceBuffer = false, surfaceProject = false, surfaceQuad = false, rebirth = true, bones = true, fine = true, lamps = true, pointWarp
+  environment = false, emitterFog=false, relighting = false, optical = false, stableDetail, cutaway, airflow, footprints = false, footprintGLSL, engraving=false, marks=false, screenPrintGLSL, spriteReconstruction, facingColors = false, gaussianDegree, splatPaint = false, gaussianProxy = false, coverageVote = false, coverageFilter = false, gaussianMaterials = false, surfaceOrder = false, depthMeshProxy = false, gaussianFilter = false, pbr, sharedContours = false, opaque = false, surfaceDepth = false, surfaceBuffer = false, surfaceProject = false, surfaceQuad = false, rebirth = true, bones = true, fine = true, pointWarp
 } = {}) {
+  const lamps = !surfaceBuffer;
   if (footprints && typeof footprintGLSL !== 'string') throw new Error('Footprint shaders need SplatFootprints.glsl');
   const coverageStride = coverageRules?.coverageStride ?? 4;
   const continuousMode = coverageRules?.continuousCoverage ?? 1, softMode = coverageRules?.softCoverage ?? 2;
@@ -542,13 +543,9 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
       if (d2 < Lq.w * Lq.w) { float dd = sqrt(d2), fa = 1.0 - dd / Lq.w, spread = ${instances ? 'instId == 0 && ' : ''}stat ? min(Lq.w * u_lampSource / max(dd, 1e-4), 1.0) : 0.0, facing = clamp((dot(sn, dl / max(dd, 1e-4)) + spread) / (1.0 + spread), 0.0, 1.0); add += pow(max(fa, 0.0), u_lampFalloff[i]) * facing * u_lamps[i];
         if (dd < u_lampBody[i]) body = clamp(dot(-dl / max(dd, 1e-4), normalize(-(transpose(mat3(u_view)) * u_view[3].xyz) - pos)), 0.0, 1.0); } }
     if (add > 0.0) { float hb = fract(sin(dot(floor(pos.xyz / 0.22), vec3(12.9898, 78.233, 37.719))) * 43758.5453); float lit = add * u_lampGain; float eff = 3.3 * lit / (lit + 1.5); int steps = body >= 0.0 ? min(int(floor(body * 3.0)), 2) : int(floor(eff + (hb - 0.5) * 0.5)); v_lit = clamp(add * 1.8, 0.0, 1.0);
-      if (steps > 0) { ${surfaceBuffer ? `int ci = u_indexed > 0.5 ? swatch : -1;
+      if (steps > 0) { int ci = -1; for (int k = 0; k < u_lpal.length(); k++) { vec3 dc = abs(color - u_lpal[k]); if (max(dc.r, max(dc.g, dc.b)) < 0.5 / 255.0) { ci = k; break; } }
         if (ci >= 0) { if (!stat && body < 0.0) steps = min(steps, 3);
-          int nextCi = ci;
-          for (int k = 0; k < 5; k++) { if (k >= steps) break; nextCi = clamp(int(texelFetch(u_splatPalette, ivec2(nextCi, 0), 0).a + 0.5), 0, palLen - 1); }
-          if (nextCi != ci) { swatch = nextCi; color = texelFetch(u_splatPalette, ivec2(nextCi, 0), 0).rgb; color0 = color; } }` : `int ci = -1; for (int k = 0; k < u_lpal.length(); k++) { vec3 dc = abs(color - u_lpal[k]); if (max(dc.r, max(dc.g, dc.b)) < 0.5 / 255.0) { ci = k; break; } }
-        if (ci >= 0) { if (!stat && body < 0.0) steps = min(steps, 3);
-          for (int k = 0; k < 5; k++) { if (k >= steps) break; ci = clamp(u_lup[ci], 0, u_lpal.length() - 1); } color = u_lpal[ci]; color0 = color; }`} } } }` : ''}
+          for (int k = 0; k < 5; k++) { if (k >= steps) break; ci = clamp(u_lup[ci], 0, u_lpal.length() - 1); } color = u_lpal[ci]; color0 = color; } } } }` : ''}
   bool plain = color == color0 && (kraw & 32768) == 0; float fogk = (flags & 2) == 0 && u_fogp.y > 0.0 && u_fogp.x < 1.0 ? smoothstep(u_fogp.x, 1.0, dn) * u_fogp.y : 0.0;   // (smoothstep from 1 to 1 is undefined: some cards give NaN, a black pixel)
   ${pbr ? 'v_pbrCenter=pos;v_pbrPigment.a=fogk;' : ''}
   ${optical ? `

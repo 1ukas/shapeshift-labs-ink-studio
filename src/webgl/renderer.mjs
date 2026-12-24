@@ -395,7 +395,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const emptyVao = resources.allocate('VertexArray');
     const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE), maxBuffers = gl.getParameter(gl.MAX_DRAW_BUFFERS);
     const targets = createTargets(gl, resources);
-    const { target, sharedTarget, table, textureUnit, supportsHalfFloatFbo } = targets;
+    const { target, table, textureUnit, supportsHalfFloatFbo } = targets;
     if (surfaceBufferMode) {
       if (!surfaceAccum) throw new Error('Ink Studio surface buffer requires surfaceAccum: true');
       const maxAttachments = gl.getParameter(gl.MAX_COLOR_ATTACHMENTS);
@@ -408,8 +408,8 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       if (!supportsHalfFloatFbo)
         throw new Error('Ink Studio surface buffer requires EXT_color_buffer_float or EXT_color_buffer_half_float');
     }
-    let splatPaletteTex, splatPaletteRows, splatPaletteLen = -1, splatPaletteHex, splatPaletteLift, splatPaletteDirty = false;
-    function uploadSplatPalette(values, lift) {
+    let splatPaletteTex, splatPaletteRows, splatPaletteLen = -1, splatPaletteHex, splatPaletteDirty = false;
+    function uploadSplatPalette(values) {
       const len = values.length;
       if (len > 256) throw new RangeError(`Surface buffer supports at most 256 palette swatches (got ${len})`);
       if (len > maxSize) throw new RangeError('Palette exceeds the WebGL texture size limit');
@@ -419,26 +419,21 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       let same = len === splatPaletteLen;
       if (same) {
         for (let i = 0; i < len; i++) {
-          const nextLift = lift?.[i] ?? i;
-          if (splatPaletteHex[i] !== (values[i] >>> 0) || splatPaletteLift[i] !== nextLift) { same = false; break; }
+          if (splatPaletteHex[i] !== (values[i] >>> 0)) { same = false; break; }
         }
       }
       if (!same) {
         if (len !== splatPaletteLen) {
           splatPaletteRows = new Float32Array(len * 4);
           splatPaletteHex = new Uint32Array(len);
-          splatPaletteLift = new Int32Array(len);
         }
         for (let i = 0; i < len; i++) {
           const hex = values[i] >>> 0;
-          const nextLift = lift?.[i] ?? i;
           splatPaletteHex[i] = hex;
-          splatPaletteLift[i] = nextLift;
           const o = i * 4;
           splatPaletteRows[o] = (hex >> 16 & 255) / 255;
           splatPaletteRows[o + 1] = (hex >> 8 & 255) / 255;
           splatPaletteRows[o + 2] = (hex & 255) / 255;
-          splatPaletteRows[o + 3] = nextLift;
         }
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, len, 1, 0, gl.RGBA, gl.FLOAT, splatPaletteRows);
         splatPaletteLen = len;
@@ -2374,7 +2369,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       shader.set(splatBaseUniforms);
       shader.set(lampScratch);
       if (surfaceBufferActive) {
-        uploadSplatPalette(world.pal, activeLamps?.lift);
+        uploadSplatPalette(world.pal);
         shader.set(splatPaletteUniform);
       }
       if (surfaceDepth || hasShellVis) {
