@@ -20,6 +20,11 @@ export const instanceFloats = 4 * (10 + instanceSwapVectors);
 export const instanceBinding = (adapter, cullOpaque = false) => (cullOpaque ? 8 : 6) + (adapter?.textureViews?.length ?? 0);
 export const pagesBinding = (adapter, cullOpaque = false) => instanceBinding(adapter, cullOpaque) + 1;
 
+const discPlaneReach = 1.2;
+const discCoreDensity = 0.55;
+const discRimDensity = 0.25;
+const discRimDepthPixels = 0.5;
+
 const tileIdBit = 512;
 const tileKeyBit = '0x80000000u';
 
@@ -92,7 +97,7 @@ struct Ellipse {
   ${ray ? "rayX: vec4f, rayY: vec4f, rayZ: vec4f," : ""}
   ${local ? "localDepth: vec4f," : ""}
   ${contours ? 'nativeCenter: vec2f, nativeX: vec2f, nativeY: vec2f, opacity: f32, shade: f32,' : ''}
-  ${surface ? 'normal: vec2f, surfaceId: u32, opacity: f32,' : ''}
+  ${surface ? 'normal: vec2f, surfaceId: u32, opacity: f32, planeReach: f32,' : ''}
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 `;
@@ -365,7 +370,7 @@ fn projectTile(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
       any(abs(xyz.xy) * focal - depth * viewport > reach * sqrt(focal * focal + viewport * viewport))) { return ellipse; }
   let along = turn * tile.u * tile.halves.x;
   return Ellipse(xyz.xy, vec2f(depth, tile.halves.y), along.xy, bitcast<u32>(along.z), point.position.w,
-    packNormal(tile.n), (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit) | ${tileIdBit}u, opacity);
+    packNormal(tile.n), (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit) | ${tileIdBit}u, opacity, 0.0);
 }` : ''}
 
 fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
@@ -485,11 +490,20 @@ fn project(point: Point, xyz: vec3f, depth: f32) -> Ellipse {
   let eye = -(right * camera.view[3].x + up * camera.view[3].y + back * camera.view[3].z);
   let toCam = select(back, eye - point.position.xyz, perspective);
   let toEye = select(vec3f(0.0, 0.0, 1.0), normalize(toCam), dot(toCam, toCam) > 1e-12);
-  let normal = packNormal(surfaceNormal(covariance, toEye));
+  let hasFace = identity.y == 0u && dot(point.extra.xyz, point.extra.xyz) > 0.0;
+  var normal: vec2f;
+  var planeReach = 0.0;
+  if (hasFace) {
+    let face = normalize(point.extra.xyz);
+    normal = packNormal(select(face, -face, dot(face, toEye) < 0.0));
+    planeReach = ${discPlaneReach} * sqrt(max(dot(back, covariance * back), 0.0));
+  } else {
+    normal = packNormal(surfaceNormal(covariance, toEye));
+  }
   let surfaceId = (surfaceIndex & 255u) | select(0u, 256u, surfaceSelfLit);
   ` : ''}
   return Ellipse(center, reach * sqrt(major) * axis,
-    reach * sqrt(minor) * vec2f(-axis.y, axis.x), rgb, alpha${ray ? ',vec4f(0),vec4f(0),vec4f(0)' : ''}${local ? ',depthModel' : ''}${contours ? ',nativeCenter,nativeX,nativeY,opacity,shade' : ''}${surface ? ',normal,surfaceId,opacity' : ''});
+    reach * sqrt(minor) * vec2f(-axis.y, axis.x), rgb, alpha${ray ? ',vec4f(0),vec4f(0),vec4f(0)' : ''}${local ? ',depthModel' : ''}${contours ? ',nativeCenter,nativeX,nativeY,opacity,shade' : ''}${surface ? ',normal,surfaceId,opacity,planeReach' : ''});
 }
 
 @compute @workgroup_size(${lanes})
@@ -676,7 +690,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 export const rasterShader = (ray = false, local = false, contours = false, art = contours, pixelArea = false, preview = false,
   visibility = false, opaqueDepth = false, surface = false) =>
   camera(ray, local, contours, art, surface) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + (surface ? surfaceIdWgsl : '') + /* wgsl */ `
-${surface ? 'const solidDensity = 0.5;' : ''}
 ${contours || surface ? `const screenDoor = array<f32,16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
 fn doorOpen(pixel: vec2f, opacity: f32) -> bool {
   let native = vec2u(pixel);
@@ -710,9 +723,10 @@ fn footprintCoverage(style: u32, p: vec2f) -> f32 {
   return 1.0-smoothstep(-softness,softness,distance);
 }
 ${surface ? `
-// A solid splat only draws where its density passes solidDensity, so its quad ends there. The guard covers subpixel rounding.
+fn rimDensity(alpha: f32) -> f32 { return min(alpha * ${discRimDensity}, 0.5); }
+// A solid splat only draws where its density reaches the rim, so its quad ends there. The guard covers subpixel rounding.
 fn solidReach(ellipse: Ellipse) -> vec2f {
-  let cutoff = sqrt(log(ellipse.alpha / solidDensity) / 4.5);
+  let cutoff = sqrt(log(ellipse.alpha / rimDensity(ellipse.alpha)) / 4.5);
   return min(vec2f(1.0), cutoff + 1.0 / (64.0 * vec2f(length(ellipse.axisX), length(ellipse.axisY))));
 }` : ''}
 struct Vertex {
@@ -723,7 +737,7 @@ struct Vertex {
   ${local ? '@location(3) @interpolate(flat) rank: u32,' : ''}
   @location(4) @interpolate(flat) style: u32,
   ${contours ? '@location(5) @interpolate(flat) depth: f32, @location(9) @interpolate(flat) opacity: f32, @location(10) @interpolate(flat) shade: f32,' : ''}
-  ${surface ? '@location(5) @interpolate(flat) depth: f32, @location(9) @interpolate(flat) opacity: f32, @location(11) @interpolate(flat) normal: vec2f, @location(12) @interpolate(flat) surfaceId: u32,' : ''}
+  ${surface ? '@location(5) @interpolate(flat) depth: f32, @location(9) @interpolate(flat) opacity: f32, @location(11) @interpolate(flat) normal: vec2f, @location(12) @interpolate(flat) surfaceId: u32, @location(13) @interpolate(flat) plane: vec4f, @location(14) @interpolate(flat) planeReach: f32,' : ''}
   ${opaqueDepth && ray ? '@location(5) @interpolate(flat) eyeDepth: f32,' : ''}
   ${pixelArea ? '@location(6) @interpolate(flat) area: vec4f,' : ''}
   ${preview || visibility ? '@location(7) @interpolate(flat) seed: u32,' : ''}
@@ -739,13 +753,13 @@ fn hash(value: u32) -> u32 {
 ` : ''}
 
 ${surface ? `
-// Depth is near / distance, which is linear on the screen, so a disc keeps the plane of its face without a depth write per pixel.
-fn discNearness(at: vec2f, center: vec2f, depth: f32, packedNormal: vec2f) -> f32 {
-  let n = viewTurn() * unpackNormal(packedNormal);
-  let focal = camera.viewport.z;
-  let atCenter = dot(n, vec3f(center, -focal));
-  let tilt = select(1.0, dot(n, vec3f(at, -focal)) / atCenter, abs(atCenter) > 1e-3 * focal && camera.viewport.w == 0.0);
-  return min(camera.clip.x / depth * clamp(tilt, 0.5, 2.0), 1.0);
+fn discDistance(pixel: vec2f, plane: vec4f, depth: f32, reach: f32) -> f32 {
+  let offset = vec2f(pixel.x - camera.viewport.x, camera.viewport.y - pixel.y) / camera.viewport.z;
+  let perspective = camera.viewport.w == 0.0;
+  let origin = select(vec3f(offset, 0.0), vec3f(0.0), perspective);
+  let facing = dot(plane.xyz, select(vec3f(0.0, 0.0, -1.0), vec3f(offset, -1.0), perspective));
+  if (abs(facing) <= 1e-6) { return depth; }
+  return clamp((plane.w - dot(plane.xyz, origin)) / facing, depth - reach, depth + reach);
 }
 fn viewTurn() -> mat3x3f { return mat3x3f(camera.view[0].xyz, camera.view[1].xyz, camera.view[2].xyz); }
 
@@ -858,7 +872,9 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) ->
   let contourDepth = select(depth,-1.0,(ellipse.rgb >> 31u) != 0u);
   ` : surface ? `
   let surfaceDepth = bitcast<f32>(keys[instance].x);
-  let nearness = discNearness(center + quad.x * axisX + quad.y * axisY, center, surfaceDepth, ellipse.normal);
+  let face = viewTurn() * unpackNormal(ellipse.normal);
+  let pixelsPerUnit = camera.viewport.z / select(1.0, surfaceDepth, camera.viewport.w == 0.0);
+  let plane = vec4f(face, dot(face, vec3f(center / pixelsPerUnit, -surfaceDepth)));
   ` : ''}
   ${preview || visibility ? `
   let reference = keys[instance];
@@ -866,11 +882,11 @@ fn vertex(@builtin(vertex_index) id: u32, @builtin(instance_index) rank: u32) ->
   let seed = hash(reference.y) ^ hash(reference.z + 0x9e3779b9u);
   ` : ''}
   ${opaqueDepth ? 'let eyeDepth = bitcast<f32>(keys[instance].x);' : ''}
-  return Vertex(vec4f(position, ${preview || visibility ? 'vertexDepth' : surface ? 'nearness' : opaqueDepth && !ray ? 'opaqueClipDepth(eyeDepth)' : '0.0'}, 1.0),
-    sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth,ellipse.opacity,ellipse.shade' : ''}${surface ? ',surfaceDepth,ellipse.opacity,ellipse.normal,ellipse.surfaceId' : ''}${opaqueDepth && ray ? ',eyeDepth' : ''}${pixelArea ? ',area' : ''}${preview || visibility ? ',seed' : ''}${visibility ? ',reference.y' : ''});
+  return Vertex(vec4f(position, ${preview || visibility ? 'vertexDepth' : opaqueDepth && !ray ? 'opaqueClipDepth(eyeDepth)' : '0.0'}, 1.0),
+    sampleUV, vec4f(color.rgb, ${pixelArea ? 'alpha' : 'ellipse.alpha'})${ray ? ",raySlot" : local ? ",slot" : ""}${local ? ",instance" : ""},style${contours ? ',contourDepth,ellipse.opacity,ellipse.shade' : ''}${surface ? ',surfaceDepth,ellipse.opacity,ellipse.normal,ellipse.surfaceId,plane,ellipse.planeReach' : ''}${opaqueDepth && ray ? ',eyeDepth' : ''}${pixelArea ? ',area' : ''}${preview || visibility ? ',seed' : ''}${visibility ? ',reference.y' : ''});
 }
 
-${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, @location(2) veil: vec4f, }' : surface ? 'struct Fragment { @location(0) surface: vec4f, @location(1) normal: vec4f, }' : ''}
+${contours ? 'struct Fragment { @location(0) color: vec4f, @location(1) depth: vec4f, @location(2) veil: vec4f, }' : surface ? 'struct Fragment { @location(0) surface: vec4f, @location(1) normal: vec4f, @builtin(frag_depth) nearness: f32, }' : ''}
 ${preview ? 'struct PreviewFragment { @location(0) color: vec4f, @builtin(sample_mask) mask: u32, }' : ''}
 ${opaqueDepth && ray ? 'struct RayFragment { @location(0) color: vec4f, @builtin(frag_depth) depth: f32, }' : ''}
 @fragment
@@ -911,7 +927,7 @@ fn fragment(input: Vertex) -> ${contours || surface ? 'Fragment' : preview ? 'Pr
   ${contours ? 'let dithered = input.color.a >= 1.0 && input.opacity < 1.0;' : ''}
   if (input.color.a >= 1.0) {
     let density = input.color.a * coverage;
-    alpha = ${surface ? 'select(0.0,1.0,density > solidDensity)' : 'select(.99 * smoothstep(.38,.62,density), select(0.0,1.0,density > .5), nativeGrid)'};
+    alpha = ${surface ? 'select(0.0,1.0,density >= rimDensity(input.color.a))' : 'select(.99 * smoothstep(.38,.62,density), select(0.0,1.0,density > .5), nativeGrid)'};
   } else {
     alpha *= input.opacity;
   }
@@ -944,7 +960,11 @@ fn fragment(input: Vertex) -> ${contours || surface ? 'Fragment' : preview ? 'Pr
   let doorAlpha = select(alpha, input.opacity, input.color.a >= 1.0);
   if (doorAlpha < 1.0 && !doorOpen(input.position.xy, doorAlpha)) { discard; }
   let packedId = packSurfaceId(input.surfaceId & 255u, (input.surfaceId & 256u) != 0u);
-  return Fragment(vec4f(max(input.depth, 0.0), 0.0, packedId, 1.0), vec4f(input.normal, 0.0, 1.0));
+  let distance = max(discDistance(input.position.xy, input.plane, input.depth, input.planeReach), camera.clip.x);
+  let isRim = input.color.a >= 1.0 && coverage < ${discCoreDensity};
+  let pixelSize = select(1.0, distance, camera.viewport.w == 0.0) / camera.viewport.z;
+  let sortDistance = distance + select(0.0, ${discRimDepthPixels} * pixelSize, isRim);
+  return Fragment(vec4f(distance, 0.0, packedId, 1.0), vec4f(input.normal, 0.0, 1.0), camera.clip.x / sortDistance);
   ` : opaqueDepth && ray ? 'return RayFragment(color, opaqueClipDepth(eyeDepth));' : 'return color;'}
   `}
 }

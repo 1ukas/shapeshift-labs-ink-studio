@@ -114,7 +114,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
         ...(translucent && { blend: { color: blend, alpha: blend } }) }, ...(contour ?
           [{ format: grid ? 'rgba16float' : 'rgba8unorm', blend: { color: blend, alpha: blend } }] : []), ...(grid ?
           [{ format: 'r8unorm', blend: { color: blend, alpha: blend } }] : [])] },
-      ...(withSurface && { depthStencil: { format: 'depth32float', depthCompare: 'greater-equal', depthWriteEnabled: false } }),
+      ...(withSurface && { depthStencil: { format: 'depth32float', depthCompare: 'greater', depthWriteEnabled: true } }),
       primitive: { topology: translucent ? 'triangle-strip' : 'triangle-list' }
     };
   }
@@ -123,8 +123,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     return {
       ...settings,
       vertex: { module, entryPoint: 'tileVertex' },
-      fragment: { ...settings.fragment, entryPoint: 'tileFragment' },
-      depthStencil: { format: 'depth32float', depthCompare: 'greater', depthWriteEnabled: true }
+      fragment: { ...settings.fragment, entryPoint: 'tileFragment' }
     };
   }
   const drawPipeline = (...args) => device.createRenderPipelineAsync(drawSettings(...args));
@@ -598,7 +597,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   }
 
   function workFor(count, ray, local, contour, withSurface = false) {
-    const stride = (ray ? rayEllipseBytes : ellipseBytes) + (local ? 16 : 0) + (contour ? 32 : 0) + (withSurface ? 16 : 0);
+    const stride = (ray ? rayEllipseBytes : ellipseBytes) + (local ? 16 : 0) + (contour ? 32 : 0) + (withSurface ? 24 : 0);
     const maxRecords = Math.floor(maxStorage / stride);
     if (count > maxRecords) throw new RangeError('Gaussian projection exceeds the device workspace limit');
     const capacity = sortCapacity(Math.max(count, 1));
