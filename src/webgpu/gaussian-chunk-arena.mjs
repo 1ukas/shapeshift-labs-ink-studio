@@ -16,7 +16,7 @@ export function createGaussianChunkArena(device, bytes) {
       return null;
     }
     backing ??= device.createBuffer({ label:'Gaussian resident chunk arena', size:bytes,
-      usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
     const span = free[best], offset = span.offset;
     span.offset += reserved;
     span.size -= reserved;

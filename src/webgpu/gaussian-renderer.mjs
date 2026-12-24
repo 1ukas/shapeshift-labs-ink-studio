@@ -249,7 +249,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   function pointStorage(label, bytes, shared) {
     const pooled = shared && arena?.allocate(bytes);
     if (pooled) return pooled;
-    const points = buffer(label, bytes, usage.STORAGE | usage.COPY_DST);
+    const points = buffer(label, bytes, usage.STORAGE | usage.COPY_DST | usage.COPY_SRC);
     return { points, buffer:points, offset:0, release:() => points.destroy() };
   }
 
