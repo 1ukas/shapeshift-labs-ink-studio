@@ -50,7 +50,7 @@ export function splatShaderSources(ascii, sampleCoverage, {
   const nonSurface = coverageRules?.nonSurface ?? 2559;
   const variance = coverageRules?.continuousVariance ?? .25;
   const continuousLow = coverageRules?.continuousLow ?? .16, continuousHigh = coverageRules?.continuousHigh ?? .30;
-  const surfaceDepthReach = 1.2, surfaceDepthCore = 0.55, surfaceDepthGapFill = 0.25;
+  const surfaceDepthReach = 1.2, surfaceDepthCore = 0.55, surfaceDepthGapFill = 0.25, surfaceDepthSolid = 0.5;
   const footprintPrepass = footprints ? `if(u_idx>3.5){
     if(!footprintPlane||v_coverage==${softMode}||v_color.a<1.0||g<0.5${optical?'||hasOptical':''})discard;
     o=vec4(0.0);od=vec4(0.0);oa=vec4(0.0);return;
@@ -68,7 +68,7 @@ vec2 surfaceExtent(vec2 extent, float density, bool continuous) {
   if (u_surfaceDepthPass != 1 && u_surfaceDepthPass != 2 || density < 1.0) return extent;
   float kept = u_surfaceDepthPass == 1
     ? (continuous ? density / ${((continuousLow + continuousHigh) / 2).toFixed(4)} : ${(1 / surfaceDepthCore).toFixed(4)})
-    : (continuous ? density / ${continuousLow.toFixed(4)} : ${(1 / surfaceDepthGapFill).toFixed(4)});
+    : (continuous ? density / ${continuousLow.toFixed(4)} : max(${(1 / surfaceDepthGapFill).toFixed(4)}, density / ${surfaceDepthSolid}));
   return min(extent, extent * sqrt(2.0 * log(kept)) / 3.0 + 1.0 / 64.0);
 }`;
   const SPLAT_QUAD_VS = surfaceQuad ? `#version 300 es
@@ -937,7 +937,7 @@ ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + 
       gl_FragDepth = clamp(axial / u_surfaceDepthFar, 0.0, 1.0);
       if (u_surfaceAccum < 0.5) return;
     } else if (u_surfaceDepthPass == 2 && u_surfaceAccum > 0.5) {
-      if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.05 : g < v_color.a * ${surfaceDepthGapFill})) discard;
+      if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.05 : g < min(v_color.a * ${surfaceDepthGapFill}, ${surfaceDepthSolid}))) discard;
       float pixelDepth = (u_ortho > 0.5 ? 1.0 : axial) / u_focal;
       gl_FragDepth = clamp((axial + pixelDepth * 0.5) / u_surfaceDepthFar, 0.0, 1.0);
     } else if (u_surfaceDepthPass == 3) {
@@ -1197,7 +1197,7 @@ void main() {
     if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.5 : g < v_color.a * ${surfaceDepthCore})) discard;
     gl_FragDepth = clamp(axial / u_surfaceDepthFar, 0.0, 1.0);
   } else if (u_surfaceDepthPass == 2) {
-    if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.05 : g < v_color.a * ${surfaceDepthGapFill})) discard;
+    if (v_coverage == ${softMode} || v_color.a < 1.0 || (continuous ? surfaceAlpha <= 0.05 : g < min(v_color.a * ${surfaceDepthGapFill}, ${surfaceDepthSolid}))) discard;
     float pixelDepth = (u_ortho > 0.5 ? 1.0 : axial) / u_focal;
     gl_FragDepth = clamp((axial + pixelDepth * 0.5) / u_surfaceDepthFar, 0.0, 1.0);
   } else if (u_surfaceDepthPass == 3) {

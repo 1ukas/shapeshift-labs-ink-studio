@@ -390,8 +390,9 @@ pub fn coarsen(
         out_data[target + 9] = (scratch.g_c4[g] / count - dy * dz) as f32;
         out_data[target + 10] = v5 as f32;
         let footprint = (v0 + v3 + v5).max(MIN_FOOTPRINT);
-        out_data[target + 3] = if data[rep_at + 3] >= 1.0 {
-            1.0
+        let density = data[rep_at + 3];
+        out_data[target + 3] = if density >= 1.0 {
+            density
         } else {
             (-(-scratch.g_thick[g] / footprint).exp_m1()).min(MAX_ALPHA) as f32
         };
