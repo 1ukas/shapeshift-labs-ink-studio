@@ -24,8 +24,6 @@ export const levelTilesWgsl = /* wgsl */ `
 ${itemWgsl}
 const LEVELS: u32 = ${LEVELS}u;
 const LEAST_FOOTPRINT: f32 = 1e-12;
-// Normals that cancel out leave a rest of this size in 32 bits.
-const OPPOSED: f32 = 1e-6;
 const MOST_ALPHA: f32 = 0.99;
 const LIKE_A_SQUARE: f32 = 0.04;
 const FACING_BITS: u32 = 10u;
@@ -298,7 +296,7 @@ fn foldCell(index: u32) {
   let density = recAlpha(lead[6], lead[7]);
   let alpha = select(min(1.0 - exp(-thickness / max(traceOf(cov), LEAST_FOOTPRINT)), MOST_ALPHA), density, density >= 1.0);
   let facing = length(normals);
-  let isFacing = facing > OPPOSED * weights;
+  let isFacing = facing > 1e-12;
   let normal = select(vec3f(0.0), normals / facing, isFacing);
   let start = placed[first];
   var shape: Shape;
