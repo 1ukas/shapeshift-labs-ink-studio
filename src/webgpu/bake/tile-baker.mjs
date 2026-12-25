@@ -139,6 +139,7 @@ function createWorkspace(device, capacity) {
     counters: allocate('counters', COUNTERS.length * 4, STORAGE | COPY_DST | COPY_SRC),
     splats: allocate('splats', capacity.splats * SCHEMA.splatBytes, STORAGE | COPY_SRC | COPY_DST),
     owners: allocate('owners', capacity.splats * 4, STORAGE | COPY_SRC | COPY_DST),
+    readback: allocate('readback', capacity.readable * (SCHEMA.splatBytes + 4), COPY_DST | MAP_READ),
     report: allocate('report', COUNTERS.length * 4, COPY_DST | MAP_READ),
     memory: allocate('working memory', Math.max(tileWork.size, sampleWork.size, levelMemory(capacity.splats).size), STORAGE | COPY_SRC)
   };
@@ -146,6 +147,7 @@ function createWorkspace(device, capacity) {
   return { ...buffers, forTiles, forSamples, tileGroups: new WeakMap(), dispose: () => Object.values(buffers).forEach(buffer => buffer.destroy()) };
 }
 
+// `capacity` says how much of everything fits, `readable` how many splats `readLevel` hands out at once.
 // The working memory exists from the first bake after a `rest` until the next one.
 export async function createTileBaker(device, capacity) {
   const { STORAGE, COPY_DST } = GPUBufferUsage;
@@ -282,24 +284,71 @@ export async function createTileBaker(device, capacity) {
     ];
   }
 
-  // Bakes the splats whose centers lie inside bounds [x0, y0, z0, x1, y1, z1] into `splats`, which the next bake overwrites.
-  async function bake(scene, bounds, isPaced) {
+  // Points the stages at the splats whose centers lie inside bounds [x0, y0, z0, x1, y1, z1].
+  function aim(scene, bounds) {
     const { prims, world } = scene.buffers;
     const { params, heads, counters, splats, owners, forSamples } = workspace();
-    const tileGroups = tileGroupsOf(scene);
     const { words, ...sizes } = rowsWithin(scene, bounds);
     device.queue.writeBuffer(params, 0, writeParams(scene, bounds, capacity, sizes));
     const rows = upload('sample rows', words);
     const { candidates, settled, dabs, links, states } = forSamples;
     const groups = sampleStage.bind([params, prims, world, rows, candidates, settled, dabs, links, heads, states, , counters, , splats, owners]);
-    await submitRounds('Sample bake', 'open', isPaced,
-      ...samplePasses(groups, sizes.sampleCount),
-      encoder => { encoder.clearBuffer(counters); encoder.clearBuffer(heads); });
+    return {
+      groups,
+      tileGroups: tileGroupsOf(scene),
+      sampleCount: sizes.sampleCount,
+      clear: encoder => { encoder.clearBuffer(counters); encoder.clearBuffer(heads); },
+      release: () => rows.destroy()
+    };
+  }
+
+  // Bakes the splats inside the bounds into `splats`, which the next bake overwrites.
+  async function bake(scene, bounds, isPaced) {
+    const { groups, tileGroups, sampleCount, clear, release } = aim(scene, bounds);
+    await submitRounds('Sample bake', 'open', isPaced, ...samplePasses(groups, sampleCount), clear);
     await submit('Pack samples', pass => sampleStage.run(pass, groups, 'packSamples'));
     await submitRounds('Tile bake', 'next', isPaced, ...tilePasses(tileGroups));
     const { splats: count } = await submit('Pack tiles', pass => tileStage.run(pass, tileGroups[0], 'packSplats'));
-    rows.destroy();
+    release();
     return count;
+  }
+
+  // Bakes and reads the splats inside the bounds with one wait for the GPU, and starts over if that needs more rounds.
+  async function bakeAtOnce(scene, bounds, rounds = ROUNDS_PER_SUBMIT) {
+    const { readback, splats, owners } = workspace();
+    const { groups, tileGroups, sampleCount, clear, release } = aim(scene, bounds);
+    const [placeSamples, resolveDabs] = samplePasses(groups, sampleCount);
+    const [openFaces, divideTiles] = tilePasses(tileGroups);
+    const ownersAt = capacity.readable * SCHEMA.splatBytes;
+    const baked = submit('Bake at once', pass => {
+      placeSamples(pass);
+      for (let round = 0; round < rounds; round++) resolveDabs(pass);
+      sampleStage.run(pass, groups, 'packSamples');
+      openFaces(pass);
+      for (let round = 0; round < rounds; round++) divideTiles(pass, round);
+      tileStage.run(pass, tileGroups[0], 'packSplats');
+    }, clear, encoder => {
+      encoder.copyBufferToBuffer(splats, 0, readback, 0, ownersAt);
+      encoder.copyBufferToBuffer(owners, 0, readback, ownersAt, capacity.readable * 4);
+    });
+    const [state] = await Promise.allSettled([baked, readback.mapAsync(GPUMapMode.READ)]);
+    release();
+    try {
+      if (state.reason) throw state.reason;
+      const { open, next, splats: count } = state.value;
+      if (count > capacity.readable) throw new NoRoomError('GPU bake: no room to read all splats');
+      if (!open && !next) {
+        return {
+          count,
+          data: new Uint32Array(readback.getMappedRange(0, ownersAt), 0, count * SCHEMA.splatBytes / 4).slice(),
+          owners: new Uint32Array(readback.getMappedRange(ownersAt), 0, count).slice()
+        };
+      }
+    } finally {
+      readback.unmap();
+    }
+    if (rounds >= MOST_ROUNDS) throw new Error(`GPU bake: not done after ${rounds} rounds`);
+    return bakeAtOnce(scene, bounds, rounds * 4);
   }
 
   // Bakes everything inside bounds and hands it out by the tiles of `grid`: runs of splats per tile and level, and bounds per page.
@@ -309,9 +358,8 @@ export async function createTileBaker(device, capacity) {
     return { splats, owners, ...await levelTiles.arrange(grid, count, scene.opacities) };
   }
 
-  // Bakes a level, or a box of its tiles, in as few parts as fit into the buffers. `take` has to copy each part before its promise resolves.
-  async function bakeLevel(scene, grid, take, { box = wholeGrid(grid), isPaced = false } = {}) {
-    const mostSamples = isPaced ? PACED_SAMPLES : capacity.dabs * SAMPLES_PER_DAB;
+  // Bakes a box of tiles in as few parts as have room, one after the other.
+  async function inParts(scene, grid, box, mostSamples, bakePart) {
     const parts = [box];
     const level = boundsOf(grid, wholeGrid(grid));
     while (parts.length) {
@@ -323,7 +371,7 @@ export async function createTileBaker(device, capacity) {
         continue;
       }
       try {
-        await take(await bakeTiles(scene, bounds, grid, isPaced));
+        await bakePart(bounds);
       } catch (error) {
         if (!(error instanceof NoRoomError) || !halves) throw error;
         parts.push(...halves);
@@ -331,11 +379,21 @@ export async function createTileBaker(device, capacity) {
     }
   }
 
+  // Bakes a level, or a box of its tiles. `take` has to copy each part before its promise resolves.
+  const bakeLevel = (scene, grid, take, { box = wholeGrid(grid), isPaced = false } = {}) => (
+    inParts(scene, grid, box, isPaced ? PACED_SAMPLES : capacity.dabs * SAMPLES_PER_DAB, async bounds => take(await bakeTiles(scene, bounds, grid, isPaced)))
+  );
+
+  // Bakes a box of tiles and hands its splats out in plain memory, in no particular order.
+  const readLevel = (scene, grid, take, box) => (
+    inParts(scene, grid, box, capacity.readable * SAMPLES_PER_DAB, async bounds => take(await bakeAtOnce(scene, bounds)))
+  );
+
   function rest() {
     current?.levelTiles.dispose();
     current?.dispose();
     current = null;
   }
 
-  return { load, bakeLevel, rest };
+  return { load, bakeLevel, readLevel, rest };
 }
