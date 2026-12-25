@@ -878,9 +878,11 @@ export const rasterShader = (ray = false, local = false, contours = false, art =
   visibility = false, opaqueDepth = false, surface = false) =>
   camera(ray, local, contours, art, surface) + (local ? captureTransparency : '') + (pixelArea ? pixelAreaShader : '') + (surface ? surfaceIdWgsl : '') + /* wgsl */ `
 ${contours || surface ? `const screenDoor = array<f32,16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
+// An opacity of 1 + x opens the doors that x leaves shut.
 fn doorOpen(pixel: vec2f, opacity: f32) -> bool {
   let native = vec2u(pixel);
-  return (screenDoor[(native.x & 3u) + ((native.y & 3u) << 2u)] + .5) / 16.0 < opacity;
+  let door = (screenDoor[(native.x & 3u) + ((native.y & 3u) << 2u)] + .5) / 16.0;
+  return select(opacity > door, door >= opacity - 1.0, opacity > 1.0);
 }` : ''}
 ${contours ? 'override nativeGrid: bool = false;' : ''}
 @group(0) @binding(1) var<storage, read> ellipses: array<Ellipse>;
@@ -991,7 +993,7 @@ struct TileFragment {
 fn tileFragment(input: TileVertex) -> TileFragment {
   let gap = ${TILE_GAP_PIXELS} * vec2f(length(vec2f(dpdx(input.chart.x), dpdy(input.chart.x))), length(vec2f(dpdx(input.chart.y), dpdy(input.chart.y))));
   let beyond = abs(input.chart) - input.halves - ${TILE_OVERLAP};
-  if (any(beyond > gap) || (input.opacity < 1.0 && !doorOpen(input.position.xy, input.opacity))) { discard; }
+  if (any(beyond > gap) || (input.opacity != 1.0 && !doorOpen(input.position.xy, input.opacity))) { discard; }
   let pixelsBehind = select(0.0, ${TILE_GAP_DEPTH_PIXELS}.0, any(beyond > vec2f(0.0)));
   let sortDistance = input.distance * (1.0 + pixelsBehind / camera.viewport.z);
   let packedId = packSurfaceId(input.surfaceId & 255u, (input.surfaceId & 256u) != 0u);
@@ -1153,7 +1155,7 @@ fn fragment(input: Vertex) -> ${contours || surface ? 'Fragment' : preview ? 'Pr
   return Fragment(color*f32(open),vec4f(max(input.depth,0.0)*solid,input.shade*solid,0.0,solid),vec4f(cover-solid,0.0,0.0,cover));
   ` : surface ? `
   let doorAlpha = select(alpha, input.opacity, input.color.a >= 1.0);
-  if (doorAlpha < 1.0 && !doorOpen(input.position.xy, doorAlpha)) { discard; }
+  if (doorAlpha != 1.0 && !doorOpen(input.position.xy, doorAlpha)) { discard; }
   let packedId = packSurfaceId(input.surfaceId & 255u, (input.surfaceId & 256u) != 0u);
   let distance = max(discDistance(input.position.xy, input.plane, input.depth, input.planeReach), camera.clip.x);
   let isRim = input.color.a >= 1.0 && coverage < ${discCoreDensity};
