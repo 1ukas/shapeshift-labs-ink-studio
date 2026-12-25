@@ -17,6 +17,11 @@ export const SCHEMA = {
   "maskPolyStride": 8,
   "materialStride": 8,
   "configHeaderStride": 12,
+  "gpuPrimStride": 40,
+  "faceSourceStride": 8,
+  "sampleRowStride": 12,
+  "sampleSpanStride": 3,
+  "casterStride": 20,
   "opcodes": {
     "BOX": 1,
     "BALL": 2,
@@ -134,4 +139,34 @@ const RIPPLE_SHADOW: f32 = 0.3;
 const RIPPLE_SLANT: f32 = 0.4;
 const RIPPLE_WARP_FREQ: f32 = 0.15;
 const RIPPLE_WARP: f32 = 3.0;
+const NEAR_REACH: f32 = 0.1;
+const FACE_BOX: u32 = 0u;
+const FACE_EDGE: u32 = 1u;
+const FACE_CAP: u32 = 2u;
+const FACE_TUBE_SIDE: u32 = 3u;
+const FACE_TUBE_CAP: u32 = 4u;
+const FACE_FLIPPED: u32 = 8u;
+const ROW_BALL: u32 = 0u;
+const ROW_SPHERE: u32 = 1u;
+const ROW_BOX: u32 = 2u;
+const ROW_RING: u32 = 3u;
+const ROW_TORUS: u32 = 4u;
+const ROW_TUBE_RING: u32 = 5u;
+const ROW_EDGE: u32 = 6u;
+const ROW_CAP: u32 = 7u;
+const ROW_VAULT: u32 = 8u;
+const ROW_ARC: u32 = 9u;
+const ROW_GROUND: u32 = 10u;
+const ROW_FACE: u32 = 11u;
+const ROW_KIND: u32 = 15u;
+const OUTSIDE_TOOLS: u32 = 16u;
+const INSIDE_BASE: u32 = 32u;
+const CASTER_MARCHED: u32 = 0u;
+const CASTER_SHARP_BOX: u32 = 1u;
+const CASTER_ROUND_BOX: u32 = 2u;
+const CASTER_BALL: u32 = 3u;
+const CASTER_SEGMENT: u32 = 4u;
+const CASTER_OUTLINE: u32 = 5u;
+const CASTER_GROUND: u32 = 6u;
+const BLOCK: u32 = 8u;
 `;

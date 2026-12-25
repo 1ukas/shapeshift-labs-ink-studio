@@ -7,7 +7,11 @@ const SCHEMA_PATH = join(ROOT, 'crates/ink-bake/schema.json');
 const JS_OUT = join(ROOT, 'src/bake-schema.js');
 const RS_OUT = join(ROOT, 'crates/ink-bake/src/schema.rs');
 const WGSL_OUT = join(ROOT, 'src/webgpu/bake/schema.mjs');
-const CONSTANT_GROUPS = [['tileLayout', 'f32'], ['tileCounts', 'usize'], ['shading', 'f32']];
+const CONSTANT_GROUPS = [
+  ['tileLayout', 'f32'], ['tileCounts', 'usize'], ['shading', 'f32'],
+  ['gridReach', 'f64'], ['faceKinds', 'u32'], ['rowKinds', 'u32'], ['casterKinds', 'u32']
+];
+const isFloat = type => type.startsWith('f');
 const RECORD_JS_OUT = join(ROOT, 'src/splat-record.mjs');
 const RECORD_GLSL_OUT = join(ROOT, 'src/splat-record-glsl.mjs');
 const RECORD_WGSL_OUT = join(ROOT, 'src/splat-record-wgsl.mjs');
@@ -70,6 +74,11 @@ function renderRust(schema) {
     `pub const MASK_POLY_STRIDE: usize = ${schema.maskPolyStride};`,
     `pub const MATERIAL_STRIDE: usize = ${schema.materialStride};`,
     `pub const CONFIG_HEADER_STRIDE: usize = ${schema.configHeaderStride};`,
+    `pub const GPU_PRIM_STRIDE: usize = ${schema.gpuPrimStride};`,
+    `pub const FACE_SOURCE_STRIDE: usize = ${schema.faceSourceStride};`,
+    `pub const SAMPLE_ROW_STRIDE: usize = ${schema.sampleRowStride};`,
+    `pub const SAMPLE_SPAN_STRIDE: usize = ${schema.sampleSpanStride};`,
+    `pub const CASTER_STRIDE: usize = ${schema.casterStride};`,
     ''
   ];
   for (const [name, value] of Object.entries(schema.opcodes)) {
@@ -94,7 +103,7 @@ function renderRust(schema) {
   for (const [group, type] of CONSTANT_GROUPS) {
     lines.push('', `pub mod ${toScreamingSnake(group).toLowerCase()} {`);
     for (const [name, value] of Object.entries(schema[group])) {
-      lines.push(`    pub const ${toScreamingSnake(name)}: ${type} = ${type === 'f32' ? formatRsFloat(value) : value};`);
+      lines.push(`    pub const ${toScreamingSnake(name)}: ${type} = ${isFloat(type) ? formatRsFloat(value) : value};`);
     }
     lines.push('}');
   }
@@ -114,7 +123,7 @@ function renderWgsl(schema) {
     ...named('FLAG_', 'primFlags', 'u32'),
     ...named('CLAIM_', 'surfaceClaims', 'f32').filter(line => !line.includes('HASH_PRIME')),
     `const REC_ALPHA_SOLID: f32 = ${formatRsFloat(schema.splatRecord.alphaSolid)};`,
-    ...CONSTANT_GROUPS.flatMap(([group, type]) => named('', group, type === 'f32' ? 'f32' : 'u32'))
+    ...CONSTANT_GROUPS.flatMap(([group, type]) => named('', group, isFloat(type) ? 'f32' : 'u32'))
   ];
   const { magic, version, splatBytes, lodVoxels, opcodes, patterns, primFlags, tileLayout, tileCounts } = schema;
   return [

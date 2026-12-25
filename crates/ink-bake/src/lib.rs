@@ -1,7 +1,9 @@
 pub mod arena;
 pub mod claims;
 pub mod first_hit;
+pub mod gpu_scene;
 pub mod grid;
+pub mod moon_casters;
 pub mod post;
 pub mod record;
 pub mod schema;
@@ -15,9 +17,10 @@ use std::cell::RefCell;
 use arena::Arena;
 use claims::ClaimsState;
 use first_hit::{compute_first_hit, FirstHitPlane, FirstHitScratch};
+use gpu_scene::{Buffer, GpuScene};
 use grid::{FieldHit, SpatialGrid};
+use moon_casters::{AimedCasters, MoonCasters, MoonFrame};
 use post::PostScratch;
-use search_grid::{SearchGrid, MEMBER_WORDS};
 use sdf::{Material, Prim, Scene, INFINITE_SOLID_RADIUS};
 use shade::{shade_and_pack, BuilderNoise, Splats};
 use tiles::{is_tiled, TileBaker};
@@ -112,7 +115,10 @@ struct EngineState {
     part: PartitionScratch,
     level_meta: Vec<u32>,
     level_bounds: Vec<f64>,
-    search_grid: SearchGrid,
+    gpu_scene: GpuScene,
+    moon_casters: MoonCasters,
+    aimed_casters: AimedCasters,
+    buffers: Vec<Buffer>,
     scene: Option<Scene>,
     noise: Option<BuilderNoise>,
 }
@@ -127,7 +133,10 @@ impl EngineState {
             part: PartitionScratch::new(),
             level_meta: Vec::new(),
             level_bounds: Vec::new(),
-            search_grid: SearchGrid::new(),
+            gpu_scene: GpuScene::new(),
+            moon_casters: MoonCasters::new(),
+            aimed_casters: AimedCasters::new(),
+            buffers: Vec::new(),
             scene: None,
             noise: None,
         }
@@ -1051,33 +1060,49 @@ pub extern "C" fn claims_candidates_ptr() -> *const u32 {
     with_state(|state| state.bake.claims.layers.candidates_ptr())
 }
 
+impl EngineState {
+    fn show(&mut self, buffers: &[Buffer]) -> *const Buffer {
+        self.buffers.clear();
+        self.buffers.extend(buffers);
+        self.buffers.as_ptr()
+    }
+}
+
+// Prepares the loaded scene for a bake on the GPU. Null if the GPU cannot bake one of its shapes.
 #[no_mangle]
-pub extern "C" fn search_grid_build(members: *const u32, member_count: usize, dim_x: u32, dim_y: u32, dim_z: u32) {
-    let members = unsafe { std::slice::from_raw_parts(members, member_count * MEMBER_WORDS) };
-    with_state(|state| state.search_grid.build(members, [dim_x, dim_y, dim_z].map(|dim| dim as usize)));
+pub extern "C" fn gpu_scene_build() -> *const Buffer {
+    with_state(|state| {
+        let (Some(scene), Some(noise)) = (state.scene.as_ref(), state.noise.as_ref()) else {
+            return std::ptr::null();
+        };
+        if !state.gpu_scene.build(scene, noise) {
+            return std::ptr::null();
+        }
+        let buffers = state.gpu_scene.buffers(scene);
+        state.show(&buffers)
+    })
+}
+
+// Lists what throws a moon shadow in the loaded scene: the casters and their members.
+#[no_mangle]
+pub extern "C" fn moon_casters_build(regions: *const [f64; 6], region_count: usize) -> *const Buffer {
+    let regions = unsafe { std::slice::from_raw_parts(regions, region_count) };
+    with_state(|state| {
+        let Some(scene) = state.scene.as_ref() else {
+            return std::ptr::null();
+        };
+        state.moon_casters.build(scene, regions);
+        let buffers = [Buffer::of(&state.moon_casters.words), Buffer::of(&state.moon_casters.members)];
+        state.show(&buffers)
+    })
 }
 
 #[no_mangle]
-pub extern "C" fn search_grid_bricks_ptr() -> *const u32 {
-    with_state(|state| state.search_grid.bricks.as_ptr())
-}
-
-#[no_mangle]
-pub extern "C" fn search_grid_cells_ptr() -> *const u32 {
-    with_state(|state| state.search_grid.cells.as_ptr())
-}
-
-#[no_mangle]
-pub extern "C" fn search_grid_cells_len() -> usize {
-    with_state(|state| state.search_grid.cells.len())
-}
-
-#[no_mangle]
-pub extern "C" fn search_grid_items_ptr() -> *const u32 {
-    with_state(|state| state.search_grid.items.as_ptr())
-}
-
-#[no_mangle]
-pub extern "C" fn search_grid_items_len() -> usize {
-    with_state(|state| state.search_grid.items.len())
+pub extern "C" fn moon_casters_aim(casters: *const u32, word_count: usize, frame: *const MoonFrame) -> *const Buffer {
+    let (casters, frame) = unsafe { (std::slice::from_raw_parts(casters, word_count), &*frame) };
+    with_state(|state| {
+        state.aimed_casters.aim(casters, frame);
+        let buffers = [Buffer::of(&state.aimed_casters.words), Buffer::of(std::slice::from_ref(&state.aimed_casters.blocks))];
+        state.show(&buffers)
+    })
 }

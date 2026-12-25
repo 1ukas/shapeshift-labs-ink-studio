@@ -1,5 +1,5 @@
 use crate::arena::Arena;
-use crate::sdf::{Axes, Prim, PrimPayload, Scene, INFINITE_SOLID_RADIUS};
+use crate::sdf::{box_in_world, Prim, PrimPayload, Scene, INFINITE_SOLID_RADIUS};
 use crate::shade::BuilderNoise;
 use crate::BakeScratch;
 
@@ -199,33 +199,6 @@ fn prim_world_box(scene: &Scene, p: &Prim, reg: [f32; 6]) -> Option<[f32; 6]> {
         ]
     };
     if boxes_overlap(b, reg) { Some(b) } else { None }
-}
-
-pub fn local_box_to_world_aabb(bc: [f32; 3], axes: Option<Axes>, local: [f32; 6]) -> [f32; 6] {
-    let Some(ax) = axes else {
-        return [
-            bc[0] + local[0], bc[1] + local[1], bc[2] + local[2],
-            bc[0] + local[3], bc[1] + local[4], bc[2] + local[5],
-        ];
-    };
-    let mut out = [
-        f32::INFINITY, f32::INFINITY, f32::INFINITY,
-        f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY,
-    ];
-    for lx in [local[0], local[3]] {
-        for ly in [local[1], local[4]] {
-            for lz in [local[2], local[5]] {
-                let (wx, wy, wz) = ax.to_world(bc[0], bc[1], bc[2], lx, ly, lz);
-                if wx < out[0] { out[0] = wx; }
-                if wy < out[1] { out[1] = wy; }
-                if wz < out[2] { out[2] = wz; }
-                if wx > out[3] { out[3] = wx; }
-                if wy > out[4] { out[4] = wy; }
-                if wz > out[5] { out[5] = wz; }
-            }
-        }
-    }
-    out
 }
 
 fn project_box_uv(plane: &FirstHitPlane, b: [f32; 6]) -> Option<(usize, usize, usize, usize, f32)> {
@@ -662,7 +635,7 @@ fn emit_single_prim(
         PrimPayload::Ball { rx, ry, rz, is_sphere } if !has_bump => ItemKind::Ball { pi, rx, ry, rz, is_sphere },
         PrimPayload::Extrude { depth, rd, lo, hi, .. } if !has_bump => {
             let local_box = [lo[0] - rd, lo[1] - rd, -depth * 0.5, hi[0] + rd, hi[1] + rd, depth * 0.5];
-            let tighter = intersect_box(world_box, local_box_to_world_aabb(p.bc, p.axes, local_box));
+            let tighter = intersect_box(world_box, box_in_world(p, local_box.map(f64::from)).map(|v| v as f32));
             return push_item(scratch, plane, ItemKind::Extrude { pi, local_box }, tighter, reg, use_layer_neg, scene, false);
         }
         _ => ItemKind::Single(pi),

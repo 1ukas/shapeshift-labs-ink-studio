@@ -51,6 +51,11 @@ pub const PRIM_FLOAT_STRIDE: usize = 17;
 pub const MASK_POLY_STRIDE: usize = 8;
 pub const MATERIAL_STRIDE: usize = 8;
 pub const CONFIG_HEADER_STRIDE: usize = 12;
+pub const GPU_PRIM_STRIDE: usize = 40;
+pub const FACE_SOURCE_STRIDE: usize = 8;
+pub const SAMPLE_ROW_STRIDE: usize = 12;
+pub const SAMPLE_SPAN_STRIDE: usize = 3;
+pub const CASTER_STRIDE: usize = 20;
 
 pub const OP_BOX: u32 = 1;
 pub const OP_BALL: u32 = 2;
@@ -129,4 +134,46 @@ pub mod shading {
     pub const RIPPLE_SLANT: f32 = 0.4;
     pub const RIPPLE_WARP_FREQ: f32 = 0.15;
     pub const RIPPLE_WARP: f32 = 3.0;
+}
+
+pub mod grid_reach {
+    pub const NEAR_REACH: f64 = 0.1;
+}
+
+pub mod face_kinds {
+    pub const FACE_BOX: u32 = 0;
+    pub const FACE_EDGE: u32 = 1;
+    pub const FACE_CAP: u32 = 2;
+    pub const FACE_TUBE_SIDE: u32 = 3;
+    pub const FACE_TUBE_CAP: u32 = 4;
+    pub const FACE_FLIPPED: u32 = 8;
+}
+
+pub mod row_kinds {
+    pub const ROW_BALL: u32 = 0;
+    pub const ROW_SPHERE: u32 = 1;
+    pub const ROW_BOX: u32 = 2;
+    pub const ROW_RING: u32 = 3;
+    pub const ROW_TORUS: u32 = 4;
+    pub const ROW_TUBE_RING: u32 = 5;
+    pub const ROW_EDGE: u32 = 6;
+    pub const ROW_CAP: u32 = 7;
+    pub const ROW_VAULT: u32 = 8;
+    pub const ROW_ARC: u32 = 9;
+    pub const ROW_GROUND: u32 = 10;
+    pub const ROW_FACE: u32 = 11;
+    pub const ROW_KIND: u32 = 15;
+    pub const OUTSIDE_TOOLS: u32 = 16;
+    pub const INSIDE_BASE: u32 = 32;
+}
+
+pub mod caster_kinds {
+    pub const CASTER_MARCHED: u32 = 0;
+    pub const CASTER_SHARP_BOX: u32 = 1;
+    pub const CASTER_ROUND_BOX: u32 = 2;
+    pub const CASTER_BALL: u32 = 3;
+    pub const CASTER_SEGMENT: u32 = 4;
+    pub const CASTER_OUTLINE: u32 = 5;
+    pub const CASTER_GROUND: u32 = 6;
+    pub const BLOCK: u32 = 8;
 }

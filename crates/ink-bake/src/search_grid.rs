@@ -1,6 +1,8 @@
 use std::ops::Range;
 
-pub const MEMBER_WORDS: usize = 9;
+use crate::gpu_scene::{visits, Places};
+use crate::sdf::{join_boxes, Scene, INFINITE_SOLID_RADIUS, NOWHERE};
+
 const BRICK: usize = 8;
 const BRICK_CELLS: usize = BRICK * BRICK * BRICK;
 const RUN_HEADER: u32 = 2;
@@ -16,17 +18,6 @@ struct Member {
     high: [i32; 3],
 }
 
-impl Member {
-    fn read(words: &[u32]) -> Self {
-        let corner = |at: usize| [words[at] as i32, words[at + 1] as i32, words[at + 2] as i32];
-        Self { index: words[0], layer: words[1], is_negative: words[2] != 0, low: corner(3), high: corner(6) }
-    }
-
-    fn reaches_nothing(&self) -> bool {
-        (0..3).any(|i| self.high[i] < self.low[i])
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Run {
     layer: u32,
@@ -34,7 +25,10 @@ struct Run {
 }
 
 pub struct SearchGrid {
-    dims: [usize; 3],
+    pub origin: [f64; 3],
+    pub cell: f64,
+    pub dims: [usize; 3],
+    members: Vec<Member>,
     brick_count: u32,
     runs: Vec<Run>,
     cursor: Vec<u32>,
@@ -45,16 +39,56 @@ pub struct SearchGrid {
 
 impl SearchGrid {
     pub const fn new() -> Self {
-        Self { dims: [0; 3], brick_count: 0, runs: Vec::new(), cursor: Vec::new(), bricks: Vec::new(), cells: Vec::new(), items: Vec::new() }
+        Self { origin: [0.0; 3], cell: 1.0, dims: [0; 3], members: Vec::new(), brick_count: 0, runs: Vec::new(), cursor: Vec::new(), bricks: Vec::new(), cells: Vec::new(), items: Vec::new() }
     }
 
-    // For every cell: the members that reach it, in runs per layer.
-    pub fn build(&mut self, member_words: &[u32], dims: [usize; 3]) {
-        let members: Vec<Member> = member_words.chunks_exact(MEMBER_WORDS).map(Member::read).filter(|member| !member.reaches_nothing()).collect();
-        self.dims = dims;
+    // For every cell: the shapes whose distance can drop below `reach` inside it, in runs per layer.
+    pub fn build(&mut self, scene: &Scene, order: &[u32], places: &Places, reach: f64, cell: f64) {
+        let level = level_box(places, reach);
+        self.origin = [level[0], level[1], level[2]];
+        self.cell = cell;
+        self.dims = std::array::from_fn(|i| ((level[i + 3] - level[i]) / cell / BRICK as f64).ceil().max(1.0) as usize);
+        let mut members = std::mem::take(&mut self.members);
+        members.clear();
+        self.list_members(scene, order, places, reach, &mut members);
         self.place_bricks(&members);
         self.count_items(&members);
         self.write_items(&members);
+        self.members = members;
+    }
+
+    // Origin, cells per meter and bricks along each axis, as the shaders read them.
+    pub fn place(&self) -> [u32; 7] {
+        let [x, y, z] = self.origin.map(|v| (v as f32).to_bits());
+        let [columns, layers, rows] = self.dims.map(|dim| dim as u32);
+        [x, y, z, (1.0 / self.cell as f32).to_bits(), columns, layers, rows]
+    }
+
+    // Blends depend on the order inside a group, and a shape without end comes last unless it shares a group.
+    fn list_members(&self, scene: &Scene, order: &[u32], places: &Places, reach: f64, members: &mut Vec<Member>) {
+        let is_endless = |index: u32| scene.prims[index as usize].br > INFINITE_SOLID_RADIUS;
+        let group = |index: u32| scene.prims[index as usize].group;
+        for (layer, positives, negatives) in visits(scene, order) {
+            let mut add = |index: u32, is_negative: bool| members.extend(self.member(scene, places, reach, index, layer, is_negative));
+            if positives.windows(2).any(|pair| group(pair[0]) == group(pair[1]) && is_endless(pair[0]) != is_endless(pair[1])) {
+                positives.iter().for_each(|&index| add(index, false));
+            } else {
+                for endless in [false, true] {
+                    positives.iter().filter(|&&index| is_endless(index) == endless).for_each(|&index| add(index, false));
+                }
+            }
+            negatives.iter().for_each(|&index| add(index, true));
+        }
+    }
+
+    fn member(&self, scene: &Scene, places: &Places, reach: f64, index: u32, layer: u32, is_negative: bool) -> Option<Member> {
+        let place = &places[index as usize];
+        let pad = (reach + 2.0 * scene.prims[index as usize].k as f64 + place.sag) / place.slope;
+        let cell_of = |v: f64, axis: usize| ((v - self.origin[axis]) / self.cell).floor();
+        let low = std::array::from_fn(|i| cell_of(place.aabb[i] - pad, i).max(0.0) as i32);
+        let high = std::array::from_fn(|i| cell_of(place.aabb[i + 3] + pad, i).min((self.dims[i] * BRICK - 1) as f64) as i32);
+        let reaches_cells = place.is_real() && (0..3).all(|i| low[i] <= high[i]);
+        reaches_cells.then_some(Member { index, layer, is_negative, low, high })
     }
 
     fn place_bricks(&mut self, members: &[Member]) {
@@ -147,6 +181,17 @@ impl SearchGrid {
             }
         });
     }
+}
+
+fn level_box(places: &Places, reach: f64) -> [f64; 6] {
+    let far = INFINITE_SOLID_RADIUS as f64;
+    places.iter().fold(NOWHERE, |level, place| {
+        join_boxes(level, std::array::from_fn(|i| match place.aabb[i] {
+            low if i < 3 && low > -far => low - reach,
+            high if i >= 3 && high < far => high + reach,
+            _ => NOWHERE[i],
+        }))
+    })
 }
 
 #[inline(never)]

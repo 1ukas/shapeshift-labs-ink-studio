@@ -75,6 +75,11 @@
     "AGED": 7
   },
   "configHeaderStride": 12,
+  "gpuPrimStride": 40,
+  "faceSourceStride": 8,
+  "sampleRowStride": 12,
+  "sampleSpanStride": 3,
+  "casterStride": 20,
   "primFlags": {
     "NEG": 1,
     "WHOLE": 2,
@@ -131,5 +136,43 @@
     "rippleSlant": 0.4,
     "rippleWarpFreq": 0.15,
     "rippleWarp": 3
+  },
+  "gridReach": {
+    "nearReach": 0.1
+  },
+  "faceKinds": {
+    "faceBox": 0,
+    "faceEdge": 1,
+    "faceCap": 2,
+    "faceTubeSide": 3,
+    "faceTubeCap": 4,
+    "faceFlipped": 8
+  },
+  "rowKinds": {
+    "rowBall": 0,
+    "rowSphere": 1,
+    "rowBox": 2,
+    "rowRing": 3,
+    "rowTorus": 4,
+    "rowTubeRing": 5,
+    "rowEdge": 6,
+    "rowCap": 7,
+    "rowVault": 8,
+    "rowArc": 9,
+    "rowGround": 10,
+    "rowFace": 11,
+    "rowKind": 15,
+    "outsideTools": 16,
+    "insideBase": 32
+  },
+  "casterKinds": {
+    "casterMarched": 0,
+    "casterSharpBox": 1,
+    "casterRoundBox": 2,
+    "casterBall": 3,
+    "casterSegment": 4,
+    "casterOutline": 5,
+    "casterGround": 6,
+    "block": 8
   }
 }
