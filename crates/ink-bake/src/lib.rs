@@ -1,8 +1,10 @@
 pub mod arena;
+pub mod assets;
 pub mod claims;
 pub mod first_hit;
 pub mod gpu_scene;
 pub mod grid;
+pub mod ground;
 pub mod moon_casters;
 pub mod post;
 pub mod record;
@@ -15,10 +17,12 @@ pub mod tiles;
 use std::cell::RefCell;
 
 use arena::Arena;
+use assets::{evaluate, Expansion, Value};
 use claims::ClaimsState;
 use first_hit::{compute_first_hit, FirstHitPlane, FirstHitScratch};
 use gpu_scene::{Buffer, GpuScene};
 use grid::{FieldHit, SpatialGrid};
+use ground::{ground_heights, DeltaGrid, Deltas, GroundGrid, Rooms};
 use moon_casters::{AimedCasters, MoonCasters, MoonFrame};
 use post::PostScratch;
 use sdf::{Material, Prim, Scene, INFINITE_SOLID_RADIUS};
@@ -118,6 +122,10 @@ struct EngineState {
     gpu_scene: GpuScene,
     moon_casters: MoonCasters,
     aimed_casters: AimedCasters,
+    ground: Vec<f32>,
+    asset_programs: Vec<Vec<f64>>,
+    asset_leaves: Vec<f64>,
+    asset_summary: Vec<f64>,
     buffers: Vec<Buffer>,
     scene: Option<Scene>,
     noise: Option<BuilderNoise>,
@@ -136,6 +144,10 @@ impl EngineState {
             gpu_scene: GpuScene::new(),
             moon_casters: MoonCasters::new(),
             aimed_casters: AimedCasters::new(),
+            ground: Vec::new(),
+            asset_programs: Vec::new(),
+            asset_leaves: Vec::new(),
+            asset_summary: Vec::new(),
             buffers: Vec::new(),
             scene: None,
             noise: None,
@@ -1104,5 +1116,83 @@ pub extern "C" fn moon_casters_aim(casters: *const u32, word_count: usize, frame
         state.aimed_casters.aim(casters, frame);
         let buffers = [Buffer::of(&state.aimed_casters.words), Buffer::of(std::slice::from_ref(&state.aimed_casters.blocks))];
         state.show(&buffers)
+    })
+}
+
+// The heights of a ground grid, row by row. `delta_grid` may be null.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn ground_heights_build(
+    grid: *const GroundGrid,
+    stamps: *const f64,
+    stamp_floats: usize,
+    delta_grid: *const DeltaGrid,
+    deltas: *const f32,
+    delta_count: usize,
+    polys: *const u32,
+    poly_words: usize,
+    verts: *const f32,
+    vert_floats: usize,
+) -> *const f32 {
+    let (grid, stamps, deltas, rooms) = unsafe {
+        (
+            &*grid,
+            std::slice::from_raw_parts(stamps, stamp_floats),
+            delta_grid.as_ref().map(|grid| Deltas { grid, values: std::slice::from_raw_parts(deltas, delta_count) }),
+            Rooms { polys: std::slice::from_raw_parts(polys, poly_words), verts: std::slice::from_raw_parts(verts, vert_floats) },
+        )
+    };
+    with_state(|state| {
+        ground_heights(grid, stamps, deltas.as_ref(), &rooms, &mut state.ground);
+        state.ground.as_ptr()
+    })
+}
+
+// Keeps the program of an asset until `asset_program_drop`, and returns its number.
+#[no_mangle]
+pub extern "C" fn asset_program_keep(floats: *const f64, count: usize) -> usize {
+    let program = unsafe { std::slice::from_raw_parts(floats, count) }.to_vec();
+    with_state(|state| {
+        let free = state.asset_programs.iter().position(Vec::is_empty);
+        let id = free.unwrap_or(state.asset_programs.len());
+        if free.is_none() {
+            state.asset_programs.push(Vec::new());
+        }
+        state.asset_programs[id] = program;
+        id
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn asset_program_drop(id: usize) {
+    with_state(|state| state.asset_programs[id] = Vec::new());
+}
+
+// Expands an asset into single shapes: their numbers, then how many there are, what went wrong and the box around them.
+#[no_mangle]
+pub extern "C" fn asset_expand(id: usize, params: *const f64, param_floats: usize) -> *const Buffer {
+    let params = unsafe { std::slice::from_raw_parts(params, param_floats) };
+    with_state(|state| {
+        let leaves = std::mem::take(&mut state.asset_leaves);
+        let mut expansion = Expansion::new(&state.asset_programs[id], params, leaves);
+        let failure = expansion.run().err();
+        state.asset_summary.clear();
+        state.asset_summary.push(expansion.leaf_count as f64);
+        state.asset_summary.extend(failure.map_or([0.0; 5], |error| error.encoded()));
+        state.asset_summary.extend(expansion.span.as_flattened());
+        state.asset_leaves = expansion.leaves;
+        let buffers = [Buffer::of(&state.asset_leaves), Buffer::of(&state.asset_summary)];
+        state.show(&buffers)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn formula_value(steps: *const f64, step_floats: usize, params: *const f64, param_floats: usize) -> *const f64 {
+    let (steps, params) = unsafe { (std::slice::from_raw_parts(steps, step_floats), std::slice::from_raw_parts(params, param_floats)) };
+    let params: Vec<Value> = params.chunks_exact(2).map(|param| Value::of(param[0], param[1])).collect();
+    with_state(|state| {
+        state.asset_summary.clear();
+        state.asset_summary.extend(evaluate(steps, &params, &mut Vec::new()).encoded());
+        state.asset_summary.as_ptr()
     })
 }

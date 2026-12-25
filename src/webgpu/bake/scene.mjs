@@ -1,3 +1,4 @@
+import { placeValues } from '../../wasm-memory.mjs';
 import { SCHEMA } from './schema.mjs';
 
 export const PARAM_BYTES = 256;
@@ -59,16 +60,10 @@ export function writeTablePlaces(words, { offsets, pathCount, paletteCount, mask
   ], 40);
 }
 
-function place(wasm, values) {
-  const at = wasm.alloc(values.byteLength, values.BYTES_PER_ELEMENT) >>> 0;
-  new values.constructor(wasm.memory.buffer, at, values.length).set(values);
-  return at;
-}
-
 // What throws a moon shadow in the scene that is loaded in `wasm`, inside boxes [x0, y0, z0, x1, y1, z1].
 export function prepareMoonCasters(wasm, boxes) {
   wasm.reset();
-  const places = wasm.moon_casters_build(place(wasm, Float64Array.from(boxes.flat())), boxes.length);
+  const places = wasm.moon_casters_build(placeValues(wasm, Float64Array.from(boxes.flat())), boxes.length);
   const [casters, members] = viewsAt(wasm, places, [Uint32Array, Uint32Array]).map(view => view.slice());
   return { casters, members };
 }
@@ -76,8 +71,8 @@ export function prepareMoonCasters(wasm, boxes) {
 // Lays the casters out on the moon map of `frame`.
 export function aimCasters(wasm, casters, { origin, right, up, rayDir, texel, width, height, maxDepth }) {
   wasm.reset();
-  const frame = place(wasm, Float64Array.of(...origin, ...right, ...up, ...rayDir, texel, width, height, maxDepth));
-  const places = wasm.moon_casters_aim(place(wasm, casters), casters.length, frame);
+  const frame = placeValues(wasm, Float64Array.of(...origin, ...right, ...up, ...rayDir, texel, width, height, maxDepth));
+  const places = wasm.moon_casters_aim(placeValues(wasm, casters), casters.length, frame);
   const [words, [blocks]] = viewsAt(wasm, places, [Uint32Array, Uint32Array]);
   return { words: words.slice(), count: words.length / SCHEMA.casterStride, blocks };
 }

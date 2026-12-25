@@ -11,6 +11,7 @@ const CONSTANT_GROUPS = [
   ['tileLayout', 'f32'], ['tileCounts', 'usize'], ['shading', 'f32'],
   ['gridReach', 'f64'], ['faceKinds', 'u32'], ['rowKinds', 'u32'], ['casterKinds', 'u32']
 ];
+const LEVEL_GROUPS = ['groundStamps', 'assetParts', 'assetValues', 'assetParams', 'assetErrors', 'formulaOps'];
 const isFloat = type => type.startsWith('f');
 const RECORD_JS_OUT = join(ROOT, 'src/splat-record.mjs');
 const RECORD_GLSL_OUT = join(ROOT, 'src/splat-record-glsl.mjs');
@@ -100,7 +101,7 @@ function renderRust(schema) {
     else if (name.startsWith('hashPrime')) lines.push(`pub const ${rsName}: i32 = ${value};`);
     else lines.push(`pub const ${rsName}: f32 = ${formatRsFloat(value)};`);
   }
-  for (const [group, type] of CONSTANT_GROUPS) {
+  for (const [group, type] of [...CONSTANT_GROUPS, ...LEVEL_GROUPS.map(name => [name, 'u32'])]) {
     lines.push('', `pub mod ${toScreamingSnake(group).toLowerCase()} {`);
     for (const [name, value] of Object.entries(schema[group])) {
       lines.push(`    pub const ${toScreamingSnake(name)}: ${type} = ${isFloat(type) ? formatRsFloat(value) : value};`);
@@ -126,8 +127,9 @@ function renderWgsl(schema) {
     ...CONSTANT_GROUPS.flatMap(([group, type]) => named('', group, isFloat(type) ? 'f32' : 'u32'))
   ];
   const { magic, version, splatBytes, lodVoxels, opcodes, patterns, primFlags, tileLayout, tileCounts } = schema;
+  const levelGroups = Object.fromEntries(LEVEL_GROUPS.map(name => [name, schema[name]]));
   return [
-    `export const SCHEMA = ${JSON.stringify({ magic, version, splatBytes, lodVoxels, ...strides, opcodes, patterns, primFlags, tileLayout, tileCounts }, null, 2)};`,
+    `export const SCHEMA = ${JSON.stringify({ magic, version, splatBytes, lodVoxels, ...strides, opcodes, patterns, primFlags, tileLayout, tileCounts, ...levelGroups }, null, 2)};`,
     '',
     'export const schemaWgsl = /* wgsl */ `',
     ...lines,

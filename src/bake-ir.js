@@ -349,7 +349,6 @@ const BakeIR = (() => {
       extra.push(ir.half, ir.rise, ir.shift, ir.radius, ir.apexAngle, ir.thickness, ir.foot, ir.lift);
       pushAxes(extra, ir.ax);
     } else if (ir.opcode === OP.HEIGHTFIELD) {
-      if (ir.sampleHeight?.fill) ir.sampleHeight.fill();
       const pits = ir.pits || [];
       const h = ir.heights || [];
       const sb = ir.sampleBounds;
