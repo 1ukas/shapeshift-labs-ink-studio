@@ -140,6 +140,29 @@ function chunkBounds(data, chunk, bounds, radii, styles, coverageStride, softMod
   bounds[b + CHUNK_SIGMA + 2] = Math.sqrt(zz);
 }
 
+export function emptyPages(count) {
+  const pages = new Float64Array(count * PAGE_FIELDS);
+  for (let p = 7; p < pages.length; p += PAGE_FIELDS) pages[p] = -1;
+  return pages;
+}
+
+export function includePage(pages, p, source, s) {
+  if (source[s + 7] < 0) return;
+  if (pages[p + 7] < 0) {
+    for (let field = 0; field < PAGE_FIELDS; field++) pages[p + field] = source[s + field];
+    return;
+  }
+  for (const box of [0, PAGE_BOX]) {
+    for (let low = box; low < box + 3; low++) {
+      pages[p + low] = Math.min(pages[p + low], source[s + low]);
+      pages[p + low + 3] = Math.max(pages[p + low + 3], source[s + low + 3]);
+    }
+  }
+  for (const field of [6, 7, PAGE_SIGMA, PAGE_SIGMA + 1, PAGE_SIGMA + 2]) pages[p + field] = Math.max(pages[p + field], source[s + field]);
+  const kinds = pages[p + PAGE_KINDS], other = source[s + PAGE_KINDS];
+  pages[p + PAGE_KINDS] = ((kinds | other) & 3) | (kinds & other & 4);
+}
+
 function pageBounds(bounds, pages, row, chunks) {
   const first = row * CHUNKS_PER_ROW, last = Math.min(first + CHUNKS_PER_ROW, chunks), p = row * PAGE_FIELDS;
   let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity, half = 0, trace = -1;
