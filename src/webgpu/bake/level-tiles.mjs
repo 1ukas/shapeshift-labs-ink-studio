@@ -1,7 +1,7 @@
 import { splatRecordWGSL, splatRecordWriterWGSL } from '../../splat-record-wgsl.mjs';
 import { countersWgsl } from './counters.mjs';
 import { CELL_SLOTS, LEVELS, PAGE_FIELDS, PAGE_SPLATS, levelTilesWgsl } from './level-tiles.wgsl.mjs';
-import { ITEM_BYTES, createItemSorter, histogramBytes } from './radix.mjs';
+import { ITEM_BYTES, createItemSorter, createSortStage, histogramBytes } from './radix.mjs';
 import { SCHEMA } from './schema.mjs';
 import { createStage, layOut, mapValues } from './stage.mjs';
 
@@ -58,15 +58,20 @@ function listRuns(counts, detailCount) {
   return { tiles, pages: new Uint32Array(pages) };
 }
 
-export async function createLevelTiles(device, { capacity, memory, counters, splats, owners, submit }) {
+export async function createLevelStages(device) {
+  const [stage, sortStage] = await Promise.all([
+    createStage(device, 'Level tiles', splatRecordWGSL + splatRecordWriterWGSL + countersWgsl + levelTilesWgsl, KERNELS),
+    createSortStage(device)
+  ]);
+  return { stage, sortStage };
+}
+
+export function createLevelTiles(device, { stage, sortStage }, { capacity, memory, counters, splats, owners, submit }) {
   const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
   const allocate = (label, size, usage) => device.createBuffer({ label: `Level tiles ${label}`, size, usage });
   const { ranges } = levelMemory(capacity);
   const shared = mapValues(ranges, range => ({ buffer: memory, ...range }));
-  const [stage, sorter] = await Promise.all([
-    createStage(device, 'Level tiles', splatRecordWGSL + splatRecordWriterWGSL + countersWgsl + levelTilesWgsl, KERNELS),
-    createItemSorter(device, shared.items, shared.spare, shared.histogram)
-  ]);
+  const sorter = createItemSorter(device, sortStage, shared.items, shared.spare, shared.histogram);
   const params = allocate('params', LEVELS * PARAM_BYTES, UNIFORM | COPY_DST);
 
   function writeParams(grid, count) {
