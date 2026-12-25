@@ -25,44 +25,50 @@ export async function createMoonBaker(device) {
   const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
   const stage = await createStage(device, 'Moon bake', moonWgsl, KERNELS);
 
-  // Traces the first hit of every moon ray of `frame`. `scene` is one that the tile baker has loaded, `encodeAfter` takes the depths.
-  async function trace(scene, frame, aimed, encodeAfter) {
-    const stride = strideOf(frame.width);
-    const plane = packPlane(frame, stride, stride * frame.height, aimed.count);
+  const allocate = (label, size, usage) => device.createBuffer({ label: `Moon bake ${label}`, size: Math.max(PLANE_BYTES, size), usage });
+
+  function upload(label, words, usage = STORAGE) {
+    const buffer = allocate(label, words.byteLength, usage | COPY_DST);
+    device.queue.writeBuffer(buffer, 0, words);
+    return buffer;
+  }
+
+  // Lowers `depths` to the first hits on the casters of one scene, which the tile baker has loaded.
+  async function traceScene({ scene, aimed }, frame, stride, depths, isFirst) {
     const params = new Uint32Array(PARAM_BYTES / 4);
     writeTablePlaces(params, scene);
-
-    const allocate = (label, size, usage) => device.createBuffer({ label: `Moon bake ${label}`, size: Math.max(PLANE_BYTES, size), usage });
-    const upload = (label, words, usage = STORAGE) => {
-      const buffer = allocate(label, words.byteLength, usage | COPY_DST);
-      device.queue.writeBuffer(buffer, 0, words);
-      return buffer;
-    };
-    const planeBuffer = upload('plane', plane, UNIFORM);
-    const depths = allocate('depths', stride * frame.height * 4, STORAGE | COPY_SRC);
-    const buffers = [
-      upload('params', params, UNIFORM), scene.buffers.prims, scene.buffers.world,
-      upload('casters', aimed.words), upload('members', scene.members), depths, planeBuffer
-    ];
-    const groups = stage.bind(buffers);
+    const planeBuffer = upload('plane', packPlane(frame, stride, stride * frame.height, aimed.count), UNIFORM);
+    const own = [upload('params', params, UNIFORM), upload('casters', aimed.words), upload('members', scene.members), planeBuffer];
+    const [paramBuffer, casters, members] = own;
+    const groups = stage.bind([paramBuffer, scene.buffers.prims, scene.buffers.world, casters, members, depths, planeBuffer]);
 
     for (let first = 0; first === 0 || first < aimed.blocks; first += BLOCKS_PER_SUBMIT) {
       const end = Math.min(first + BLOCKS_PER_SUBMIT, aimed.blocks);
       device.queue.writeBuffer(planeBuffer, 68, Uint32Array.of(first, end));
       const encoder = device.createCommandEncoder({ label: 'Moon bake' });
       const pass = encoder.beginComputePass({ label: 'Moon bake' });
-      if (first === 0) stage.run(pass, groups, 'clear');
+      if (isFirst && first === 0) stage.run(pass, groups, 'clear');
       if (end > first) stage.run(pass, groups, 'trace', BLOCK_COLUMNS, Math.ceil((end - first) / BLOCK_COLUMNS));
       pass.end();
-      if (end === aimed.blocks) encodeAfter(encoder, { buffer: depths, bytesPerRow: stride * 4 });
       device.queue.submit([encoder.finish()]);
       if (end < aimed.blocks) await device.queue.onSubmittedWorkDone();
     }
-    buffers.filter(buffer => !Object.values(scene.buffers).includes(buffer)).forEach(buffer => buffer.destroy());
+    for (const buffer of own) buffer.destroy();
   }
 
-  // The depths as a texture that never leaves the GPU.
-  async function bake(scene, frame, aimed = aimCasters(scene.casters, frame)) {
+  // Traces the first hit of every moon ray of `frame` on any of the scenes. `encodeAfter` takes the depths.
+  async function trace(scenes, frame, encodeAfter) {
+    const stride = strideOf(frame.width);
+    const depths = allocate('depths', stride * frame.height * 4, STORAGE | COPY_SRC);
+    for (const [i, scene] of scenes.entries()) await traceScene(scene, frame, stride, depths, i === 0);
+    const encoder = device.createCommandEncoder({ label: 'Take moon depths' });
+    encodeAfter(encoder, { buffer: depths, bytesPerRow: stride * 4 });
+    device.queue.submit([encoder.finish()]);
+    depths.destroy();
+  }
+
+  // The depths as a texture that never leaves the GPU. Each of the scenes comes with its casters aimed at the frame.
+  async function bake(scenes, frame) {
     const size = [frame.width, frame.height];
     const texture = device.createTexture({
       label: 'Moon map',
@@ -70,7 +76,7 @@ export async function createMoonBaker(device) {
       format: 'r32float',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
     });
-    await trace(scene, frame, aimed, (encoder, depths) => encoder.copyBufferToTexture(depths, { texture }, size));
+    await trace(scenes, frame, (encoder, depths) => encoder.copyBufferToTexture(depths, { texture }, size));
     await device.queue.onSubmittedWorkDone();
     return texture;
   }
@@ -88,7 +94,7 @@ export async function createMoonBaker(device) {
   }
 
   const bakeDepths = (scene, frame) => read(frame.width, frame.height, target => (
-    trace(scene, frame, aimCasters(scene.casters, frame), (encoder, depths) => encoder.copyBufferToBuffer(depths.buffer, 0, target.buffer, 0, target.buffer.size))
+    trace([{ scene, aimed: aimCasters(scene.casters, frame) }], frame, (encoder, depths) => encoder.copyBufferToBuffer(depths.buffer, 0, target.buffer, 0, target.buffer.size))
   ));
 
   const readDepths = texture => read(texture.width, texture.height, target => {

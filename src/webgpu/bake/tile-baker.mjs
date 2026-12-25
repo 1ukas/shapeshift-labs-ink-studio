@@ -231,10 +231,10 @@ export async function createTileBaker(device, capacity) {
     return state;
   }
 
-  // Repeats rounds until nothing is left to do. A paced bake keeps its submits short, so that frames find room between them.
-  async function submitRounds(label, left, isPaced, encodeFirst, encodeRound, encodeBefore) {
+  // Repeats rounds until nothing is left to do, in submits so short that frames find room between them.
+  async function submitPaced(label, left, encodeFirst, encodeRound, encodeBefore) {
     let done = 0;
-    let rounds = isPaced ? 1 : ROUNDS_PER_SUBMIT;
+    let rounds = 1;
     let state;
     do {
       const from = performance.now();
@@ -243,7 +243,7 @@ export async function createTileBaker(device, capacity) {
         if (isFirst) encodeFirst(pass);
         for (const end = done + rounds; done < end; done++) encodeRound(pass, done);
       }, isFirst ? encodeBefore : undefined);
-      if (isPaced) rounds = performance.now() - from > PACED_SUBMIT_MS ? Math.max(1, rounds >> 1) : Math.min(ROUNDS_PER_SUBMIT, rounds * 2);
+      rounds = performance.now() - from > PACED_SUBMIT_MS ? Math.max(1, rounds >> 1) : Math.min(ROUNDS_PER_SUBMIT, rounds * 2);
     } while (state[left] && done < MOST_ROUNDS);
     if (state[left]) throw new Error(`GPU bake: ${label} is not done after ${done} rounds`);
   }
@@ -302,59 +302,69 @@ export async function createTileBaker(device, capacity) {
     };
   }
 
-  // Bakes the splats inside the bounds into `splats`, which the next bake overwrites.
-  async function bake(scene, bounds, isPaced) {
+  // Bakes the splats inside the bounds into `splats`, which the next bake overwrites, in many short submits.
+  async function bakePaced(scene, bounds) {
     const { groups, tileGroups, sampleCount, clear, release } = aim(scene, bounds);
-    await submitRounds('Sample bake', 'open', isPaced, ...samplePasses(groups, sampleCount), clear);
+    await submitPaced('Sample bake', 'open', ...samplePasses(groups, sampleCount), clear);
     await submit('Pack samples', pass => sampleStage.run(pass, groups, 'packSamples'));
-    await submitRounds('Tile bake', 'next', isPaced, ...tilePasses(tileGroups));
+    await submitPaced('Tile bake', 'next', ...tilePasses(tileGroups));
     const { splats: count } = await submit('Pack tiles', pass => tileStage.run(pass, tileGroups[0], 'packSplats'));
     release();
     return count;
   }
 
-  // Bakes and reads the splats inside the bounds with one wait for the GPU, and starts over if that needs more rounds.
-  async function bakeAtOnce(scene, bounds, rounds = ROUNDS_PER_SUBMIT) {
-    const { readback, splats, owners } = workspace();
+  async function withEnoughRounds(bakeWith) {
+    for (let rounds = ROUNDS_PER_SUBMIT; rounds <= MOST_ROUNDS; rounds *= 4) {
+      const baked = await bakeWith(rounds);
+      if (baked !== null) return baked;
+    }
+    throw new Error(`GPU bake: not done after ${MOST_ROUNDS} rounds`);
+  }
+
+  // Bakes the splats inside the bounds with one wait for the GPU. Gives their number, or null if that needs more rounds.
+  async function bakeAtOnce(scene, bounds, rounds, encodeAfter) {
     const { groups, tileGroups, sampleCount, clear, release } = aim(scene, bounds);
     const [placeSamples, resolveDabs] = samplePasses(groups, sampleCount);
     const [openFaces, divideTiles] = tilePasses(tileGroups);
-    const ownersAt = capacity.readable * SCHEMA.splatBytes;
-    const baked = submit('Bake at once', pass => {
+    const { open, next, splats } = await submit('Bake at once', pass => {
       placeSamples(pass);
       for (let round = 0; round < rounds; round++) resolveDabs(pass);
       sampleStage.run(pass, groups, 'packSamples');
       openFaces(pass);
       for (let round = 0; round < rounds; round++) divideTiles(pass, round);
       tileStage.run(pass, tileGroups[0], 'packSplats');
-    }, clear, encoder => {
+    }, clear, encodeAfter).finally(release);
+    return open || next ? null : splats;
+  }
+
+  // The same, with the splats in plain memory.
+  async function readAtOnce(scene, bounds, rounds) {
+    const { readback, splats, owners } = workspace();
+    const ownersAt = capacity.readable * SCHEMA.splatBytes;
+    const baking = bakeAtOnce(scene, bounds, rounds, encoder => {
       encoder.copyBufferToBuffer(splats, 0, readback, 0, ownersAt);
       encoder.copyBufferToBuffer(owners, 0, readback, ownersAt, capacity.readable * 4);
     });
-    const [state] = await Promise.allSettled([baked, readback.mapAsync(GPUMapMode.READ)]);
-    release();
+    const [baked] = await Promise.allSettled([baking, readback.mapAsync(GPUMapMode.READ)]);
     try {
-      if (state.reason) throw state.reason;
-      const { open, next, splats: count } = state.value;
+      if (baked.reason) throw baked.reason;
+      const count = baked.value;
+      if (count === null) return null;
       if (count > capacity.readable) throw new NoRoomError('GPU bake: no room to read all splats');
-      if (!open && !next) {
-        return {
-          count,
-          data: new Uint32Array(readback.getMappedRange(0, ownersAt), 0, count * SCHEMA.splatBytes / 4).slice(),
-          owners: new Uint32Array(readback.getMappedRange(ownersAt), 0, count).slice()
-        };
-      }
+      return {
+        count,
+        data: new Uint32Array(readback.getMappedRange(0, ownersAt), 0, count * SCHEMA.splatBytes / 4).slice(),
+        owners: new Uint32Array(readback.getMappedRange(ownersAt), 0, count).slice()
+      };
     } finally {
       readback.unmap();
     }
-    if (rounds >= MOST_ROUNDS) throw new Error(`GPU bake: not done after ${rounds} rounds`);
-    return bakeAtOnce(scene, bounds, rounds * 4);
   }
 
   // Bakes everything inside bounds and hands it out by the tiles of `grid`: runs of splats per tile and level, and bounds per page.
   async function bakeTiles(scene, bounds, grid, isPaced) {
     const { splats, owners, levelTiles } = workspace();
-    const count = await bake(scene, bounds, isPaced);
+    const count = isPaced ? await bakePaced(scene, bounds) : await withEnoughRounds(rounds => bakeAtOnce(scene, bounds, rounds));
     return { splats, owners, ...await levelTiles.arrange(grid, count, scene.opacities) };
   }
 
@@ -386,7 +396,7 @@ export async function createTileBaker(device, capacity) {
 
   // Bakes a box of tiles and hands its splats out in plain memory, in no particular order.
   const readLevel = (scene, grid, take, box) => (
-    inParts(scene, grid, box, capacity.readable * SAMPLES_PER_DAB, async bounds => take(await bakeAtOnce(scene, bounds)))
+    inParts(scene, grid, box, capacity.readable * SAMPLES_PER_DAB, async bounds => take(await withEnoughRounds(rounds => readAtOnce(scene, bounds, rounds))))
   );
 
   function rest() {
