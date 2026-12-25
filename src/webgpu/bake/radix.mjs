@@ -100,8 +100,9 @@ fn scatter(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index)
 `;
 
 // Sorts items by group and then by Morton code, and leaves the result in the first of the two buffers.
-export async function createItemSorter(device, items, spare, histogram) {
-  const stage = await createStage(device, 'Item sort', radixWgsl, { countBins: [0, 1, 3], scanBins: [0, 3], scatter: [0, 1, 2, 3] });
+export const createSortStage = device => createStage(device, 'Item sort', radixWgsl, { countBins: [0, 1, 3], scanBins: [0, 3], scatter: [0, 1, 2, 3] });
+
+export function createItemSorter(device, stage, items, spare, histogram) {
   const params = device.createBuffer({ label: 'Item sort passes', size: MOST_PASSES * PARAM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const groups = Array.from({ length: MOST_PASSES }, (_, i) => stage.bind([
     { buffer: params, offset: i * PARAM_BYTES, size: 16 }, ...(i % 2 ? [spare, items] : [items, spare]), histogram

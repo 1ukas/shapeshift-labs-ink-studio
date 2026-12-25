@@ -1,7 +1,7 @@
 import { splatRecordWGSL, splatRecordWriterWGSL } from '../../splat-record-wgsl.mjs';
 import { COUNTERS, LISTS, countersWgsl } from './counters.mjs';
 import { fieldWgsl } from './field.wgsl.mjs';
-import { createLevelTiles, levelMemory } from './level-tiles.mjs';
+import { createLevelStages, createLevelTiles, levelMemory } from './level-tiles.mjs';
 import { ROW_WORDS, SPAN_WORDS } from './sample-rows.mjs';
 import { BATCH, HASH_SLOTS, samplesWgsl } from './samples.wgsl.mjs';
 import { PARAM_BYTES, writeTablePlaces } from './scene.mjs';
@@ -11,7 +11,9 @@ import { createStage, layOut, mapValues } from './stage.mjs';
 import { DIVIDE_GROUPS, tilesWgsl } from './tiles.wgsl.mjs';
 
 const ROUNDS_PER_SUBMIT = 32;
-const MOST_SUBMITS = 16;
+const MOST_ROUNDS = 512;
+const PACED_SUBMIT_MS = 6;
+const PACED_SAMPLES = 1 << 18;
 const HALO = 1;
 const SAMPLES_PER_DAB = 0.85;
 const UPLOAD_WORDS = 1 << 20;
@@ -42,8 +44,6 @@ const SAMPLE_KERNELS = {
   packSamples: [0, 1, 2, 6, 9, 11, 13, 14]
 };
 const SAMPLE_BATCH = ['placeSamples', 'approachOwnShape', 'settleSamples', 'dropClaimed'];
-
-export const DEFAULT_CAPACITY = { faces: 1 << 19, patches: 1 << 20, samples: 1 << 23, tiles: 1 << 19, dabs: 7 << 19, splats: 7 << 19 };
 
 function writeParams(scene, bounds, capacity, { sampleCount, rowCount }) {
   const { offsets, grids, light, hasSun, sources, sourceWords } = scene;
@@ -125,68 +125,94 @@ function halve({ low, high }) {
   return [{ low, high: swap(high) }, { low: swap(low), high }];
 }
 
-export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
+function createWorkspace(device, capacity) {
   const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
-  const shared = schemaWgsl + countersWgsl + fieldWgsl + splatRecordWGSL + splatRecordWriterWGSL + shadeWgsl;
-  const [tileStage, sampleStage] = await Promise.all([
-    createStage(device, 'Tile bake', shared + tilesWgsl, TILE_KERNELS),
-    createStage(device, 'Sample bake', shared + samplesWgsl, SAMPLE_KERNELS)
-  ]);
-
   const allocate = (label, size, usage = STORAGE) => device.createBuffer({ label: `Tile bake ${label}`, size, usage });
-  const params = allocate('params', PARAM_BYTES, UNIFORM | COPY_DST);
-  const tiles = allocate('tiles', capacity.tiles * 24);
-  const heads = allocate('dab heads', HASH_SLOTS * 4, STORAGE | COPY_DST);
-  const counters = allocate('counters', COUNTERS.length * 4, STORAGE | COPY_DST | COPY_SRC);
-  const splats = allocate('splats', capacity.splats * SCHEMA.splatBytes, STORAGE | COPY_SRC | COPY_DST);
-  const owners = allocate('owners', capacity.splats * 4, STORAGE | COPY_SRC | COPY_DST);
-  const report = allocate('report', COUNTERS.length * 4, COPY_DST | MAP_READ);
   // The stages run one after the other, so they work in the same memory.
   const tileWork = layOut({ faces: capacity.faces * 80, patches: capacity.patches * 24, next: capacity.patches * 24, mixed: capacity.patches * 24,
     samples: capacity.samples * 4, sights: capacity.samples * 4, touching: capacity.samples * 4 });
   const sampleWork = layOut({ candidates: BATCH * 32, settled: BATCH * 32, dabs: capacity.dabs * 32, links: capacity.dabs * 4, states: capacity.dabs * 4 });
-  const memory = allocate('working memory', Math.max(tileWork.size, sampleWork.size, levelMemory(capacity.splats).size), STORAGE | COPY_SRC);
-  const [forTiles, forSamples] = [tileWork, sampleWork].map(({ ranges }) => mapValues(ranges, range => ({ buffer: memory, ...range })));
-  const owned = [params, tiles, heads, counters, splats, owners, report, memory];
+  const buffers = {
+    params: allocate('params', PARAM_BYTES, UNIFORM | COPY_DST),
+    tiles: allocate('tiles', capacity.tiles * 24),
+    heads: allocate('dab heads', HASH_SLOTS * 4, STORAGE | COPY_DST),
+    counters: allocate('counters', COUNTERS.length * 4, STORAGE | COPY_DST | COPY_SRC),
+    splats: allocate('splats', capacity.splats * SCHEMA.splatBytes, STORAGE | COPY_SRC | COPY_DST),
+    owners: allocate('owners', capacity.splats * 4, STORAGE | COPY_SRC | COPY_DST),
+    report: allocate('report', COUNTERS.length * 4, COPY_DST | MAP_READ),
+    memory: allocate('working memory', Math.max(tileWork.size, sampleWork.size, levelMemory(capacity.splats).size), STORAGE | COPY_SRC)
+  };
+  const [forTiles, forSamples] = [tileWork, sampleWork].map(({ ranges }) => mapValues(ranges, range => ({ buffer: buffers.memory, ...range })));
+  return { ...buffers, forTiles, forSamples, tileGroups: new WeakMap(), dispose: () => Object.values(buffers).forEach(buffer => buffer.destroy()) };
+}
 
-  function upload(label, words) {
-    const buffer = allocate(label, Math.max(ROW_WORDS * 4, words.byteLength), STORAGE | COPY_DST);
-    device.queue.writeBuffer(buffer, 0, words);
-    return buffer;
+// The working memory exists from the first bake after a `rest` until the next one.
+export async function createTileBaker(device, capacity) {
+  const { STORAGE, COPY_DST } = GPUBufferUsage;
+  const shared = schemaWgsl + countersWgsl + fieldWgsl + splatRecordWGSL + splatRecordWriterWGSL + shadeWgsl;
+  const [tileStage, sampleStage, levelStages] = await Promise.all([
+    createStage(device, 'Tile bake', shared + tilesWgsl, TILE_KERNELS),
+    createStage(device, 'Sample bake', shared + samplesWgsl, SAMPLE_KERNELS),
+    createLevelStages(device)
+  ]);
+  let current = null;
+
+  function workspace() {
+    if (!current) {
+      const space = createWorkspace(device, capacity);
+      const { memory, counters, splats, owners } = space;
+      current = { ...space, levelTiles: createLevelTiles(device, levelStages, { capacity: capacity.splats, memory, counters, splats, owners, submit }) };
+    }
+    return current;
   }
 
-  async function uploadInSteps(buffer, words, pause) {
-    for (let first = 0; first < words.length; first += UPLOAD_WORDS) {
-      await pause();
-      device.queue.writeBuffer(buffer, first * 4, words, first, Math.min(UPLOAD_WORDS, words.length - first));
+  function tileGroupsOf(scene) {
+    const { params, tiles, counters, splats, owners, forTiles, tileGroups } = workspace();
+    if (!tileGroups.has(scene)) {
+      const { prims, world, sources } = scene.buffers;
+      const { faces, patches, next, samples, sights, touching, mixed } = forTiles;
+      tileGroups.set(scene, [[patches, next], [next, patches]].map(sides => tileStage.bind(
+        [params, prims, world, faces, ...sides, samples, sights, touching, mixed, tiles, counters, sources, splats, owners]
+      )));
     }
+    return tileGroups.get(scene);
+  }
+
+  const allocateFor = (label, words) => device.createBuffer({ label: `Tile bake ${label}`, size: Math.max(ROW_WORDS * 4, words.byteLength), usage: STORAGE | COPY_DST });
+
+  function upload(label, words) {
+    const buffer = allocateFor(label, words);
+    device.queue.writeBuffer(buffer, 0, words);
+    return buffer;
   }
 
   // Takes what `prepareScene` made of a level. `opacities` lists an opacity from 0 to 255 for every owner.
   // `pause` runs before each step of the upload, and the load is given up when it throws.
   async function load(scene, { opacities = null, pause = () => {} } = {}) {
     const fade = opacities && upload('owner opacities', opacities);
-    const world = allocate('world', scene.world.byteLength, STORAGE | COPY_DST);
-    const [prims, sources] = [upload('shapes', scene.prims), upload('face sources', scene.sources)];
+    const lists = [scene.prims, scene.world, scene.sources];
+    const [prims, world, sources] = ['shapes', 'world', 'face sources'].map((label, i) => allocateFor(label, lists[i]));
     const buffers = [prims, world, sources, fade];
     const release = () => buffers.forEach(buffer => buffer?.destroy());
     try {
-      await uploadInSteps(world, scene.world, pause);
+      for (const [i, words] of lists.entries()) {
+        for (let first = 0; first < words.length; first += UPLOAD_WORDS) {
+          await pause();
+          device.queue.writeBuffer(buffers[i], first * 4, words, first, Math.min(UPLOAD_WORDS, words.length - first));
+        }
+      }
     } catch (error) {
       release();
       throw error;
     }
-    const { faces, patches, next, samples, sights, touching, mixed } = forTiles;
-    const tileGroups = [[patches, next], [next, patches]].map(lists => tileStage.bind(
-      [params, prims, world, faces, ...lists, samples, sights, touching, mixed, tiles, counters, sources, splats, owners]
-    ));
-    return { ...scene, buffers: { prims, world }, opacities: fade, tileGroups, dispose: release };
+    return { ...scene, buffers: { prims, world, sources }, opacities: fade, dispose: release };
   }
 
-  async function submit(label, timestampWrites, encodePass, encodeBefore, encodeAfter) {
+  async function submit(label, encodePass, encodeBefore, encodeAfter) {
+    const { counters, report } = workspace();
     const encoder = device.createCommandEncoder({ label });
     encodeBefore?.(encoder);
-    const pass = encoder.beginComputePass({ label, timestampWrites });
+    const pass = encoder.beginComputePass({ label });
     encodePass(pass);
     pass.end();
     encodeAfter?.(encoder);
@@ -203,94 +229,101 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     return state;
   }
 
-  const levelTiles = await createLevelTiles(device, { capacity: capacity.splats, memory, counters, splats, owners, submit });
-
-  // Repeats a pass of many rounds until nothing is left to do.
-  async function submitRounds(label, left, timestampWrites, encodePass, encodeBefore) {
-    let submits = 0;
+  // Repeats rounds until nothing is left to do. A paced bake keeps its submits short, so that frames find room between them.
+  async function submitRounds(label, left, isPaced, encodeFirst, encodeRound, encodeBefore) {
+    let done = 0;
+    let rounds = isPaced ? 1 : ROUNDS_PER_SUBMIT;
     let state;
     do {
-      const isFirst = submits++ === 0;
-      state = await submit(label, timestampWrites, pass => encodePass(pass, isFirst), isFirst ? encodeBefore : undefined);
-    } while (state[left] && submits < MOST_SUBMITS);
-    if (state[left]) throw new Error(`GPU bake: ${label} is not done after ${submits * ROUNDS_PER_SUBMIT} rounds`);
-    return submits;
+      const from = performance.now();
+      const isFirst = done === 0;
+      state = await submit(label, pass => {
+        if (isFirst) encodeFirst(pass);
+        for (const end = done + rounds; done < end; done++) encodeRound(pass, done);
+      }, isFirst ? encodeBefore : undefined);
+      if (isPaced) rounds = performance.now() - from > PACED_SUBMIT_MS ? Math.max(1, rounds >> 1) : Math.min(ROUNDS_PER_SUBMIT, rounds * 2);
+    } while (state[left] && done < MOST_ROUNDS);
+    if (state[left]) throw new Error(`GPU bake: ${label} is not done after ${done} rounds`);
   }
 
-  function encodeSamples(pass, groups, sampleCount, isFirst) {
-    const run = (name, count) => sampleStage.run(pass, groups, name, count);
-    if (isFirst) {
-      for (let first = 0; first < sampleCount; first += BATCH) {
-        run('openBatch', 1);
-        for (const name of SAMPLE_BATCH) run(name);
+  function samplePasses(groups, sampleCount) {
+    const run = (pass, name, count) => sampleStage.run(pass, groups, name, count);
+    return [
+      pass => {
+        for (let first = 0; first < sampleCount; first += BATCH) {
+          run(pass, 'openBatch', 1);
+          for (const name of SAMPLE_BATCH) run(pass, name);
+        }
+        run(pass, 'hashDabs');
+      },
+      pass => {
+        run(pass, 'openRound', 1);
+        run(pass, 'resolveDabs');
       }
-      run('hashDabs');
-    }
-    for (let round = 0; round < ROUNDS_PER_SUBMIT; round++) {
-      run('openRound', 1);
-      run('resolveDabs');
-    }
+    ];
   }
 
-  function encodeTiles(pass, tileGroups, isFirst) {
-    let side = isFirst ? 0 : 1;
-    const run = (name, count) => tileStage.run(pass, tileGroups[side], name, count);
-    const swap = () => {
-      run('advance', 1);
-      side = 1 - side;
-    };
-    if (isFirst) {
-      run('openFaces');
-      run('cutStrips');
-      swap();
-      run('cutPatches');
-    }
-    for (let round = 0; round < ROUNDS_PER_SUBMIT; round++) {
-      swap();
-      for (const name of ROUND) run(name);
-      run('divide', DIVIDE_GROUPS);
-    }
+  // Every round reads the patches that the one before it wrote, so the two lists swap sides.
+  function tilePasses(tileGroups) {
+    const run = (pass, side, name, count) => tileStage.run(pass, tileGroups[side], name, count);
+    return [
+      pass => {
+        run(pass, 0, 'openFaces');
+        run(pass, 0, 'cutStrips');
+        run(pass, 0, 'advance', 1);
+        run(pass, 1, 'cutPatches');
+      },
+      (pass, round) => {
+        const side = round % 2;
+        run(pass, 1 - side, 'advance', 1);
+        for (const name of ROUND) run(pass, side, name);
+        run(pass, side, 'divide', DIVIDE_GROUPS);
+      }
+    ];
   }
 
   // Bakes the splats whose centers lie inside bounds [x0, y0, z0, x1, y1, z1] into `splats`, which the next bake overwrites.
-  async function bake(scene, bounds, { timestampWrites } = {}) {
+  async function bake(scene, bounds, isPaced) {
     const { prims, world } = scene.buffers;
+    const { params, heads, counters, splats, owners, forSamples } = workspace();
+    const tileGroups = tileGroupsOf(scene);
     const { words, ...sizes } = rowsWithin(scene, bounds);
     device.queue.writeBuffer(params, 0, writeParams(scene, bounds, capacity, sizes));
     const rows = upload('sample rows', words);
     const { candidates, settled, dabs, links, states } = forSamples;
     const groups = sampleStage.bind([params, prims, world, rows, candidates, settled, dabs, links, heads, states, , counters, , splats, owners]);
-    const sampleSubmits = await submitRounds('Sample bake', 'open', timestampWrites?.samples,
-      (pass, isFirst) => encodeSamples(pass, groups, sizes.sampleCount, isFirst),
+    await submitRounds('Sample bake', 'open', isPaced,
+      ...samplePasses(groups, sizes.sampleCount),
       encoder => { encoder.clearBuffer(counters); encoder.clearBuffer(heads); });
-    await submit('Pack samples', timestampWrites?.pack, pass => sampleStage.run(pass, groups, 'packSamples'));
-    const tileSubmits = await submitRounds('Tile bake', 'next', timestampWrites?.tiles,
-      (pass, isFirst) => encodeTiles(pass, scene.tileGroups, isFirst));
-    const state = await submit('Pack tiles', timestampWrites?.finish, pass => tileStage.run(pass, scene.tileGroups[0], 'packSplats'));
+    await submit('Pack samples', pass => sampleStage.run(pass, groups, 'packSamples'));
+    await submitRounds('Tile bake', 'next', isPaced, ...tilePasses(tileGroups));
+    const { splats: count } = await submit('Pack tiles', pass => tileStage.run(pass, tileGroups[0], 'packSplats'));
     rows.destroy();
-    return { count: state.splats, splats, owners, submits: sampleSubmits + tileSubmits + 2, state, sampleCount: sizes.sampleCount };
+    return count;
   }
 
   // Bakes everything inside bounds and hands it out by the tiles of `grid`: runs of splats per tile and level, and bounds per page.
-  async function bakeTiles(scene, bounds, grid, { timestampWrites } = {}) {
-    const { count } = await bake(scene, bounds, { timestampWrites });
-    return { splats, owners, ...await levelTiles.arrange(grid, count, { opacities: scene.opacities, timestampWrites }) };
+  async function bakeTiles(scene, bounds, grid, isPaced) {
+    const { splats, owners, levelTiles } = workspace();
+    const count = await bake(scene, bounds, isPaced);
+    return { splats, owners, ...await levelTiles.arrange(grid, count, scene.opacities) };
   }
 
   // Bakes a level, or a box of its tiles, in as few parts as fit into the buffers. `take` has to copy each part before its promise resolves.
-  async function bakeLevel(scene, grid, take, box = wholeGrid(grid)) {
+  async function bakeLevel(scene, grid, take, { box = wholeGrid(grid), isPaced = false } = {}) {
+    const mostSamples = isPaced ? PACED_SAMPLES : capacity.dabs * SAMPLES_PER_DAB;
     const parts = [box];
     const level = boundsOf(grid, wholeGrid(grid));
     while (parts.length) {
       const part = parts.pop();
       const bounds = boundsOf(grid, part);
       const halves = halve(part);
-      if (halves && samplesWithin(scene, bounds, level) > capacity.dabs * SAMPLES_PER_DAB) {
+      if (halves && samplesWithin(scene, bounds, level) > mostSamples) {
         parts.push(...halves);
         continue;
       }
       try {
-        await take(await bakeTiles(scene, bounds, grid));
+        await take(await bakeTiles(scene, bounds, grid, isPaced));
       } catch (error) {
         if (!(error instanceof NoRoomError) || !halves) throw error;
         parts.push(...halves);
@@ -298,10 +331,11 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     }
   }
 
-  function dispose() {
-    levelTiles.dispose();
-    owned.forEach(buffer => buffer.destroy());
+  function rest() {
+    current?.levelTiles.dispose();
+    current?.dispose();
+    current = null;
   }
 
-  return { load, bake, bakeTiles, bakeLevel, dispose };
+  return { load, bakeLevel, rest };
 }
