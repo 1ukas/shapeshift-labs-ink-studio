@@ -13,7 +13,7 @@ const BUMP_STEP_SCALE = 0.8;
 const SEGMENT_FLOATS = 11;
 const DEPTH_SLICES = 1024;
 
-export const CASTER_WORDS = 20;
+const CASTER_WORDS = 20;
 export const CASTER = { MARCHED: 0, SHARP_BOX: 1, ROUND_BOX: 2, BALL: 3, SEGMENT: 4, OUTLINE: 5, GROUND: 6 };
 export const BLOCK = 8;
 

@@ -244,7 +244,7 @@ function hasFlatFaces(prim, prims) {
   return prims.slice(prim.children, prim.children + prim.tools + 1).every(child => hasFlatFaces(child, prims));
 }
 
-export const isTiled = (prim, prims) =>
+const isTiled = (prim, prims) =>
   (prim.flags & FLAG.TILE) !== 0 && (prim.flags & FLAG.WHOLE) === 0 && prim.k === 0 && prim.reach === 0 && hasFlatFaces(prim, prims);
 
 const facetsOfCircle = radius => Math.max(6, Math.ceil(Math.PI / Math.acos(radius / (radius + FACET_SAG))));
@@ -357,7 +357,7 @@ export function readShapes(packed) {
 }
 
 // Everything a shader needs to measure the distance to a shape. `tables` go into the world buffer behind it.
-export function packShapes({ ir, prims, derived }, tables = {}) {
+function packShapes({ ir, prims, derived }, tables = {}) {
   const { words, offsets } = joinWords({
     floats: ir.extras,
     derived: Float32Array.from(derived),
