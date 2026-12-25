@@ -49,10 +49,16 @@ const prebuiltNode = path.join(__dirname, 'dist', 'ink-studio.node.cjs');
 const playbackSource = path.join(__dirname, 'src', 'scene-replay.js');
 const playbackExports = 'mountSceneReplay, sampleReplayFrame, validateSceneReplay';
 const workerKit = new Set(['k0-math.js', 'k0-ownership.js', 'k1-stage.js', 'k3-shapes.js', 'k7-particles.js']);
-const workerFiles = () =>
+const soundKit = new Set([
+  'k0-math.js', 'p00-procedural.js', 'p04-take-timecode.js', 'p05-musical-timing.js', 'p06g-music-instruments.js', 'p06h-focus-track.js',
+  'pap-graph-types.js', 'par-audio-clock.js', 'par-audio-mixer-design.js', 'par-audio-mixer-processors.js', 'par-audio-mixer-sampling.js',
+  'par-audio-mixer-time.js', 'par-audio-mixer.js', 'par-audio-pcm-reader.js', 'par-audio-sample-kit-mix.js', 'par-audio-signal.js',
+  'par-audio-sound-controls.js', 'par-audio-sound-recipe.js'
+]);
+const filesWithKit = kit =>
   files().filter(file =>
     !['story-document.js', 'story-analysis.js', 'story-inventory.js'].includes(path.basename(file)) &&
-    (path.dirname(file) !== KIT_DIR || workerKit.has(path.basename(file)))
+    (path.dirname(file) !== KIT_DIR || kit.has(path.basename(file)))
   );
 const workerExports = 'makeBuilder, makeSculpt, KIT, BAKE_SCHEMA, BakeIR';
 
@@ -65,12 +71,16 @@ function bundle({ format = 'script', profile = 'development' } = {}) {
     return 'const InkScenePlayer = (() => {\n' + source + '\nreturn { ' + playbackExports + ' };\n})();\n';
   }
   if (profile === 'worker') {
-    const sources = workerFiles().map(read).join('\n');
+    const sources = filesWithKit(workerKit).map(read).join('\n');
     if (format === 'module') return sources + '\nexport { ' + workerExports + ' };\n';
     if (format === 'commonjs') return sources + '\nmodule.exports = { ' + workerExports + ' };\n';
     return sources;
   }
-  if (profile !== 'development' && profile !== 'bake') throw Error('Ink bundle profile must be development, bake, worker or playback');
+  if (profile === 'sound') {
+    if (format !== 'script') throw Error('The sound profile is a script for workers');
+    return filesWithKit(soundKit).map(read).join('\n');
+  }
+  if (profile !== 'development' && profile !== 'bake') throw Error('Ink bundle profile must be development, bake, worker, sound or playback');
   const inputs = files();
   const sources = (profile === 'bake' ? inputs.filter(file => !['story-document.js', 'story-analysis.js', 'story-inventory.js'].includes(path.basename(file)) &&
     (path.dirname(file) !== KIT_DIR || bakeKit.has(path.basename(file)))) : inputs)
