@@ -98,7 +98,7 @@
     }));
     if(jointPriority)for(const {sound} of jointPriority.windows)for(const id of sound.cues)
       check(cues.has(id),'Unknown spatial cue in joint priorities: '+id);
-    const emitters=table(config.emitters??{},128,'emitters').map(([name,row])=>{
+    const emitters=table(config.emitters??{},2048,'emitters').map(([name,row])=>{
       check(keys(row,['cue','at','gain','offset','radiation','propagation'])&&validRadiation(row.radiation)&&cues.has(row.cue)&&(row.at===undefined||selector(row.at))&&
         finite(row.gain??1,0,16)&&finite(row.offset??0,0,1e9),'Invalid audio emitter '+name);
       return { ...row,name,propagation:travel.settings(row.propagation) };
