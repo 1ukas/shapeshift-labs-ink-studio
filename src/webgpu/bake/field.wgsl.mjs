@@ -278,7 +278,8 @@ fn cellItems(grid: Grid, at: vec3f) -> vec2u {
   if (slot == NONE) { return vec2u(0u); }
   let inner = vec3u(cell & vec3i(7));
   let index = grid.cells + slot * 512u + (inner.x * 8u + inner.y) * 8u + inner.z;
-  return vec2u(world[index], world[index + 1u]) + grid.items;
+  let list = grid.items + world[index];
+  return vec2u(list + 1u, list + 1u + world[list]);
 }
 
 // A rival is found when it is less than the margin farther than the surface.
