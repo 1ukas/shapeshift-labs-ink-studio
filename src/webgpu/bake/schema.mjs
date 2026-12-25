@@ -74,6 +74,66 @@ export const SCHEMA = {
     "raise": 0,
     "ease": 1,
     "flatten": 2
+  },
+  "assetParts": {
+    "box": 0,
+    "ball": 1,
+    "lathe": 2,
+    "tube": 3,
+    "torus": 4,
+    "extrude": 5,
+    "arch": 6,
+    "taper": 7,
+    "moulding": 8,
+    "polar": 9,
+    "repeat": 10,
+    "mirror": 11,
+    "block": 12
+  },
+  "assetValues": {
+    "none": 0,
+    "number": 1,
+    "bool": 2,
+    "text": 3,
+    "formula": 4
+  },
+  "assetParams": {
+    "range": 0,
+    "choice": 1,
+    "switch": 2
+  },
+  "assetErrors": {
+    "none": 0,
+    "archWithoutDepth": 1,
+    "archTooLow": 2,
+    "taperAsCut": 3,
+    "repeatedPoint": 4,
+    "pathTurnsBack": 5,
+    "stretchTooShort": 6,
+    "emptyBox": 7,
+    "pathOutOfPlane": 8,
+    "paramOutOfRange": 9
+  },
+  "formulaOps": {
+    "pushNumber": 0,
+    "pushText": 1,
+    "pushParam": 2,
+    "negate": 3,
+    "not": 4,
+    "or": 5,
+    "and": 6,
+    "equal": 7,
+    "different": 8,
+    "atMost": 9,
+    "atLeast": 10,
+    "less": 11,
+    "more": 12,
+    "add": 13,
+    "subtract": 14,
+    "multiply": 15,
+    "divide": 16,
+    "min": 17,
+    "max": 18
   }
 };
 

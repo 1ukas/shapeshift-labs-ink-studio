@@ -183,3 +183,68 @@ pub mod ground_stamps {
     pub const EASE: u32 = 1;
     pub const FLATTEN: u32 = 2;
 }
+
+pub mod asset_parts {
+    pub const BOX: u32 = 0;
+    pub const BALL: u32 = 1;
+    pub const LATHE: u32 = 2;
+    pub const TUBE: u32 = 3;
+    pub const TORUS: u32 = 4;
+    pub const EXTRUDE: u32 = 5;
+    pub const ARCH: u32 = 6;
+    pub const TAPER: u32 = 7;
+    pub const MOULDING: u32 = 8;
+    pub const POLAR: u32 = 9;
+    pub const REPEAT: u32 = 10;
+    pub const MIRROR: u32 = 11;
+    pub const BLOCK: u32 = 12;
+}
+
+pub mod asset_values {
+    pub const NONE: u32 = 0;
+    pub const NUMBER: u32 = 1;
+    pub const BOOL: u32 = 2;
+    pub const TEXT: u32 = 3;
+    pub const FORMULA: u32 = 4;
+}
+
+pub mod asset_params {
+    pub const RANGE: u32 = 0;
+    pub const CHOICE: u32 = 1;
+    pub const SWITCH: u32 = 2;
+}
+
+pub mod asset_errors {
+    pub const NONE: u32 = 0;
+    pub const ARCH_WITHOUT_DEPTH: u32 = 1;
+    pub const ARCH_TOO_LOW: u32 = 2;
+    pub const TAPER_AS_CUT: u32 = 3;
+    pub const REPEATED_POINT: u32 = 4;
+    pub const PATH_TURNS_BACK: u32 = 5;
+    pub const STRETCH_TOO_SHORT: u32 = 6;
+    pub const EMPTY_BOX: u32 = 7;
+    pub const PATH_OUT_OF_PLANE: u32 = 8;
+    pub const PARAM_OUT_OF_RANGE: u32 = 9;
+}
+
+pub mod formula_ops {
+    pub const PUSH_NUMBER: u32 = 0;
+    pub const PUSH_TEXT: u32 = 1;
+    pub const PUSH_PARAM: u32 = 2;
+    pub const NEGATE: u32 = 3;
+    pub const NOT: u32 = 4;
+    pub const OR: u32 = 5;
+    pub const AND: u32 = 6;
+    pub const EQUAL: u32 = 7;
+    pub const DIFFERENT: u32 = 8;
+    pub const AT_MOST: u32 = 9;
+    pub const AT_LEAST: u32 = 10;
+    pub const LESS: u32 = 11;
+    pub const MORE: u32 = 12;
+    pub const ADD: u32 = 13;
+    pub const SUBTRACT: u32 = 14;
+    pub const MULTIPLY: u32 = 15;
+    pub const DIVIDE: u32 = 16;
+    pub const MIN: u32 = 17;
+    pub const MAX: u32 = 18;
+}
