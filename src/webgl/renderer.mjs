@@ -31,7 +31,7 @@ import { createSpriteReconstructionPipeline } from './sprite-reconstruction.mjs'
 import { createResources } from './resources.mjs';
 import { createTargets } from './targets.mjs';
 import { createSplatPipeline } from './pipeline.mjs';
-import { pixelShaderSources, scenePaletteSize, MAX_LAMPS, LIGHT_GRID, MAX_CELL_LIGHTS, SHELL_VIS_VECTORS } from './shaders.mjs';
+import { pixelShaderSources, scenePaletteSize, MAX_LAMPS, LIGHT_GRID, MAX_CELL_LIGHTS } from './shaders.mjs';
 import { createDepthSorter, makeCamera, cameraPose, withCameraPose, captureStreamingCamera } from './view.mjs';
 import { waterBackgroundShader } from './water-optics.mjs';
 import { createEnvironment } from './environment.mjs';
@@ -45,7 +45,6 @@ import { createViewerInput } from './viewer-input.mjs';
 const zero = new Float32Array(4);
 const empty = new Float32Array(0);
 const emptySpans = new Int32Array(0);
-const DEAD_SHELL_ROWS = new Uint32Array(512 * 8);
 const depthClearOne = new Float32Array([1]);
 const clearDepthDefault = new Float32Array([1, 0, 0, 1]);
 const clearOnes = new Float32Array([1, 1, 1, 1]);
@@ -288,9 +287,6 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const pbrUnit = 30;
     const surfaceNormalUnit = 5;
     const splatPaletteUnit = 6;
-    const pageFadeUnit = 17;
-    let pageFadeTable, pageFadeSource, pageFadeVersion;
-    let shellVisBuffer, shellVisSource, shellVisVersion;
     let surfaceNormalTable, surfaceNormalSource, surfaceNormalRows, surfaceNormalCount;
     let pbrRows, pbrTable, pbrRowSource, uploadedPbrRamps, pbrRest;
     let spriteLodTable, uploadedSpriteMask, spriteReconstructionPipeline;
@@ -315,7 +311,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
     const effectTimesScratch = new Float32Array(4), waterRainTimeScratch = new Float32Array(2), effectWindScratch = new Float32Array(4);
     const splatBaseUniforms = {
       u_data: 0, u_bones: 4, u_fine: 7, u_filterRows: filterUnit, u_instances: 15,
-      u_pageFade: pageFadeUnit, u_hasPageFade: 0, u_hasShellVis: 0, u_surfaceNormals: 0, u_surfaceNormalCount: 0, u_fineOn: 0, u_fpal: null, u_view: null,
+      u_surfaceNormals: 0, u_surfaceNormalCount: 0, u_fineOn: 0, u_fpal: null, u_view: null,
       u_proj: null, u_time: 0, u_scale: 1, u_ortho: 0,
       u_motionCadence: false, u_rainWind: null, u_motionWind: false,
       u_effectTimes: effectTimesScratch, u_waterAndRainTime: waterRainTimeScratch, u_effectWind: effectWindScratch,
@@ -1146,7 +1142,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       if (shader.footprints) footprintBinding.rebind();
       if (shader.gaussianMaterials) gaussianMaterialBinding.rebind();
       if (shader.pbr) pbrTable.bind();
-      if (!surfaceBufferMode && (shader.surfaceDepth || splatBaseUniforms.u_hasShellVis)) surfaceNormalTable.bind();
+      if (!surfaceBufferMode && shader.surfaceDepth) surfaceNormalTable.bind();
       viewportScratch[0] = width; viewportScratch[1] = height;
       const focal = height / 2 / options.tangent;
       if (options.proxy) { proxyGridScratch[0] = options.proxy.width / width; proxyGridScratch[1] = options.proxy.height / height; }
@@ -1988,18 +1984,6 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
           data.uploadRows(world.count * 8, chunks);
           if (uploadedPages.length) world.releaseUploadedPages?.(uploadedPages);
         } else data.upload(geometryData, world.count * (surfaceBufferMode ? 8 : 16), geometryDirty, Boolean(world.livePages));
-        if (usePageStream) {
-          const zeroes = world.takePendingZeroes?.() ?? emptyArray;
-          if (zeroes.length) {
-            data.bind();
-            for (const { page, offset, count } of zeroes) {
-              if (count > 0) {
-                gl.texSubImage2D(gl.TEXTURE_2D, 0, offset * 2, page, count * 2, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, DEAD_SHELL_ROWS.subarray(0, count * 8));
-              }
-              world.releasePageSlots?.(page);
-            }
-          }
-        }
         if (!raw && disabledViewColors !== 3 && facingAPI && world.surfaceData) {
           if (!facingPlans.has(world)) facingPlans.set(world, facingAPI.table(world,
             (settings, ramp) => facingSurface.prepareFacing(settings, world.pal, world.paletteRoles, ramp),
@@ -2318,49 +2302,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       shader.gaussianMaterials = !!gaussianMaterial;
       shader.pbr = !!pbr;
       gl.useProgram(shader.p);
-      const hasPageFade = Boolean(world.pageFadeActive && world.pageFade?.length);
-      if (hasPageFade) {
-        profileBegin('render.upload');
-        try {
-          pageFadeTable ??= table(512, pageFadeUnit, maxSize);
-          const version = world.pageFadeVersion ?? 0;
-          if (pageFadeSource !== world.pageFade || pageFadeVersion !== version) {
-            pageFadeTable.upload(world.pageFade, world.pageFade.length);
-            pageFadeSource = world.pageFade;
-            pageFadeVersion = version;
-          } else {
-            pageFadeTable.bind();
-          }
-        } finally {
-          profileEnd('render.upload');
-        }
-      }
-      const shellVisBytes = SHELL_VIS_VECTORS * 16;
-      const shellBits = world.shellVisibleBits;
-      const hasShellVis = Boolean(shellBits && shellBits.byteLength >= shellVisBytes);
-      if (dirty?.length && !surfaceDepth && !hasShellVis) surfaceNormalSource = null;
-      if (hasShellVis || shellVisBuffer) {
-        if (!shellVisBuffer) {
-          shellVisBuffer = resources.allocate('Buffer');
-          gl.bindBuffer(gl.UNIFORM_BUFFER, shellVisBuffer);
-          gl.bufferData(gl.UNIFORM_BUFFER, shellVisBytes, gl.DYNAMIC_DRAW);
-        }
-        gl.bindBufferBase(gl.UNIFORM_BUFFER, 1, shellVisBuffer);
-      }
-      if (hasShellVis) {
-        profileBegin('render.upload');
-        try {
-          const version = world.shellVisibleVersion ?? 0;
-          if (shellVisSource !== shellBits || shellVisVersion !== version) {
-            gl.bindBuffer(gl.UNIFORM_BUFFER, shellVisBuffer);
-            gl.bufferData(gl.UNIFORM_BUFFER, shellBits, gl.DYNAMIC_DRAW);
-            shellVisSource = shellBits;
-            shellVisVersion = version;
-          }
-        } finally {
-          profileEnd('render.upload');
-        }
-      }
+      if (dirty?.length && !surfaceDepth) surfaceNormalSource = null;
       const growth = world.grow ?? {};
       if (hasCadence) {
         effectTimesScratch[0] = motion.foliage; effectTimesScratch[1] = motion.cloth;
@@ -2385,8 +2327,6 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
       } finally {
         profileEnd('render.lights');
       }
-      splatBaseUniforms.u_hasPageFade = +hasPageFade;
-      splatBaseUniforms.u_hasShellVis = +hasShellVis;
       splatBaseUniforms.u_fineOn = +hasFine;
       splatBaseUniforms.u_fpal = pal;
       splatBaseUniforms.u_view = camera.view;
@@ -2424,7 +2364,7 @@ function createBackend(gl, toolkit, { specialize, reuseOrder, simpleOnly, surfac
         uploadSplatPalette(world.pal);
         shader.set(splatPaletteUniform);
       }
-      if (surfaceDepth || hasShellVis) {
+      if (surfaceDepth) {
         profileBegin('render.upload');
         try {
           shader.set(surfaceDepthUniforms(world, camera, dirty, frame.depthFar));

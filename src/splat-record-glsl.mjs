@@ -67,8 +67,4 @@ uint recColor(uint w6) {
   return w6 & REC_COLOR_MASK;
 }
 
-uint recShell(uint w7) {
-  return (w7 >> REC_SHELL_SHIFT) & REC_SHELL_MASK;
-}
-
 `;

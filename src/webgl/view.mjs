@@ -989,10 +989,10 @@ export function createDepthSorter() {
   sort.ensurePageCache = (count, styles, coverageStride, softMode) => {
     const chunks = Math.ceil(count / CHUNK);
     const rows = Math.ceil(chunks / CHUNKS_PER_ROW);
-    if (chunkCache.count === count && chunkCache.transByRow && chunkCache.pages?.length === rows * PAGE_FIELDS &&
-        chunkCache.styles === styles && chunkCache.coverageStride === coverageStride && chunkCache.softMode === softMode) {
-      return false;
-    }
+    const keepsPages = chunkCache.transByRow && chunkCache.pages && chunkCache.styles === styles &&
+      chunkCache.coverageStride === coverageStride && chunkCache.softMode === softMode;
+    if (keepsPages && chunkCache.count === count) return;
+    const { bounds, pages, transByRow } = chunkCache;
     chunkCache.count = count;
     chunkCache.styles = styles;
     chunkCache.coverageStride = coverageStride;
@@ -1002,8 +1002,13 @@ export function createDepthSorter() {
     chunkCache.pages = new Float64Array(rows * PAGE_FIELDS);
     for (let p = 7; p < chunkCache.pages.length; p += PAGE_FIELDS) chunkCache.pages[p] = -1;
     chunkCache.transByRow = new Array(rows).fill(null);
+    if (keepsPages) {
+      const kept = Math.min(rows, transByRow.length);
+      chunkCache.bounds.set(bounds.subarray(0, kept * CHUNKS_PER_ROW * CHUNK_FIELDS));
+      chunkCache.pages.set(pages.subarray(0, kept * PAGE_FIELDS));
+      for (let row = 0; row < kept; row++) chunkCache.transByRow[row] = transByRow[row];
+    }
     temporal.valid = staticCull.valid = dynamicCache.valid = false;
-    return true;
   };
   sort.ingestPage = (row, pageData, styles, coverageStride, softMode) => {
     if (!chunkCache.transByRow || row < 0 || row >= chunkCache.transByRow.length) return;

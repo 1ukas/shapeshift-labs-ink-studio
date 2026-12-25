@@ -19,7 +19,6 @@ export const scenePaletteSize = 64;
 export const MAX_LAMPS = 64;
 export const LIGHT_GRID = [16, 8, 16];
 export const MAX_CELL_LIGHTS = 8;
-export const SHELL_VIS_VECTORS = 256;
 
 // Reconstruct the sample on its pixel ray from a camera-space axial distance.
 const axialPosition = `
@@ -96,7 +95,7 @@ layout(location=4) in vec4 a_sfPlane;
 layout(location=5) in vec4 a_sfAxial;
 layout(location=6) in vec4 a_sfMeta;
 out vec2 v_d; out vec3 v_conic; out vec4 v_color; out float v_depth;
-flat out int v_coverage; flat out float v_pageFade;
+flat out int v_coverage;
 flat out vec4 v_surfacePlane; flat out vec2 v_surfaceAxial;
 ${surfaceBuffer ? 'flat out vec3 v_surfaceWorldNormal; flat out int v_swatch; flat out int v_selfLit;' : ''}
 flat out float v_ownerDepth;
@@ -109,7 +108,6 @@ ${surfaceBuffer ? placeTileGlsl : ''}
 void main() {
   if (a_sfBounds.z <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   v_conic = a_sfConic.xyz;
-  v_pageFade = a_sfConic.w;
   v_color = a_sfColor;
   v_surfacePlane = a_sfPlane;
   v_surfaceAxial = a_sfAxial.xy;
@@ -145,8 +143,6 @@ void main() {
   const SPLAT_VS = `#version 300 es
 precision highp float; precision highp int;
 ${surfaceBuffer ? 'uniform highp usampler2D u_data;\n' + splatRecordGLSL : 'uniform highp sampler2D u_data;'}
-uniform highp sampler2D u_pageFade; uniform float u_hasPageFade;
-flat out float v_pageFade;
 ${facingColors ? facingColors.splatVertexGLSL : ''}
 ${gaussianDegree !== undefined ? gaussianHarmonicGLSL(gaussianDegree) : ''}
 ${gaussianMaterials ? gaussianMaterialVertex : ''}
@@ -196,8 +192,6 @@ ${instances ? 'layout(location=2) in int a_instance; uniform highp sampler2D u_i
 ${footprints ? 'uniform highp sampler2D u_footprintRows,u_footprintParams; flat out vec4 v_footprintMap; flat out vec2 v_footprintStyle, v_footprintZ; flat out vec4 v_footprintPlane;' : ''}
 out vec2 v_d; out vec3 v_conic; out vec4 v_color; out float v_depth;
 ${surfaceBuffer ? '' : 'uniform highp sampler2D u_surfaceNormals; uniform int u_surfaceNormalCount;'}
-layout(std140) uniform ShellVis { uvec4 u_shellVis[${SHELL_VIS_VECTORS}]; };
-uniform float u_hasShellVis;
 uniform vec4 u_cutPlane;
 ${surfaceBuffer && !surfaceProject ? surfaceReachGlsl : ''}
 ${pointWarp ? `uniform int u_warpFirst;\n${pointWarp.glsl}` : ''}
@@ -295,7 +289,6 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     v_ownerDepth = 0.0;
     v_fm = v_ft = vec4(0.0);
     v_fk = -1.0;
-    v_pageFade = 0.0;
     ${stableDetail ? 'v_detailGeometry = v_detailTexture = 1.0;' : ''}
     gl_Position = vec4(bounds.xy + a_corner * (bounds.zw * 2.0 / u_viewport), 0.0, 1.0);
     return;
@@ -322,7 +315,6 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   int flags = (rec1.w & REC_FLAG_EMISSIVE) != 0u ? 2 : 0;
   int kind = 0;
   bool isTile = (rec1.w & REC_FLAG_TILE) != 0u && u_ortho < 0.5;
-  int shellSlot = int(recShell(rec1.w));
   vec3 recS = recScales(rec1.x, rec1.y);
   mat3 recB = mat3(1.0);
   vec3 packedNormal = vec3(0.0);
@@ -342,11 +334,6 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   packedNormal = (rec1.w & REC_FLAG_HAS_NORMAL) != 0u ? recB[2] : vec3(0.0);
   cov = recCov(recB, recS);`}
   if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0) || (u_gpuCull > 0.5 && alpha < 1.0) || ${instances ? 'instId == 0 && ' : ''}dot(u_cutPlane, vec4(pos, 1.0)) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-  if (u_hasShellVis > 0.5 && ${instances ? 'instId == 0 && ' : ''}shellSlot > 0) {
-    int shellIdx = shellSlot - 1;
-    uint shellWord = u_shellVis[shellIdx >> 7][(shellIdx >> 5) & 3];
-    if (((shellWord >> uint(shellIdx & 31)) & 1u) == 0u) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-  }
   if (authoredOpacity <= 0.0 || (u_gpuCull > 0.5 && authoredOpacity < 1.0)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -372,7 +359,6 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
       return;
     }
   }
-  v_pageFade = u_hasPageFade > 0.5 ${instances ? '&& instId == 0 ' : ''}? texelFetch(u_pageFade, ivec2((row >> 2) & 511, row >> 11), 0)[row & 3] : 0.0;
   v_paint = 0;
   float colorCode = float(recColor(rec1.z));
   vec4 t0 = vec4(pos, alpha);
@@ -385,16 +371,6 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
   if (isWarped && !warpPoint(spread.y < min(spread.x, spread.z), texelFetch(u_data, ivec2(col + 3, row), 0).xyz, pos, warpTurn, warpGrow, warpInk)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }` : ''}
   if (alpha <= 0.0 || (!u_preserveSceneY && pos.y < -30.0) || (u_gpuCull > 0.5 && alpha < 1.0) || ${instances ? 'instId == 0 && ' : ''}dot(u_cutPlane, vec4(pos, 1.0)) < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   ${surfaceDepth ? 'vec4 cachedSurfaceNormal = vec4(0.0); bool hasCachedSurfaceNormal = false;' : ''}
-  if (u_hasShellVis > 0.5 && ${instances ? 'instId == 0 && ' : ''}splatIndex < u_surfaceNormalCount) {
-    vec4 normalRecord = texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0);
-    ${surfaceDepth ? 'cachedSurfaceNormal = normalRecord; hasCachedSurfaceNormal = true;' : ''}
-    int shellSlot = int(normalRecord.w + 0.5);
-    if (shellSlot > 0) {
-      int shellIdx = shellSlot - 1;
-      uint shellWord = u_shellVis[shellIdx >> 7][(shellIdx >> 5) & 3];
-      if (((shellWord >> uint(shellIdx & 31)) & 1u) == 0u) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-    }
-  }
   vec4 t1 = texelFetch(u_data, ivec2(col + 1, row), 0);
   vec4 t2 = texelFetch(u_data, ivec2(col + 2, row), 0);
   int kraw = int(t2.w), flags = kraw / 16, kind = kraw - flags * 16;
@@ -421,17 +397,14 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
       }
     }
     ${surfaceDepth ? `if (u_cullBackfaces > 0.5 && splatIndex < u_surfaceNormalCount) {
-      if (!hasCachedSurfaceNormal) {
-        cachedSurfaceNormal = texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0);
-        hasCachedSurfaceNormal = true;
-      }
+      cachedSurfaceNormal = texelFetch(u_surfaceNormals, ivec2(splatIndex & 511, splatIndex >> 9), 0);
+      hasCachedSurfaceNormal = true;
       if (dot(cachedSurfaceNormal.xyz, pos - u_camPos) > u_scale * baseRadius + u_backfaceBias) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
       }
     }` : ''}
   }
-  v_pageFade = u_hasPageFade > 0.5 ${instances ? '&& instId == 0 ' : ''}? texelFetch(u_pageFade, ivec2((row >> 2) & 511, row >> 11), 0)[row & 3] : 0.0;
   ${spriteReconstruction ? `v_spriteLod=splatIndex<u_spriteLodCount
     ? int(texelFetch(u_spriteLod,ivec2((splatIndex&511)>>2,splatIndex>>9),0)[splatIndex&3]) : 0;` : ''}
   ${gaussianProxy ? `
@@ -615,7 +588,7 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     v_surfacePlane = vec4(normal, dot(normal, cam.xyz));
     v_surfaceAxial = vec2(-cam.z, 1e9);
     ${surfaceProject ? `sfBounds = vec4(cam.xy, tile.halves.y, cam.z);
-    sfConic = vec4(u * tile.halves.x, v_pageFade);
+    sfConic = vec4(u * tile.halves.x, 0.0);
     sfColor = v_color;
     sfPlane = v_surfacePlane;
     sfAxial = vec4(v_surfaceAxial, 0.0, 0.0);
@@ -868,7 +841,7 @@ ${environment ? '  v_envAxial = -cam.z;' : ''}
   ${textMask}
 ${surfaceProject ? `
   sfBounds = vec4(ndc, ext);
-  sfConic = vec4(v_conic, v_pageFade);
+  sfConic = vec4(v_conic, 0.0);
   sfColor = v_color;
   sfPlane = v_surfacePlane;
   sfAxial = vec4(v_surfaceAxial, v_depth, v_lit);
@@ -887,7 +860,7 @@ ${surfaceOrder ? surfaceOrderFragment : ''}
 ${spriteReconstruction ? `flat in int v_spriteLod; uniform vec2 u_spriteLodGrid;
 ${spriteReconstruction}` : ''}
 ${footprints ? 'uniform highp sampler2D u_footprintAtlas; uniform float u_footprintColumns; flat in vec4 v_footprintMap; flat in vec2 v_footprintStyle, v_footprintZ; flat in vec4 v_footprintPlane;' : ''}
-in vec2 v_d; in vec3 v_conic; in vec4 v_color; in float v_depth; flat in int v_coverage; flat in float v_pageFade;
+in vec2 v_d; in vec3 v_conic; in vec4 v_color; in float v_depth; flat in int v_coverage;
 ${surfaceDepth ? 'flat in vec4 v_surfacePlane; flat in vec2 v_surfaceAxial; uniform int u_surfaceDepthPass; uniform float u_surfaceDepthFar, u_surfaceAccum;' : ''}
 ${surfaceBuffer ? 'flat in vec3 v_surfaceWorldNormal; flat in int v_swatch; flat in int v_selfLit;' : ''}
 ${gaussianFilter ? 'uniform vec4 u_gaussianFilter; flat in vec4 v_gaussianX,v_gaussianY,v_gaussianZ; flat in float v_gaussianGain;' : ''}
@@ -970,12 +943,6 @@ ${masked ? maskUniforms + maskVaryings(textured).replaceAll('LOOK_IO','in') + ma
 ${water ? waterGLSL(airPockets, layered, atlas) + (portal ? '' : 'flat in float v_waterAxial;') : ''}
 ${gaussianFilter ? gaussianMath.glslArea : ''}
 void main(){
-  if (v_pageFade != 0.0) {
-    const float bayer[16] = float[16](0.0,8.0,2.0,10.0,12.0,4.0,14.0,6.0,3.0,11.0,1.0,9.0,15.0,7.0,13.0,5.0);
-    ivec2 bp = ivec2(gl_FragCoord.xy) & 3;
-    float b = (bayer[bp.x + (bp.y << 2)] + 0.5) / 16.0;
-    if (v_pageFade > 0.0 ? b >= v_pageFade : b < -v_pageFade) discard;
-  }
   ${surfaceOrder ? 'gl_FragDepth = gl_FragCoord.z;' : ''}
   ${spriteReconstruction ? 'if(!spriteGeometry(v_spriteLod,gl_FragCoord.xy*u_spriteLodGrid))discard;' : ''}
 ${ascii ? ascii.fsMain : ''}  float power = -0.5 * (v_conic.x * v_d.x * v_d.x + v_conic.z * v_d.y * v_d.y) - v_conic.y * v_d.x * v_d.y;
@@ -1265,7 +1232,7 @@ ${gaussianMaterials ? gaussianMaterialCoverage : ''}
 }`;
   const SURFACE_BUFFER_FS = surfaceBuffer ? `#version 300 es
 precision highp float; precision highp int;
-in vec2 v_d; in vec3 v_conic; in vec4 v_color; flat in int v_coverage; flat in float v_pageFade;
+in vec2 v_d; in vec3 v_conic; in vec4 v_color; flat in int v_coverage;
 flat in vec4 v_surfacePlane; flat in vec2 v_surfaceAxial;
 flat in vec3 v_surfaceWorldNormal; flat in int v_swatch; flat in int v_selfLit;
 uniform int u_surfaceDepthPass;
@@ -1284,10 +1251,6 @@ void main() {
   vec2 pixelStep = vec2(length(vec2(dFdx(v_d.x), dFdy(v_d.x))), length(vec2(dFdx(v_d.y), dFdy(v_d.y))));
   vec2 beyondTile = isTile ? abs(v_d) - v_conic.xy - ${TILE_OVERLAP} : vec2(0.0);
   if (isTile && any(greaterThan(beyondTile, u_surfaceDepthPass == 2 ? pixelStep * ${TILE_GAP_PIXELS} : vec2(0.0)))) discard;
-  if (v_pageFade != 0.0) {
-    float b = doorThreshold(gl_FragCoord.xy, u_viewport);
-    if (v_pageFade > 0.0 ? b >= v_pageFade : b < -v_pageFade) discard;
-  }
   float power = isTile ? 0.0 : -0.5 * (v_conic.x * v_d.x * v_d.x + v_conic.z * v_d.y * v_d.y) - v_conic.y * v_d.x * v_d.y;
   if (power > 0.0 || power < -4.5) discard;
   float g = v_color.a * exp(power);

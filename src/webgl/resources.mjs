@@ -78,10 +78,6 @@ export function createResources(gl, profile) {
           if (method?.startsWith('uniformMatrix')) setters[name] = value => gl[method](location, false, value);
           else if (method) setters[name] = value => gl[method](location, value);
         }
-        if (gl.getUniformBlockIndex && gl.uniformBlockBinding) {
-          const shellVisBlock = gl.getUniformBlockIndex(p, 'ShellVis');
-          if (shellVisBlock !== gl.INVALID_INDEX && shellVisBlock >= 0) gl.uniformBlockBinding(p, shellVisBlock, 1);
-        }
         release.set(p, () => gl.deleteProgram(p));
         results.push({
           p, u,

@@ -68,10 +68,6 @@ fn recColor(w6: u32) -> u32 {
   return w6 & REC_COLOR_MASK;
 }
 
-fn recShell(w7: u32) -> u32 {
-  return (w7 >> REC_SHELL_SHIFT) & REC_SHELL_MASK;
-}
-
 `;
 
 export const splatRecordWriterWGSL = /* wgsl */ `

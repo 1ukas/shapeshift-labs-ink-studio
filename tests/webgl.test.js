@@ -174,14 +174,3 @@ test('opted-in back-face culling drops only splats facing away from the eye', as
   assert.deepEqual(draw(false).sort(), [0, 1]);
   assert.deepEqual(draw(true), [0]);
 });
-
-test('splat shaders expose page-fade uniforms and complementary Bayer discard', async () => {
-  const { splatShaderSources } = await import('../src/webgl/shaders.mjs');
-  const { vertex, fragment } = splatShaderSources(null, null, { instances: true });
-  assert.match(vertex, /uniform highp sampler2D u_pageFade;/);
-  assert.match(vertex, /uniform float u_hasPageFade;/);
-  assert.match(vertex, /flat out float v_pageFade;/);
-  assert.match(vertex, /u_hasPageFade > 0\.5 && a_instance == 0/);
-  assert.match(fragment, /flat in float v_pageFade;/);
-  assert.match(fragment, /v_pageFade > 0\.0 \? b >= v_pageFade : b < -v_pageFade/);
-});

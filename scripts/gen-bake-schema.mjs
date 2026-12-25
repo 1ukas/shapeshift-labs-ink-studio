@@ -212,7 +212,6 @@ export function decodeAlpha(w6, w7) {
 
 export const decodeColor = w6 => w6 & ${r.colorMask};
 export const decodeOpacity = w7 => (w7 & ${r.opacityMask}) * ${1 / r.opacityMask};
-export const decodeShell = w7 => (w7 >>> ${r.shellShift}) & ${r.shellMask};
 export const decodeFlags = w7 => w7;
 export const isTileWord = w7 => (w7 & ${r.flagTile}) !== 0;
 export const isEmissiveWord = w7 => (w7 & ${r.flagEmissive}) !== 0;
@@ -227,10 +226,6 @@ export function setRecordAlpha(u32, base, alpha) {
 export function setRecordOpacity(u32, base, opacity) {
   const q = Math.max(0, Math.min(${r.opacityMask}, Math.round(opacity * ${r.opacityMask})));
   u32[base + ${r.meta}] = (u32[base + ${r.meta}] & ~${r.opacityMask}) | q;
-}
-
-export function setRecordShell(u32, base, shellSlot) {
-  u32[base + ${r.meta}] = (u32[base + ${r.meta}] & ~(${r.shellMask} << ${r.shellShift})) | ((shellSlot & ${r.shellMask}) << ${r.shellShift});
 }
 
 export function setRecordColor(u32, base, color) {
@@ -525,10 +520,6 @@ uint recColor(uint w6) {
   return w6 & REC_COLOR_MASK;
 }
 
-uint recShell(uint w7) {
-  return (w7 >> REC_SHELL_SHIFT) & REC_SHELL_MASK;
-}
-
 \`;
 `;
 }
@@ -603,10 +594,6 @@ fn recOpacity(w7: u32) -> f32 {
 
 fn recColor(w6: u32) -> u32 {
   return w6 & REC_COLOR_MASK;
-}
-
-fn recShell(w7: u32) -> u32 {
-  return (w7 >> REC_SHELL_SHIFT) & REC_SHELL_MASK;
 }
 
 \`;

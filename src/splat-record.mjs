@@ -58,7 +58,6 @@ export function decodeAlpha(w6, w7) {
 
 export const decodeColor = w6 => w6 & 16777215;
 export const decodeOpacity = w7 => (w7 & 255) * 0.00392156862745098;
-export const decodeShell = w7 => (w7 >>> 13) & 32767;
 export const decodeFlags = w7 => w7;
 export const isTileWord = w7 => (w7 & 256) !== 0;
 export const isEmissiveWord = w7 => (w7 & 2048) !== 0;
@@ -73,10 +72,6 @@ export function setRecordAlpha(u32, base, alpha) {
 export function setRecordOpacity(u32, base, opacity) {
   const q = Math.max(0, Math.min(255, Math.round(opacity * 255)));
   u32[base + 7] = (u32[base + 7] & ~255) | q;
-}
-
-export function setRecordShell(u32, base, shellSlot) {
-  u32[base + 7] = (u32[base + 7] & ~(32767 << 13)) | ((shellSlot & 32767) << 13);
 }
 
 export function setRecordColor(u32, base, color) {

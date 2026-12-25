@@ -1,5 +1,8 @@
 import { createResources } from './resources.mjs';
-import { LIGHT_GRID, MAX_CELL_LIGHTS, SHELL_VIS_VECTORS, splatShaderSources } from './shaders.mjs';
+import { LIGHT_GRID, MAX_CELL_LIGHTS, splatShaderSources } from './shaders.mjs';
+
+// Growing a buffer this large stalls the game, so the first view makes room for the ones after it.
+const PROJECTION_HEADROOM = 1.5;
 
 function plainVertex(source) {
   return source
@@ -15,12 +18,10 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
     const { vertex, fragment } = shaderSources(ascii, sampleCoverage, { coverageRules, stableDetail, airflow });
     const full = resources.program(vertex, fragment);
     const lightGridBytes = LIGHT_GRID[0] * LIGHT_GRID[1] * LIGHT_GRID[2] * MAX_CELL_LIGHTS;
-    for (const [binding, bytes] of [[0, lightGridBytes], [1, SHELL_VIS_VECTORS * 16]]) {
-      const buffer = resources.allocate('Buffer');
-      gl.bindBuffer(gl.UNIFORM_BUFFER, buffer);
-      gl.bufferData(gl.UNIFORM_BUFFER, bytes, gl.STATIC_DRAW);
-      gl.bindBufferBase(gl.UNIFORM_BUFFER, binding, buffer);
-    }
+    const lightGridBuffer = resources.allocate('Buffer');
+    gl.bindBuffer(gl.UNIFORM_BUFFER, lightGridBuffer);
+    gl.bufferData(gl.UNIFORM_BUFFER, lightGridBytes, gl.STATIC_DRAW);
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, lightGridBuffer);
     gl.bindBuffer(gl.UNIFORM_BUFFER, null);
     const variants = new Map();
     const surfacePairs = new Map();
@@ -459,7 +460,7 @@ export function createSplatPipeline(gl, { ascii, specialize = true, sampleCovera
         const total = instanceCount * SURFACE_BATCH_SIZE;
         surfaceProjection ??= createSurfaceProjection();
         if (surfaceProjection.capacity < total) {
-          const next = Math.max(total, Math.ceil(surfaceProjection.capacity * 1.5));
+          const next = Math.ceil(total * PROJECTION_HEADROOM);
           surfaceProjection.capacity = next;
           gl.bindBuffer(gl.ARRAY_BUFFER, surfaceProjection.buffer);
           gl.bufferData(gl.ARRAY_BUFFER, next * surfacePacketBytes, gl.STATIC_COPY);
