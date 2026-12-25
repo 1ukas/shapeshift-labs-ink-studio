@@ -4,7 +4,7 @@ import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsWGSL, tileFrameWGSL } from '../splat-tiles.mjs';
 import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
-import { coveredWgsl, drawnGroupBit, markWords, retestGroupBit, surfaceGroupSplats } from './gaussian-page-cull.mjs';
+import { coveredWgsl, drawnGroupBit, markWords, retestGroupBit, sides, surfaceGroupSplats, unseenSideWgsl } from './gaussian-page-cull.mjs';
 
 export const sortTile = 256;
 export const opaqueDepthTile = 4;
@@ -24,6 +24,7 @@ export const pagesBinding = (adapter, cullOpaque = false) => instanceBinding(ada
 
 export const pyramidBinding = 4;
 export const marksBinding = adapter => pagesBinding(adapter) + 1;
+export const facingsBinding = adapter => marksBinding(adapter) + 1;
 export const listing = { none: 0, seen: 1, uncovered: 2 };
 
 const discPlaneReach = 1.2;
@@ -385,6 +386,9 @@ fn loadPoint(index: u32) -> Point {
 const surfaceTargets = adapter => /* wgsl */ `
 ${coveredWgsl(pyramidBinding)}
 @group(0) @binding(${marksBinding(adapter)}) var<storage, read_write> marks: array<u32>;
+
+${unseenSideWgsl(facingsBinding(adapter))}
+var<workgroup> unseen: array<atomic<u32>, ${markWords}>;
 var<workgroup> seen: array<atomic<u32>, ${markWords}>;
 struct Strip { corners: u32, count: atomic<u32>, spare: vec2u }
 struct Draw { tiles: Strip, discs: Strip, loaded: atomic<u32> }
@@ -408,7 +412,10 @@ fn keptBefore(kind: u32, end: u32) -> u32 {
 const surfaceMain = adapter => /* wgsl */ `
 fn projectGroup(at: u32, lane: u32) {
   if (lane < 8u) { atomicStore(&kept[lane], 0u); }
-  if (lane < ${markWords}u) { atomicStore(&seen[lane], 0u); }
+  if (lane < ${markWords}u) {
+    atomicStore(&seen[lane], 0u);
+    atomicStore(&unseen[lane], 0u);
+  }
   if (lane == 0u) { atomicStore(&loaded, 0u); }
   workgroupBarrier();
   opacity = 1.0;
@@ -425,10 +432,16 @@ fn projectGroup(at: u32, lane: u32) {
     isDrawn = isSecond && wasSeen && (entry & ${drawnGroupBit}u) != 0u;
     isRetested = (entry & ${retestGroupBit}u) != 0u;
   }
+  ${adapter?.hidesBacks ? `if (isSecond && lane < ${sides}u && hidesBacks()) {
+    let splats = unseenSide(group, lane, eyePosition());
+    for (var word = 0u; word < ${markWords}u; word++) { atomicOr(&unseen[word], splats[word]); }
+  }
+  workgroupBarrier();` : ''}
+  let isTurnedAway = (atomicLoad(&unseen[lane / 32u]) & bit) != 0u;
   let source = group * ${surfaceGroupSplats}u + lane;
   var ellipse: Ellipse;
-  var isSeen = isDrawn;
-  if (source < identity.z && (wasSeen || phase.x != ${listing.seen}u) && (!isDrawn || isRetested)) {
+  var isSeen = isDrawn && !isTurnedAway;
+  if (source < identity.z && (wasSeen || phase.x != ${listing.seen}u) && (!isDrawn || isRetested) && !isTurnedAway) {
     atomicAdd(&loaded, 1u);
     var point = loadPoint(source, identity.x == ${0x080000}u);
     surfaceIndex = point.color & 255u;

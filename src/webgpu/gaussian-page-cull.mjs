@@ -8,6 +8,8 @@ export const drawnGroupBit = 2 ** 31;
 export const retestGroupBit = 2 ** 30;
 const pageGroups = pageSplats / surfaceGroupSplats;
 const boxBytes = 32;
+export const sides = 6;
+const sideBytes = 48;
 const settingsBytes = 16;
 const nowhere = '1e30';
 // A drawn splat that got hidden is noticed within this many frames.
@@ -55,6 +57,22 @@ fn isCovered(center: vec3f, extent: vec3f) -> bool {
     }
   }
   return true;
+}
+`;
+
+const sideStruct = `struct Side { low: vec3f, offset: f32, high: vec3f, spare: f32, splats: vec4u }
+struct Sides { center: vec3f, sides: array<Side, ${sides}> }`;
+
+// The splats of a group are sorted by the side they face. A side is unseen when the eye lies behind the planes of all its splats.
+export const unseenSideWgsl = binding => /* wgsl */ `
+${sideStruct}
+@group(0) @binding(${binding}) var<storage, read> facings: array<Sides>;
+fn unseenSide(group: u32, index: u32, eye: vec3f) -> vec4u {
+  let center = facings[group].center;
+  let side = facings[group].sides[index];
+  let toCenter = center - eye;
+  let nearest = dot(min(side.low * toCenter, side.high * toCenter), vec3f(1.0)) + side.offset;
+  return select(vec4u(0u), side.splats, nearest > 1e-4 * (1.0 + length(toCenter)));
 }
 `;
 
@@ -121,9 +139,34 @@ const boxShader = /* wgsl */ `
 ${splatRecordWGSL}
 struct Chunk { identity: vec4u, splats: array<array<u32, 8>> }
 struct Box { lo: vec3f, hi: vec3f }
+${sideStruct}
 @group(0) @binding(0) var<storage, read> chunk: Chunk;
 @group(0) @binding(1) var<storage, read> changed: array<u32>;
 @group(0) @binding(2) var<storage, read_write> boxes: array<Box>;
+@group(0) @binding(3) var<storage, read_write> facings: array<Sides>;
+
+fn sideOf(normal: vec3f) -> u32 {
+  let size = abs(normal);
+  let axis = select(select(2u, 1u, size.y >= size.z), 0u, size.x >= size.y && size.x >= size.z);
+  return axis * 2u + select(0u, 1u, normal[axis] < 0.0);
+}
+fn sortSides(group: u32, center: vec3f) {
+  var found: array<Side, ${sides}>;
+  for (var side = 0u; side < ${sides}u; side++) { found[side] = Side(vec3f(1.0), ${nowhere}, vec3f(-1.0), 0.0, vec4u(0u)); }
+  for (var i = 0u; i < ${surfaceGroupSplats}u; i++) {
+    let splat = chunk.splats[group * ${surfaceGroupSplats}u + i];
+    if (recAlpha(splat[6], splat[7]) <= 0.0 || (splat[7] & REC_FLAG_HAS_NORMAL) == 0u) { continue; }
+    let normal = recBasis(splat[3], splat[4])[2];
+    let at = vec3f(bitcast<f32>(splat[0]), bitcast<f32>(splat[1]), bitcast<f32>(splat[2]));
+    let radius = select(length(recScales(splat[4], splat[5])) * 1.001, 0.0, (splat[7] & REC_FLAG_TILE) != 0u);
+    let side = sideOf(normal);
+    found[side].low = min(found[side].low, normal);
+    found[side].high = max(found[side].high, normal);
+    found[side].offset = min(found[side].offset, dot(normal, at - center) - radius);
+    found[side].splats[i / 32u] |= 1u << (i % 32u);
+  }
+  facings[group] = Sides(center, found);
+}
 
 @compute @workgroup_size(${pageGroups})
 fn boxPage(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
@@ -142,6 +185,7 @@ fn boxPage(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) la
     box.hi = max(box.hi, at + reach);
   }
   boxes[group] = box;
+  sortSides(group, (box.lo + box.hi) * 0.5);
 }
 `;
 
@@ -162,13 +206,14 @@ export async function createPageCull(device, camera, pyramid) {
   ]);
   const settings = buffer('Gaussian group cull settings', settingsBytes, usage.UNIFORM | usage.COPY_DST);
   const changed = new Set();
-  let capacity = 0, turn = 0, boxes, states, listed, marks, banks, changedPages, binding;
-  const release = () => { for (const owned of [boxes, states, listed, marks, banks, changedPages]) owned?.destroy(); };
+  let capacity = 0, turn = 0, boxes, states, listed, marks, banks, facings, changedPages, binding;
+  const release = () => { for (const owned of [boxes, states, listed, marks, banks, facings, changedPages]) owned?.destroy(); };
 
   return {
     settings,
     get listed() { return listed; },
     get marks() { return marks; },
+    get facings() { return facings; },
     resize(pageCapacity) {
       release();
       changed.clear();
@@ -178,6 +223,7 @@ export async function createPageCull(device, camera, pyramid) {
       states = buffer('Gaussian group states', groups * 4, usage.STORAGE);
       listed = buffer('Gaussian listed groups', (1 + groups) * 4, usage.STORAGE | usage.COPY_SRC | usage.COPY_DST);
       marks = buffer('Gaussian seen splats', groups * markWords * 4, usage.STORAGE);
+      facings = buffer('Gaussian group sides', groups * (16 + sides * sideBytes), usage.STORAGE);
       banks = buffer('Gaussian page banks', capacity * 4, usage.STORAGE | usage.COPY_DST);
       changedPages = buffer('Gaussian changed pages', capacity * 4, usage.STORAGE | usage.COPY_DST);
       binding = device.createBindGroup({ layout, entries: [
@@ -196,7 +242,7 @@ export async function createPageCull(device, camera, pyramid) {
       device.queue.writeBuffer(changedPages, 0, Uint32Array.from(changed));
       pass.setPipeline(box);
       pass.setBindGroup(0, device.createBindGroup({ layout: box.getBindGroupLayout(0),
-        entries: [splats, changedPages, boxes].map((entry, at) => ({ binding: at, resource: { buffer: entry } })) }));
+        entries: [splats, changedPages, boxes, facings].map((entry, at) => ({ binding: at, resource: { buffer: entry } })) }));
       pass.dispatchWorkgroups(changed.size);
       changed.clear();
     },

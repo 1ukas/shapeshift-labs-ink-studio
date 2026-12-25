@@ -11,7 +11,7 @@ import { decodePackedGaussianChunk, inspectPackedGaussianChunk } from '../gaussi
 import { createGaussianDepthPyramid, gaussianGroupBounds, gaussianGroupBytes } from './gaussian-opaque-cull.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { createPageCull, surfaceGroupSplats } from './gaussian-page-cull.mjs';
-import { sortTile, mergeTile, instanceFloats, instanceBinding, listing, marksBinding, pagesBinding, projectionShader, pyramidBinding, sortingShader, mergeDepthShader,
+import { sortTile, mergeTile, instanceFloats, instanceBinding, facingsBinding, listing, marksBinding, pagesBinding, projectionShader, pyramidBinding, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
 
 const wordBytes = 4;
@@ -246,6 +246,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   });
   const noInstances = buffer('Empty Gaussian instance table', instanceTableBytes(0), usage.STORAGE);
   const noPages = buffer('Empty Gaussian page selection', 2 * wordBytes, usage.STORAGE);
+  const noFacings = surface && buffer('Empty Gaussian group sides', 512, usage.STORAGE);
   const noMarks = surface && buffer('Empty Gaussian marks', wordBytes, usage.STORAGE);
 
   const maxStorage = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
@@ -719,7 +720,8 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       ...(adapterUniforms && { 5: adapterUniforms }),
       [instanceBinding(pointAdapter)]: chunk.instances ?? noInstances,
       [pagesBinding(pointAdapter)]: isListed ? pageCull.listed : noPages,
-      [marksBinding(pointAdapter)]: isListed ? pageCull.marks : noMarks };
+      [marksBinding(pointAdapter)]: isListed ? pageCull.marks : noMarks,
+      [facingsBinding(pointAdapter)]: isListed ? pageCull.facings : noFacings };
     const binding = device.createBindGroup({ layout: surfaceProject.getBindGroupLayout(0), entries: [
       ...Object.entries(buffers).map(([slot, buffer]) => ({ binding: Number(slot), resource: { buffer } })),
       { binding: pyramidBinding, resource: depthPyramid.view }, ...adapterBindings] });
@@ -1417,6 +1419,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     noPages.destroy();
     if (surface) {
       noMarks.destroy();
+      noFacings.destroy();
       emptySurfaceDraw.destroy();
       pageCull.dispose();
     }
