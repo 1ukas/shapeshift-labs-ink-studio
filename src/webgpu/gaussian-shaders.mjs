@@ -20,12 +20,13 @@ const raySlotMask = '0x7fffffffu';
 const instanceSwapVectors = 8;
 export const instanceFloats = 4 * (10 + instanceSwapVectors);
 export const instanceBinding = (adapter, cullOpaque = false) => (cullOpaque ? 8 : 6) + (adapter?.textureViews?.length ?? 0);
-export const pagesBinding = (adapter, cullOpaque = false) => instanceBinding(adapter, cullOpaque) + 1;
 
 export const pyramidBinding = 4;
-export const marksBinding = adapter => pagesBinding(adapter) + 1;
+export const listedBinding = adapter => instanceBinding(adapter) + 1;
+export const marksBinding = adapter => listedBinding(adapter) + 1;
 export const facingsBinding = adapter => marksBinding(adapter) + 1;
-export const listing = { none: 0, seen: 1, uncovered: 2 };
+export const listing = { none: 0, seen: 1, uncovered: 2, waiting: 3 };
+const drawnEntry = '0xffffffff';
 
 const discPlaneReach = 1.2;
 const discCoreDensity = 0.55;
@@ -280,12 +281,7 @@ struct Instances {
   identity: vec4u,
   records: array<Instance>,
 }
-struct Pages {
-  count: u32,
-  list: array<u32>,
-}
 @group(0) @binding(${instanceBinding(adapter, cullOpaque)}) var<storage, read> instances: Instances;
-@group(0) @binding(${pagesBinding(adapter, cullOpaque)}) var<storage, read> pages: Pages;
 
 ${surface ? `fn instancePoint(index: u32) -> SurfacePoint {
   var lo = 0u;
@@ -385,17 +381,21 @@ fn loadPoint(index: u32) -> Point {
 
 const surfaceTargets = adapter => /* wgsl */ `
 ${coveredWgsl(pyramidBinding)}
+struct Listed { count: u32, waiting: atomic<u32>, groups: array<u32> }
+@group(0) @binding(${listedBinding(adapter)}) var<storage, read_write> listed: Listed;
 @group(0) @binding(${marksBinding(adapter)}) var<storage, read_write> marks: array<u32>;
 
 ${unseenSideWgsl(facingsBinding(adapter))}
 var<workgroup> unseen: array<atomic<u32>, ${markWords}>;
 var<workgroup> seen: array<atomic<u32>, ${markWords}>;
 struct Strip { corners: u32, count: atomic<u32>, spare: vec2u }
-struct Draw { tiles: Strip, discs: Strip, loaded: atomic<u32> }
+struct Draw { tiles: Strip, discs: Strip, loaded: atomic<u32>, taken: atomic<u32> }
 @group(0) @binding(3) var<storage, read_write> draw: Draw;
 @group(1) @binding(0) var<uniform> phase: vec4u;
 var<workgroup> loaded: atomic<u32>;
 var<workgroup> first: vec2u;
+var<workgroup> fits: bool;
+var<workgroup> isWaiting: bool;
 var<workgroup> groupTotal: u32;
 var<workgroup> kept: array<atomic<u32>, 8>;
 fn keptBefore(kind: u32, end: u32) -> u32 {
@@ -408,7 +408,7 @@ fn keptBefore(kind: u32, end: u32) -> u32 {
 }
 `;
 
-// Tiles fill the ellipses from the front and discs from the back.
+// Tiles fill the ellipses from the front and discs from the back. A listed group without room waits for the next round of the same frame.
 const surfaceMain = adapter => /* wgsl */ `
 fn projectGroup(at: u32, lane: u32) {
   if (lane < 8u) { atomicStore(&kept[lane], 0u); }
@@ -419,14 +419,14 @@ fn projectGroup(at: u32, lane: u32) {
   if (lane == 0u) { atomicStore(&loaded, 0u); }
   workgroupBarrier();
   opacity = 1.0;
-  let isSecond = phase.x == ${listing.uncovered}u;
+  let isSecond = phase.x >= ${listing.uncovered}u;
   let bit = 1u << (lane % 32u);
   var group = at;
   var wasSeen = false;
   var isDrawn = false;
   var isRetested = false;
   if (phase.x != ${listing.none}u) {
-    let entry = pages.list[at];
+    let entry = listed.groups[at];
     group = entry & ${retestGroupBit - 1}u;
     wasSeen = (marks[group * ${markWords}u + lane / 32u] & bit) != 0u;
     isDrawn = isSecond && wasSeen && (entry & ${drawnGroupBit}u) != 0u;
@@ -457,15 +457,21 @@ fn projectGroup(at: u32, lane: u32) {
   if (isVisible) { atomicOr(&kept[kind * 4u + lane / 32u], 1u << (lane % 32u)); }
   workgroupBarrier();
   storageBarrier();
-  if (isSecond && lane < ${markWords}u) { marks[group * ${markWords}u + lane] = atomicLoad(&seen[lane]); }
   if (lane == 0u) {
     let counts = vec2u(keptBefore(0u, ${surfaceGroupSplats}u), keptBefore(1u, ${surfaceGroupSplats}u));
     atomicAdd(&draw.loaded, atomicLoad(&loaded));
-    if (counts.x > 0u) { first.x = atomicAdd(&draw.tiles.count, counts.x); }
-    if (counts.y > 0u) { first.y = atomicAdd(&draw.discs.count, counts.y); }
+    let total = counts.x + counts.y;
+    fits = total == 0u || atomicAdd(&draw.taken, total) + total <= arrayLength(&ellipses);
+    if (!fits) { atomicStore(&listed.waiting, 1u); }
+    if (fits && counts.x > 0u) { first.x = atomicAdd(&draw.tiles.count, counts.x); }
+    if (fits && counts.y > 0u) { first.y = atomicAdd(&draw.discs.count, counts.y); }
   }
-  workgroupBarrier();
-  if (isVisible) {
+  let hasRoom = workgroupUniformLoad(&fits);
+  if (lane < ${markWords}u && phase.x != ${listing.none}u && isSecond == hasRoom) {
+    marks[group * ${markWords}u + lane] = select(0u, atomicLoad(&seen[lane]), isSecond);
+  }
+  if (lane == 0u && isSecond && hasRoom) { listed.groups[at] = ${drawnEntry}u; }
+  if (isVisible && hasRoom) {
     let rank = first[kind] + keptBefore(kind, lane);
     ellipses[select(rank, arrayLength(&ellipses) - 1u - rank, kind == 1u)] = ellipse;
   }
@@ -476,9 +482,15 @@ fn projectGroup(at: u32, lane: u32) {
 @compute @workgroup_size(${surfaceGroupSplats})
 fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) workers: vec3u, @builtin(local_invocation_index) lane: u32) {
   identity = select(chunk.identity, instances.identity, instances.identity.w > 0u);
-  if (lane == 0u) { groupTotal = select((identity.z + ${surfaceGroupSplats - 1}u) / ${surfaceGroupSplats}u, pages.count, phase.x != ${listing.none}u); }
+  if (lane == 0u) {
+    groupTotal = (identity.z + ${surfaceGroupSplats - 1}u) / ${surfaceGroupSplats}u;
+    if (phase.x != ${listing.none}u) { groupTotal = select(0u, listed.count, phase.x != ${listing.waiting}u || atomicLoad(&listed.waiting) != 0u); }
+  }
   let total = workgroupUniformLoad(&groupTotal);
-  for (var i = group.x; i < total; i += workers.x) { projectGroup(i, lane); }
+  for (var i = group.x; i < total; i += workers.x) {
+    if (lane == 0u) { isWaiting = phase.x != ${listing.waiting}u || listed.groups[i] != ${drawnEntry}u; }
+    if (workgroupUniformLoad(&isWaiting)) { projectGroup(i, lane); }
+  }
 }
 `;
 
@@ -733,22 +745,14 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (lane == 0u) { atomicStore(&visible, 0u); }
   workgroupBarrier();
   identity = ${packed ? 'chunk.identity' : 'select(chunk.identity, instances.identity, instances.identity.w > 0u)'};
-  ${packed ? '' : `
-  let hasPages = pages.count > 0u;
-  let drawn = select(identity.z, pages.count, hasPages);
-  var source = id.x;
-  `}
   var depth: f32;
   var ellipse: Ellipse;
-  if (id.x < ${packed ? 'identity.z' : 'drawn'}) {
-    ${packed ? '' : `if (hasPages) { source = pages.list[id.x / ${pageSplats}u] * ${pageSplats}u + id.x % ${pageSplats}u; }`}
-    if (${packed ? 'true' : 'source < identity.z'}) {
-      var point = loadPoint(${packed ? 'id.x' : 'source'});
-      ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
-      let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
-      depth = -xyz.z;
-      ellipse = project(point, xyz, depth);
-    }
+  if (id.x < identity.z) {
+    var point = loadPoint(id.x);
+    ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
+    let xyz = (camera.view * vec4f(point.position.xyz, 1.0)).xyz;
+    depth = -xyz.z;
+    ellipse = project(point, xyz, depth);
   }
   var offset = 0u;
   if (ellipse.alpha > 0.0) { offset = atomicAdd(&visible, 1u); }
@@ -761,8 +765,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (ellipse.alpha > 0.0) {
     let slot = first + offset;
     ellipses[slot] = ellipse;
-    keys[${radix ? 'sourceOffset.x + id.x' : 'slot'}] = vec4u(bitcast<u32>(depth), identity.x, ${packed ? 'id.x' : 'source'}, slot);
-  }${radix ? ` else if (id.x < ${packed ? 'identity.z' : 'drawn'}) { keys[sourceOffset.x + id.x] = vec4u(0u); }` : ''}
+    keys[${radix ? 'sourceOffset.x + id.x' : 'slot'}] = vec4u(bitcast<u32>(depth), identity.x, id.x, slot);
+  }${radix ? ` else if (id.x < identity.z) { keys[sourceOffset.x + id.x] = vec4u(0u); }` : ''}
 }`}
 `;
 

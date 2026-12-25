@@ -80,7 +80,7 @@ const cullShader = /* wgsl */ `
 struct Camera { view: mat4x4f, viewport: vec4f, clip: vec4f }
 struct Box { lo: vec3f, hi: vec3f }
 struct Settings { groups: u32, bank: u32, margin: f32, turn: u32 }
-struct Listed { count: atomic<u32>, list: array<u32> }
+struct Listed { count: atomic<u32>, waiting: u32, groups: array<u32> }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<uniform> settings: Settings;
 @group(0) @binding(2) var<storage, read> boxes: array<Box>;
@@ -123,7 +123,7 @@ fn listGroup(group: u32, isSecond: bool) {
   let isDrawn = isSecond && (state & ${listedBit}u) != 0u;
   if (isListed) {
     let isRetested = (group + settings.turn) % ${retestFrames}u == 0u;
-    listed.list[atomicAdd(&listed.count, 1u)] = group | select(0u, ${drawnGroupBit}u, isDrawn) | select(0u, ${retestGroupBit}u, isRetested);
+    listed.groups[atomicAdd(&listed.count, 1u)] = group | select(0u, ${drawnGroupBit}u, isDrawn) | select(0u, ${retestGroupBit}u, isRetested);
   }
   let isSeen = select((state & ${seenBit}u) != 0u, isListed, isSecond);
   states[group] = select(0u, ${seenBit}u, isSeen) | select(0u, ${listedBit}u, isListed);
@@ -221,7 +221,7 @@ export async function createPageCull(device, camera, pyramid) {
       const groups = capacity * pageGroups;
       boxes = buffer('Gaussian group boxes', groups * boxBytes, usage.STORAGE);
       states = buffer('Gaussian group states', groups * 4, usage.STORAGE);
-      listed = buffer('Gaussian listed groups', (1 + groups) * 4, usage.STORAGE | usage.COPY_SRC | usage.COPY_DST);
+      listed = buffer('Gaussian listed groups', (2 + groups) * 4, usage.STORAGE | usage.COPY_DST);
       marks = buffer('Gaussian seen splats', groups * markWords * 4, usage.STORAGE);
       facings = buffer('Gaussian group sides', groups * (16 + sides * sideBytes), usage.STORAGE);
       banks = buffer('Gaussian page banks', capacity * 4, usage.STORAGE | usage.COPY_DST);
