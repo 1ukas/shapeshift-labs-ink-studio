@@ -3,6 +3,7 @@ pub mod claims;
 pub mod first_hit;
 pub mod gpu_scene;
 pub mod grid;
+pub mod ground;
 pub mod moon_casters;
 pub mod post;
 pub mod record;
@@ -19,6 +20,7 @@ use claims::ClaimsState;
 use first_hit::{compute_first_hit, FirstHitPlane, FirstHitScratch};
 use gpu_scene::{Buffer, GpuScene};
 use grid::{FieldHit, SpatialGrid};
+use ground::{ground_heights, DeltaGrid, Deltas, GroundGrid, Rooms};
 use moon_casters::{AimedCasters, MoonCasters, MoonFrame};
 use post::PostScratch;
 use sdf::{Material, Prim, Scene, INFINITE_SOLID_RADIUS};
@@ -118,6 +120,7 @@ struct EngineState {
     gpu_scene: GpuScene,
     moon_casters: MoonCasters,
     aimed_casters: AimedCasters,
+    ground: Vec<f32>,
     buffers: Vec<Buffer>,
     scene: Option<Scene>,
     noise: Option<BuilderNoise>,
@@ -136,6 +139,7 @@ impl EngineState {
             gpu_scene: GpuScene::new(),
             moon_casters: MoonCasters::new(),
             aimed_casters: AimedCasters::new(),
+            ground: Vec::new(),
             buffers: Vec::new(),
             scene: None,
             noise: None,
@@ -1104,5 +1108,34 @@ pub extern "C" fn moon_casters_aim(casters: *const u32, word_count: usize, frame
         state.aimed_casters.aim(casters, frame);
         let buffers = [Buffer::of(&state.aimed_casters.words), Buffer::of(std::slice::from_ref(&state.aimed_casters.blocks))];
         state.show(&buffers)
+    })
+}
+
+// The heights of a ground grid, row by row. `delta_grid` may be null.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn ground_heights_build(
+    grid: *const GroundGrid,
+    stamps: *const f64,
+    stamp_floats: usize,
+    delta_grid: *const DeltaGrid,
+    deltas: *const f32,
+    delta_count: usize,
+    polys: *const u32,
+    poly_words: usize,
+    verts: *const f32,
+    vert_floats: usize,
+) -> *const f32 {
+    let (grid, stamps, deltas, rooms) = unsafe {
+        (
+            &*grid,
+            std::slice::from_raw_parts(stamps, stamp_floats),
+            delta_grid.as_ref().map(|grid| Deltas { grid, values: std::slice::from_raw_parts(deltas, delta_count) }),
+            Rooms { polys: std::slice::from_raw_parts(polys, poly_words), verts: std::slice::from_raw_parts(verts, vert_floats) },
+        )
+    };
+    with_state(|state| {
+        ground_heights(grid, stamps, deltas.as_ref(), &rooms, &mut state.ground);
+        state.ground.as_ptr()
     })
 }

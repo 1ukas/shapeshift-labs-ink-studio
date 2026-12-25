@@ -174,5 +174,10 @@
     "casterOutline": 5,
     "casterGround": 6,
     "block": 8
+  },
+  "groundStamps": {
+    "raise": 0,
+    "ease": 1,
+    "flatten": 2
   }
 }

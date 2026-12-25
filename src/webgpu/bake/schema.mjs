@@ -69,6 +69,11 @@ export const SCHEMA = {
   "tileCounts": {
     "maxScan": 26,
     "bisections": 10
+  },
+  "groundStamps": {
+    "raise": 0,
+    "ease": 1,
+    "flatten": 2
   }
 };
 

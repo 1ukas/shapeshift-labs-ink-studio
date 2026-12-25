@@ -100,7 +100,7 @@ function renderRust(schema) {
     else if (name.startsWith('hashPrime')) lines.push(`pub const ${rsName}: i32 = ${value};`);
     else lines.push(`pub const ${rsName}: f32 = ${formatRsFloat(value)};`);
   }
-  for (const [group, type] of CONSTANT_GROUPS) {
+  for (const [group, type] of [...CONSTANT_GROUPS, ['groundStamps', 'u32']]) {
     lines.push('', `pub mod ${toScreamingSnake(group).toLowerCase()} {`);
     for (const [name, value] of Object.entries(schema[group])) {
       lines.push(`    pub const ${toScreamingSnake(name)}: ${type} = ${isFloat(type) ? formatRsFloat(value) : value};`);
@@ -125,9 +125,9 @@ function renderWgsl(schema) {
     `const REC_ALPHA_SOLID: f32 = ${formatRsFloat(schema.splatRecord.alphaSolid)};`,
     ...CONSTANT_GROUPS.flatMap(([group, type]) => named('', group, isFloat(type) ? 'f32' : 'u32'))
   ];
-  const { magic, version, splatBytes, lodVoxels, opcodes, patterns, primFlags, tileLayout, tileCounts } = schema;
+  const { magic, version, splatBytes, lodVoxels, opcodes, patterns, primFlags, tileLayout, tileCounts, groundStamps } = schema;
   return [
-    `export const SCHEMA = ${JSON.stringify({ magic, version, splatBytes, lodVoxels, ...strides, opcodes, patterns, primFlags, tileLayout, tileCounts }, null, 2)};`,
+    `export const SCHEMA = ${JSON.stringify({ magic, version, splatBytes, lodVoxels, ...strides, opcodes, patterns, primFlags, tileLayout, tileCounts, groundStamps }, null, 2)};`,
     '',
     'export const schemaWgsl = /* wgsl */ `',
     ...lines,

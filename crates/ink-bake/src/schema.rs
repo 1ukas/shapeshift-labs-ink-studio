@@ -177,3 +177,9 @@ pub mod caster_kinds {
     pub const CASTER_GROUND: u32 = 6;
     pub const BLOCK: u32 = 8;
 }
+
+pub mod ground_stamps {
+    pub const RAISE: u32 = 0;
+    pub const EASE: u32 = 1;
+    pub const FLATTEN: u32 = 2;
+}
