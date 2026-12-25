@@ -388,12 +388,13 @@ export function writeTablePlaces(words, { offsets, pathCount, paletteCount, mask
   ], 40);
 }
 
-export function prepareScene(packed) {
-  const shapes = readShapes(packed);
+const placeOf = ({ origin, cell, dims }) => ({ origin, cell, dims });
+
+export function prepareScene(shapes, wasm) {
   const { ir, prims } = shapes;
-  const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
+  const near = buildSearchGrid(wasm, ir.layers, prims, NEAR_REACH, NEAR_CELL);
   const sampled = sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape]));
-  const sky = buildSearchGrid(ir.layers, prims, farthestStart(sampled.map(shape => prims[shape])), SKY_CELL);
+  const sky = buildSearchGrid(wasm, ir.layers, prims, farthestStart(sampled.map(shape => prims[shape])), SKY_CELL);
   const samples = sampleRows(sampled, prims, ir.extras, shapes.derived);
   return {
     ...packShapes(shapes, {
@@ -407,8 +408,7 @@ export function prepareScene(packed) {
     sources: faceSources(ir, prims),
     sourceWords: SOURCE_WORDS,
     samples,
-    boxes: prims.map(prim => prim.world),
-    grids: { near, sky },
+    grids: { near: placeOf(near), sky: placeOf(sky) },
     light: ir.light.slice(),
     hasSun: ir.settings[11] === 1
   };

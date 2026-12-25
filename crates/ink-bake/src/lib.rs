@@ -6,6 +6,7 @@ pub mod post;
 pub mod record;
 pub mod schema;
 pub mod sdf;
+pub mod search_grid;
 pub mod shade;
 pub mod tiles;
 
@@ -16,6 +17,7 @@ use claims::ClaimsState;
 use first_hit::{compute_first_hit, FirstHitPlane, FirstHitScratch};
 use grid::{FieldHit, SpatialGrid};
 use post::PostScratch;
+use search_grid::{SearchGrid, MEMBER_WORDS};
 use sdf::{Material, Prim, Scene, INFINITE_SOLID_RADIUS};
 use shade::{shade_and_pack, BuilderNoise, Splats};
 use tiles::{is_tiled, TileBaker};
@@ -110,6 +112,7 @@ struct EngineState {
     part: PartitionScratch,
     level_meta: Vec<u32>,
     level_bounds: Vec<f64>,
+    search_grid: SearchGrid,
     scene: Option<Scene>,
     noise: Option<BuilderNoise>,
 }
@@ -124,6 +127,7 @@ impl EngineState {
             part: PartitionScratch::new(),
             level_meta: Vec::new(),
             level_bounds: Vec::new(),
+            search_grid: SearchGrid::new(),
             scene: None,
             noise: None,
         }
@@ -1045,4 +1049,35 @@ pub extern "C" fn claims_check_point(
 #[no_mangle]
 pub extern "C" fn claims_candidates_ptr() -> *const u32 {
     with_state(|state| state.bake.claims.layers.candidates_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn search_grid_build(members: *const u32, member_count: usize, dim_x: u32, dim_y: u32, dim_z: u32) {
+    let members = unsafe { std::slice::from_raw_parts(members, member_count * MEMBER_WORDS) };
+    with_state(|state| state.search_grid.build(members, [dim_x, dim_y, dim_z].map(|dim| dim as usize)));
+}
+
+#[no_mangle]
+pub extern "C" fn search_grid_bricks_ptr() -> *const u32 {
+    with_state(|state| state.search_grid.bricks.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn search_grid_cells_ptr() -> *const u32 {
+    with_state(|state| state.search_grid.cells.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn search_grid_cells_len() -> usize {
+    with_state(|state| state.search_grid.cells.len())
+}
+
+#[no_mangle]
+pub extern "C" fn search_grid_items_ptr() -> *const u32 {
+    with_state(|state| state.search_grid.items.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn search_grid_items_len() -> usize {
+    with_state(|state| state.search_grid.items.len())
 }
