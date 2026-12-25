@@ -353,14 +353,14 @@ export function readShapes(packed) {
   for (const prim of prims) describe(prim, ir.extras, derived);
   for (const prim of prims.slice(ir.primCount)) bound(prim, prims);
   for (const prim of prims.slice(0, ir.primCount)) bound(prim, prims);
-  return { ir, prims, derived: Float32Array.from(derived) };
+  return { ir, prims, derived };
 }
 
 // Everything a shader needs to measure the distance to a shape. `tables` go into the world buffer behind it.
 export function packShapes({ ir, prims, derived }, tables = {}) {
   const { words, offsets } = joinWords({
     floats: ir.extras,
-    derived,
+    derived: Float32Array.from(derived),
     materials: ir.materials,
     materialFloats: ir.materialFloats,
     palette: ir.palette,
@@ -394,6 +394,7 @@ export function prepareScene(packed) {
   const near = buildSearchGrid(ir.layers, prims, NEAR_REACH, NEAR_CELL);
   const sampled = sampledPrims(ir, prims).filter(shape => hasPlace(prims[shape]));
   const sky = buildSearchGrid(ir.layers, prims, farthestStart(sampled.map(shape => prims[shape])), SKY_CELL);
+  const samples = sampleRows(sampled, prims, ir.extras, shapes.derived);
   return {
     ...packShapes(shapes, {
       nearBricks: near.bricks,
@@ -405,10 +406,10 @@ export function prepareScene(packed) {
     }),
     sources: faceSources(ir, prims),
     sourceWords: SOURCE_WORDS,
-    samples: sampleRows(sampled, prims, ir.extras),
+    samples,
     boxes: prims.map(prim => prim.world),
     grids: { near, sky },
-    light: ir.light,
+    light: ir.light.slice(),
     hasSun: ir.settings[11] === 1
   };
 }

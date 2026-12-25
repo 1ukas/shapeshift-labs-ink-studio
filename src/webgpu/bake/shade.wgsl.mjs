@@ -16,6 +16,25 @@ struct Ramp { first: u32, count: u32 }
 // The hash below needs its inputs and every step rounded like Rust. The unknown zero keeps the compiler from fusing steps.
 fn rounded(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ params.zero); }
 
+struct Halves { high: f32, low: f32 }
+
+fn halvesOf(x: f32) -> Halves {
+  let scaled = rounded(x * 4097.0);
+  let high = rounded(scaled - rounded(scaled - x));
+  return Halves(high, rounded(x - high));
+}
+
+// Division may be a few steps off here but not in Rust, and joints of a pattern often lie exactly on a sample.
+fn quotient(a: f32, b: f32) -> f32 {
+  let near = rounded(a / b);
+  let product = rounded(near * b);
+  let n = halvesOf(near);
+  let d = halvesOf(b);
+  let crossed = rounded(rounded(rounded(n.high * d.high) - product) + rounded(n.high * d.low));
+  let lost = rounded(rounded(crossed + rounded(n.low * d.high)) + rounded(n.low * d.low));
+  return rounded(near + rounded(rounded(rounded(a - product) - lost) / b));
+}
+
 ${sineWgsl}
 fn hash(argument: f32) -> f32 {
   let scaled = rounded(sine(argument) * 43758.5453);
@@ -53,10 +72,11 @@ fn brickRamp(brick: u32, at: vec2f) -> Ramp {
   let mortar = rampAt(brick + 4u);
   let tones = brickTones(brick);
   let toneCount = u32(f(tones));
-  let row = floor(at.y / course);
-  let shifted = at.x / block + f32(i32(row) & 1) * 0.5;
+  let courses = quotient(at.y, course);
+  let row = floor(courses);
+  let shifted = quotient(at.x, block) + f32(i32(row) & 1) * 0.5;
   let column = floor(shifted);
-  if (toneCount == 0u || (shifted - column) * block < joint || (at.y / course - row) * course < joint) { return mortar; }
+  if (toneCount == 0u || (shifted - column) * block < joint || (courses - row) * course < joint) { return mortar; }
   let pick = min(u32(hash2(column, row) * f32(toneCount)), toneCount - 1u);
   var ramp = rampAt(tones + 1u);
   for (var tone = 0u; tone < pick; tone++) { ramp = rampAfter(ramp); }
@@ -94,14 +114,14 @@ fn grassRamp(grass: Ramp, at: vec3f) -> Ramp {
 
 fn rippleRamp(shadow: Ramp, sand: Ramp, at: vec3f) -> Ramp {
   let drift = kitNoise(vec3f(at.x * RIPPLE_WARP_FREQ, 0.0, at.z * RIPPLE_WARP_FREQ)) * RIPPLE_WARP;
-  let phase = (at.x + at.z * RIPPLE_SLANT + drift) / RIPPLE_SPACING;
+  let phase = quotient(rounded(at.x + rounded(at.z * RIPPLE_SLANT)) + drift, RIPPLE_SPACING);
   if (phase - floor(phase) < RIPPLE_SHADOW) { return shadow; }
   return sand;
 }
 
 fn pathRamp(open: Ramp, bare: Ramp, path: Ramp, gap: f32, at: vec3f) -> Ramp {
   if (gap >= 0.0) { return open; }
-  let grain = hash2(floor(at.x / PATH_GRAIN_CELL), floor(at.z / PATH_GRAIN_CELL));
+  let grain = hash2(floor(quotient(at.x, PATH_GRAIN_CELL)), floor(quotient(at.z, PATH_GRAIN_CELL)));
   if (gap > -PATH_REACH_BAND && grain < PATH_EDGE_SPLIT) { return open; }
   if (grain < PATH_BARE_SPLIT) { return bare; }
   return path;
@@ -149,7 +169,7 @@ fn rampOf(layer: u32, material: u32, at: vec3f, normal: vec3f) -> Ramp {
       return brickRamp(start, select(vec2f(at.x + at.z, at.y), at.xz, f(start + 3u) != 0.0));
     }
     case PAT_WALL: {
-      let along = vec2f(at.x * f(start) + at.z * f(start + 1u), at.y);
+      let along = vec2f(rounded(at.x * f(start)) + rounded(at.z * f(start + 1u)), at.y);
       if (isIndoors(at)) { return brickRamp(start + 2u, along); }
       return brickRamp(afterBrick(start + 2u), along);
     }

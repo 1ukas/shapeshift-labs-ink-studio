@@ -233,14 +233,9 @@ fn partsOf(face: u32, half: f32) -> u32 {
 
 struct Part { middle: f32, half: f32 }
 
-fn quotient(a: f32, b: f32) -> f32 {
-  let near = a / b;
-  return near + fma(-near, b, a) / b;
-}
-
 // The last digit decides which side of a nearly square patch is longer, so the parts are rounded like Rust's.
 fn partAt(half: f32, parts: u32, i: u32) -> Part {
-  let step = rounded(quotient(2.0 * half, f32(parts)));
+  let step = quotient(2.0 * half, f32(parts));
   let low = rounded(rounded(f32(i) * step) - half);
   let high = rounded(rounded(f32(i + 1u) * step) - half);
   return Part((low + high) * 0.5, (high - low) * 0.5);

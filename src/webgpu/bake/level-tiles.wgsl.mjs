@@ -17,6 +17,7 @@ const kernels = [
   overEach('foldCells', 'foldCell', 'params.count'),
   overEach('keyCoarse', 'keyCoarseSplat', 'atomicLoad(&counters[COUNT_COARSE])'),
   overEach('placeCoarse', 'placeCoarseSplat', 'atomicLoad(&counters[COUNT_COARSE])'),
+  overEach('fadeOwners', 'fadeOwner', 'params.count + atomicLoad(&counters[COUNT_COARSE])'),
   overEach('boundPages', 'boundPage', 'arrayLength(&pages)')
 ].join('');
 
@@ -50,6 +51,7 @@ struct Page { first: u32, count: u32 }
 @group(0) @binding(13) var<storage, read_write> coarseGroups: array<u32>;
 @group(0) @binding(14) var<storage, read> pages: array<Page>;
 @group(0) @binding(15) var<storage, read_write> bounds: array<array<f32, ${PAGE_FIELDS}>>;
+@group(0) @binding(16) var<storage, read> opacities: array<u32>;
 
 fn positionOf(record: array<u32, 8>) -> vec3f { return bitcast<vec3f>(vec3u(record[0], record[1], record[2])); }
 fn isTile(record: array<u32, 8>) -> bool { return (record[7] & REC_FLAG_TILE) != 0u; }
@@ -321,6 +323,10 @@ fn placeCoarseSplat(index: u32) {
   let source = params.count + items[index].index;
   splats[params.count + index] = placed[source];
   owners[params.count + index] = placedOwners[source];
+}
+
+fn fadeOwner(index: u32) {
+  splats[index][7] = (splats[index][7] & ~REC_OPACITY_MASK) | opacities[owners[index]];
 }
 
 // The fields of a page in renderer/src/page-bounds.mjs.

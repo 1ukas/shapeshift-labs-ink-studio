@@ -32,10 +32,11 @@ function radiusAt(extras, { data, count }, t) {
   return single(start + product(single(end - start), single(along - i)));
 }
 
+// Rust adds up the steps of a cap, and joints of a pattern can lie closer to a step than that sum drifts.
 function stepsUpTo(from, to, step) {
-  let count = 0;
-  for (let at = from; at <= to; at = single(at + step)) count++;
-  return count;
+  const steps = [];
+  for (let at = from; at <= to; at = single(at + step)) steps.push(at);
+  return steps;
 }
 
 function ballRows({ shape: [rx, ry, rz] }, res, add) {
@@ -93,7 +94,7 @@ function tubeRows({ data, count }, res, add, { extras }) {
   sphere(extras.subarray(caps + 4, caps + 8));
 }
 
-function extrudeRows(prim, res, add) {
+function extrudeRows(prim, res, add, { extras, derived }) {
   const m = stepsIn(prim.shape[0], res);
   prim.edgeLengths.forEach((length, edge) => {
     const n = stepsIn(length, res);
@@ -101,8 +102,9 @@ function extrudeRows(prim, res, add) {
   });
   if (!prim.hasCaps) return;
   const [x0, y0, , x1, y1] = prim.local;
-  const [n, rows] = [stepsUpTo(x0, x1, res), stepsUpTo(y0, y1, product(res, ROW_SPACING))];
-  add(ROW.CAP, { n, m: rows, count: 2 * n * rows, at: [x0, y0] });
+  const [columns, rows] = [stepsUpTo(x0, x1, res), stepsUpTo(y0, y1, product(res, ROW_SPACING))];
+  add(ROW.CAP, { item: extras.length + derived.length, n: columns.length, m: rows.length, count: 2 * columns.length * rows.length });
+  for (const step of [...columns, ...rows]) derived.push(step);
 }
 
 const archSteps = (radius, apex, lift, res) => stepsIn(product(single(radius + lift), apex), res, 2);
@@ -154,7 +156,7 @@ const ROWS_OF = {
 };
 
 // The samples of a shape in runs that a shader can count through, in the order in which Rust takes them.
-export function sampleRows(order, prims, extras) {
+export function sampleRows(order, prims, extras, derived) {
   const words = [];
   const floats = [];
   const spans = [];
@@ -174,7 +176,7 @@ export function sampleRows(order, prims, extras) {
         words.push(root, shape, kind | mask, 0, item, n, m, count, 0, 0, 0, 0);
         samples += count;
       };
-      ROWS_OF[prims[shape].op](prims[shape], res, add, { extras });
+      ROWS_OF[prims[shape].op](prims[shape], res, add, { extras, derived });
     }
     spans.push({ root, first, end: words.length / ROW_WORDS, samples, isWhole: (prim.flags & FLAG.WHOLE) !== 0 });
   }

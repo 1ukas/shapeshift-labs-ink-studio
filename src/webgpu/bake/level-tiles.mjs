@@ -19,6 +19,7 @@ const KERNELS = {
   foldCells: [0, 3, 4, 6, 7, 9, 10, 11, 13],
   keyCoarse: [0, 3, 5, 6, 11, 13],
   placeCoarse: [0, 1, 2, 3, 4, 5, 11],
+  fadeOwners: [0, 1, 2, 11, 16],
   boundPages: [1, 14, 15]
 };
 
@@ -80,9 +81,9 @@ export async function createLevelTiles(device, { capacity, memory, counters, spl
   }
 
   // Sorts `count` baked splats into cubic tiles of `grid`, adds the coarse levels behind them and bounds every page.
-  // `splats` and `owners` then hold run after run. The caller destroys `bounds`.
-  async function arrange(grid, count, { timestampWrites } = {}) {
-    if (!count) return { count, tiles: [], pageCount: 0, bounds: null };
+  // `splats` and `owners` then hold run after run. A GPU buffer with an opacity per owner fades the splats of its owners.
+  async function arrange(grid, count, { opacities, timestampWrites } = {}) {
+    if (!count) return { count, tiles: [], pageCount: 0, bounds: new Float32Array(0) };
     writeParams(grid, count);
     const groupCount = (grid.columns * grid.rows * grid.layers + 1) * LEVELS;
     const extents = allocate('extents', groupCount * EXTENT_BYTES, STORAGE);
@@ -91,9 +92,9 @@ export async function createLevelTiles(device, { capacity, memory, counters, spl
     const groupsWith = (level, pages, bounds) => {
       const { placed, placedOwners, items, cells, chains, links, facings, coarseGroups } = shared;
       return [{ buffer: params, offset: level * PARAM_BYTES, size: PARAM_BYTES }, splats, owners, placed, placedOwners, items,
-        extents, counts, cells, chains, links, counters, facings, coarseGroups, pages, bounds];
+        extents, counts, cells, chains, links, counters, facings, coarseGroups, pages, bounds, opacities];
     };
-    const levels = Array.from({ length: LEVELS }, (_, level) => stage.bind(groupsWith(level), name => name !== 'boundPages'));
+    const levels = Array.from({ length: LEVELS }, (_, level) => stage.bind(groupsWith(level), name => name !== 'boundPages' && (opacities || name !== 'fadeOwners')));
 
     const sortDetails = sorter.prepare(count, groupCount);
     const { coarse } = await submit('Tiles and levels', timestampWrites?.levels, pass => {
@@ -113,19 +114,23 @@ export async function createLevelTiles(device, { capacity, memory, counters, spl
     const pageList = allocate('pages', pages.byteLength, STORAGE | COPY_DST);
     device.queue.writeBuffer(pageList, 0, pages);
     const bounds = allocate('page bounds', pageCount * PAGE_FIELDS * 4, STORAGE | COPY_SRC);
+    const boundsReport = allocate('page bounds report', bounds.size, COPY_DST | MAP_READ);
     const bounding = stage.bind(groupsWith(0, pageList, bounds), name => name === 'boundPages');
     const sortCoarse = sorter.prepare(coarse, groupCount);
     await submit('Coarse order and page bounds', timestampWrites?.pages, pass => {
       stage.run(pass, levels[0], 'keyCoarse');
       sortCoarse(pass);
       stage.run(pass, levels[0], 'placeCoarse');
+      if (opacities) stage.run(pass, levels[0], 'fadeOwners');
       stage.run(pass, bounding, 'boundPages');
     }, encoder => {
       encoder.copyBufferToBuffer(memory, ranges.placed.offset, splats, 0, count * SCHEMA.splatBytes);
       encoder.copyBufferToBuffer(memory, ranges.placedOwners.offset, owners, 0, count * 4);
-    });
-    for (const buffer of [extents, counts, countsReport, pageList]) buffer.destroy();
-    return { count: count + coarse, tiles, pageCount, bounds };
+    }, encoder => encoder.copyBufferToBuffer(bounds, 0, boundsReport, 0, bounds.size));
+    await boundsReport.mapAsync(GPUMapMode.READ);
+    const pageBounds = new Float32Array(boundsReport.getMappedRange().slice());
+    for (const buffer of [extents, counts, countsReport, pageList, bounds, boundsReport]) buffer.destroy();
+    return { count: count + coarse, tiles, pageCount, bounds: pageBounds };
   }
 
   function dispose() {
