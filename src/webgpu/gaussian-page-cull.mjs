@@ -46,7 +46,8 @@ fn isCovered(center: vec3f, extent: vec3f) -> bool {
   let first = vec2u(low * toTexel);
   let last = vec2u(high * toTexel);
   var level = 0u;
-  while (any((last >> vec2u(level)) - (first >> vec2u(level)) > vec2u(3u))) { level++; }
+  let coarsest = textureNumLevels(pyramid) - 1u;
+  while (level < coarsest && any((last >> vec2u(level)) - (first >> vec2u(level)) > vec2u(3u))) { level++; }
   let edge = textureDimensions(pyramid, level) - 1u;
   let start = min(first >> vec2u(level), edge);
   let stop = min(last >> vec2u(level), edge);

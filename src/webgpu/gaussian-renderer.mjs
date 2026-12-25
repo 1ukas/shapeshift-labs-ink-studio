@@ -31,9 +31,8 @@ const surfaceWorkers = 1024;
 const waitingWorkers = 64;
 const surfaceTimestamps = 8;
 const surfaceDrawBytes = 3 * drawBytes;
-// A frame draws far fewer splats than a level holds. What finds no room is drawn in further rounds, enough for every splat.
-const surfaceRounds = 4;
-const minSurfaceEllipses = 131072;
+// A frame draws far fewer splats than a large level holds. What finds no room is drawn in further rounds, enough for every splat.
+const listedEllipsesMax = 786432;
 const resolveAlignment = 256;
 
 function sameHandles(before, next) {
@@ -623,11 +622,11 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   }
 
   function surfaceWorkFor(looseSplats, listedSplats) {
-    const splats = Math.max(looseSplats, minSurfaceEllipses, Math.ceil(listedSplats / surfaceRounds) + surfaceGroupSplats);
+    const splats = Math.max(looseSplats, Math.min(listedSplats + surfaceGroupSplats, listedEllipsesMax));
     if (work?.capacity >= splats) return work;
     const limit = Math.floor(maxStorage / surfaceEllipseBytes);
     if (splats > limit) throw new RangeError('Gaussian surface exceeds the device workspace limit');
-    const capacity = ellipseCapacity(splats, limit);
+    const capacity = ellipseCapacity(splats, Math.min(limit, Math.max(looseSplats, listedEllipsesMax)));
     const pool = storage();
     try {
       const ellipses = pool.allocate('Gaussian visible ellipses', capacity * surfaceEllipseBytes, usage.STORAGE);
