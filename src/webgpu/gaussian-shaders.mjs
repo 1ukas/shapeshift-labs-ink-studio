@@ -1,7 +1,6 @@
 import { captureTransparency } from './selective-transparency.mjs';
 import { pixelAreaShader } from './gaussian-pixel-area.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
-import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsWGSL, tileFrameWGSL } from '../splat-tiles.mjs';
 import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
 import { coveredWgsl, drawnGroupBit, hiddenSplatWgsl, markWords, surfaceGroupSplats } from './gaussian-page-cull.mjs';
@@ -281,7 +280,7 @@ ${surface ? `fn instancePoint(index: u32) -> SurfacePoint {
   let span = instances.records[lo].span;
   let at = instances.records[lo].at;
   let mask = instances.records[lo].mask;
-  var sp = unpackPoint(chunk.points[span.y + index - span.x], 0u, false);
+  var sp = unpackPoint(chunk.points[span.y + index - span.x], false);
   let local = sp.pos;
   let offset = local - mask.xyz;
   sp.alpha = select(sp.alpha, 0.0, dot(offset, offset) <= mask.w);
@@ -311,14 +310,12 @@ ${surface ? `fn instancePoint(index: u32) -> SurfacePoint {
   sp.color = u32(max(color, 0.0) + 0.5);
   sp.normal = vec3f(0.0);
   sp.hasNormal = false;
-  sp.shellSlot = 0u;
   return sp;
 }
 
 fn loadPoint(index: u32, isRubble: bool) -> SurfacePoint {
   if (instances.identity.w > 0u) { return instancePoint(index); }
-  var sp = unpackPoint(chunk.points[index], chunk.identity.w + (index / ${pageSplats}u), isRubble);
-  return sp;
+  return unpackPoint(chunk.points[index], isRubble);
 }` : `fn instancePoint(index: u32) -> Point {
   var lo = 0u;
   var hi = identity.w - 1u;
@@ -492,8 +489,6 @@ struct SurfacePoint {
   color: u32,
   opacity: f32,
   flags: u32,
-  shellSlot: u32,
-  page: u32,
   hasNormal: bool,
   isTile: bool,
   selfLit: bool,
@@ -503,7 +498,7 @@ struct SurfacePoint {
 fn tieOf(position: vec3f) -> u32 {
   return u32(fract(dot(position, vec3f(${tieDirection.join(', ')}))) * ${2 ** tieBits - 1}.0);
 }
-fn unpackPoint(raw: Point, page: u32, isRubble: bool) -> SurfacePoint {
+fn unpackPoint(raw: Point, isRubble: bool) -> SurfacePoint {
   let w3 = raw.w0.w;
   let w4 = raw.w1.x;
   let w5 = raw.w1.y;
@@ -524,7 +519,7 @@ fn unpackPoint(raw: Point, page: u32, isRubble: bool) -> SurfacePoint {
     normal = select(vec3f(0.0), basis[2], hasNormal);
     cov = recCov(basis, s);
   }
-  return SurfacePoint(pos, recAlpha(w6, w7), cov, basis, s, normal, recColor(w6), recOpacity(w7), w7, recShell(w7), page, hasNormal, (w7 & REC_FLAG_TILE) != 0u, (w7 & REC_FLAG_EMISSIVE) != 0u, made, tieOf(pos));
+  return SurfacePoint(pos, recAlpha(w6, w7), cov, basis, s, normal, recColor(w6), recOpacity(w7), w7, hasNormal, (w7 & REC_FLAG_TILE) != 0u, (w7 & REC_FLAG_EMISSIVE) != 0u, made, tieOf(pos));
 }
 fn isTile(point: SurfacePoint) -> bool { return point.isTile; }
 fn covarianceOf(point: SurfacePoint) -> mat3x3f { return point.cov; }` : `struct Point {

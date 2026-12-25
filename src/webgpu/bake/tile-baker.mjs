@@ -368,11 +368,11 @@ export async function createTileBaker(device, capacity) {
     }
   }
 
-  // Bakes everything inside bounds and hands it out by the tiles of `grid`: runs of splats per tile and level, and bounds per page.
-  async function bakeTiles(space, scene, bounds, grid, isPaced) {
-    const { splats, owners, levelTiles } = space;
+  // Bakes everything inside bounds in the order of the tiles of `grid`: runs of splats, and bounds for each of their pages.
+  async function bakeTiles(space, scene, bounds, grid, { isPaced, level }) {
+    const { splats, levelTiles } = space;
     const count = isPaced ? await bakePaced(space, scene, bounds) : await withEnoughRounds(rounds => bakeAtOnce(space, scene, bounds, rounds));
-    return { splats, owners, ...await levelTiles.arrange(grid, count, scene.opacities) };
+    return { splats, ...await levelTiles.arrange(grid, count, scene.opacities, level) };
   }
 
   // Bakes a box of tiles in as few parts as have room. Every lane works on one part at a time.
@@ -404,10 +404,10 @@ export async function createTileBaker(device, capacity) {
     await Promise.all(Array.from({ length: lanes }, (_, lane) => work(workspaceOf(lane))));
   }
 
-  // Bakes a level, or a box of its tiles. `take` has to copy each part before its promise resolves.
-  const bakeLevel = (scene, grid, take, { box = wholeGrid(grid), isPaced = false } = {}) => (
+  // Bakes a level, or a box of its tiles, at full detail or at a coarse `level`. `take` has to copy each part before its promise resolves.
+  const bakeLevel = (scene, grid, take, { box = wholeGrid(grid), isPaced = false, level = 0 } = {}) => (
     inParts(scene, grid, box, isPaced ? { lanes: 1, mostSamples: PACED_SAMPLES } : { lanes: LANES, mostSamples: capacity.dabs * SAMPLES_PER_DAB },
-      async (space, bounds) => take(await bakeTiles(space, scene, bounds, grid, isPaced)))
+      async (space, bounds) => take(await bakeTiles(space, scene, bounds, grid, { isPaced, level })))
   );
 
   // Bakes a box of tiles and hands its splats out in plain memory, in no particular order.
