@@ -31,26 +31,36 @@ export function levelMemory(capacity) {
   return { ranges: { ...kept.ranges, ...sorting.ranges, ...folding.ranges }, size: Math.max(sorting.size, folding.size) };
 }
 
-// The run of all splats, or for a coarse level one run per tile, which stays as it was where the level is no coarser. Every run starts a new page.
+// The run of all splats. For a coarse level the run of what was joined, and runs of the tiles that this made no smaller. Every run starts a new page.
 function listRuns(counts, detailCount, level) {
+  const runs = level ? unjoinedRuns(counts, level) : [{ first: 0, count: detailCount }];
+  const joined = level ? joinedCount(counts, level) : 0;
+  if (joined) runs.push({ first: detailCount, count: joined });
+  const pages = runs.flatMap(({ first, count }) => (
+    Array.from({ length: Math.ceil(count / PAGE_SPLATS) }, (_, page) => [first + page * PAGE_SPLATS, Math.min(PAGE_SPLATS, count - page * PAGE_SPLATS)])
+  ));
+  return { runs, pages: new Uint32Array(pages.flat()) };
+}
+
+function joinedCount(counts, level) {
+  let joined = 0;
+  for (let group = 0; group < counts.length; group += LEVELS) if (counts[group + level] < counts[group]) joined += counts[group + level];
+  return joined;
+}
+
+function unjoinedRuns(counts, level) {
   const runs = [];
-  const pages = [];
-  const addRun = (first, count) => {
-    runs.push({ first, count });
-    for (let at = 0; at < count; at += PAGE_SPLATS) pages.push(first + at, Math.min(PAGE_SPLATS, count - at));
-  };
-  if (!level) addRun(0, detailCount);
-  let detail = 0;
-  let coarse = detailCount;
-  for (let group = 0; level && group < counts.length; group += LEVELS) {
+  let first = 0;
+  for (let group = 0; group < counts.length; group += LEVELS) {
     const count = counts[group];
-    const size = counts[group + level];
-    if (!count) continue;
-    addRun(size < count ? coarse : detail, size);
-    detail += count;
-    if (size < count) coarse += size;
+    const last = runs.at(-1);
+    if (count && counts[group + level] === count) {
+      if (last && last.first + last.count === first) last.count += count;
+      else runs.push({ first, count });
+    }
+    first += count;
   }
-  return { runs, pages: new Uint32Array(pages) };
+  return runs;
 }
 
 export async function createLevelStages(device) {
