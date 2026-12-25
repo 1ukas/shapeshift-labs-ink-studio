@@ -48,10 +48,7 @@ export const SCHEMA = {
     "HAS_BUMP": 16,
     "NO_SHADOW_CAST": 32,
     "HAS_MAX_THICKNESS": 64,
-    "TILE": 128,
-    "STONE": 256,
-    "PIER_LOW": 512,
-    "PIER_HIGH": 1024
+    "TILE": 128
   },
   "tileLayout": {
     "largestHalf": 0.65,
@@ -100,9 +97,6 @@ const FLAG_HAS_BUMP: u32 = 16u;
 const FLAG_NO_SHADOW_CAST: u32 = 32u;
 const FLAG_HAS_MAX_THICKNESS: u32 = 64u;
 const FLAG_TILE: u32 = 128u;
-const FLAG_STONE: u32 = 256u;
-const FLAG_PIER_LOW: u32 = 512u;
-const FLAG_PIER_HIGH: u32 = 1024u;
 const CLAIM_TOUCH: f32 = 0.005;
 const CLAIM_PROBE: f32 = 0.04;
 const CLAIM_HALF_PROBE: f32 = 0.02;

@@ -144,8 +144,6 @@ function renderRecordJs(schema) {
   return `export const SPLAT_BYTES = ${r.bytes};
 export const SPLAT_WORDS = ${r.words};
 export const REC_FLAG_TILE = ${r.flagTile};
-export const REC_JOINT_SHIFT = ${r.jointShift};
-export const REC_JOINT_MASK = ${r.jointMask};
 export const REC_FLAG_EMISSIVE = ${r.flagEmissive};
 export const REC_FLAG_HAS_NORMAL = ${r.flagHasNormal};
 export const REC_SHELL_SHIFT = ${r.shellShift};
@@ -208,7 +206,6 @@ export const decodeFlags = w7 => w7;
 export const isTileWord = w7 => (w7 & ${r.flagTile}) !== 0;
 export const isEmissiveWord = w7 => (w7 & ${r.flagEmissive}) !== 0;
 export const hasNormalWord = w7 => (w7 & ${r.flagHasNormal}) !== 0;
-export const decodeJoint = w7 => (w7 >>> ${r.jointShift}) & ${r.jointMask};
 
 export function setRecordAlpha(u32, base, alpha) {
   const code = encodeAlpha(alpha);
@@ -317,7 +314,7 @@ export function writeRecord(u32, base, x, y, z, ux, uy, uz, vx, vy, vz, nx, ny, 
   u32[base + ${r.quatHiSx}] = tmpQ[1] | (f32ToUf16(sx) << ${r.sxShift});
   u32[base + ${r.sySz}] = f32ToUf16(sy) | (f32ToUf16(sz) << ${r.szShift});
   u32[base + ${r.colorAlpha}] = (color & ${r.colorMask}) | ((aCode & ${r.alphaLoMask}) << ${r.alphaLoShift});
-  u32[base + ${r.meta}] = oCode | (flags & ${r.flagTile | (r.jointMask << r.jointShift) | r.flagEmissive | r.flagHasNormal}) | ((shellSlot & ${r.shellMask}) << ${r.shellShift}) | (((aCode >>> 8) & ${r.alphaHiMask}) << ${r.alphaHiShift});
+  u32[base + ${r.meta}] = oCode | (flags & ${r.flagTile | r.flagEmissive | r.flagHasNormal}) | ((shellSlot & ${r.shellMask}) << ${r.shellShift}) | (((aCode >>> 8) & ${r.alphaHiMask}) << ${r.alphaHiShift});
 }
 
 export function writeRubbleRecord(u32, base, x, y, z, sx, sy, sz, color, alpha, deep, tag, index) {
@@ -394,7 +391,6 @@ export function packFromLegacy(data, normals, count, out) {
     const kint = Math.floor(kraw);
     const opacity = withdrawal > 0 ? Math.max(0, Math.min(1, 1 - withdrawal * 4)) : 1;
     const isTile = (kint & 8192) !== 0;
-    const joint = isTile ? ((kint / 16384) | 0) & 3 : 0;
     const isEmissive = (kint & 32) !== 0;
     const nx0 = normals ? normals[i * 3] : 0;
     const ny0 = normals ? normals[i * 3 + 1] : 0;
@@ -439,7 +435,7 @@ export function packFromLegacy(data, normals, count, out) {
     const sx = Math.sqrt(v0) * scaleFactor;
     const sy = Math.sqrt(v1) * scaleFactor;
     const sz = isTile ? 0 : Math.sqrt(v2);
-    const flags = (isTile ? ${r.flagTile} : 0) | (joint << ${r.jointShift}) | (isEmissive ? ${r.flagEmissive} : 0) | (hasNormal ? ${r.flagHasNormal} : 0);
+    const flags = (isTile ? ${r.flagTile} : 0) | (isEmissive ? ${r.flagEmissive} : 0) | (hasNormal ? ${r.flagHasNormal} : 0);
     writeRecord(dst, d, data[s], data[s + 1], data[s + 2], ux, uy, uz, vx, vy, vz, nx, ny, nz, sx, sy, sz, Math.round(data[s + 7]), data[s + 3], opacity, flags, 0);
   }
   return dst;
@@ -451,8 +447,6 @@ function renderRecordGlsl(schema) {
   const r = schema.splatRecord;
   return `export const splatRecordGLSL = \`
 const uint REC_FLAG_TILE = ${r.flagTile}u;
-const uint REC_JOINT_SHIFT = ${r.jointShift}u;
-const uint REC_JOINT_MASK = ${r.jointMask}u;
 const uint REC_FLAG_EMISSIVE = ${r.flagEmissive}u;
 const uint REC_FLAG_HAS_NORMAL = ${r.flagHasNormal}u;
 const uint REC_SHELL_SHIFT = ${r.shellShift}u;
@@ -524,9 +518,6 @@ uint recShell(uint w7) {
   return (w7 >> REC_SHELL_SHIFT) & REC_SHELL_MASK;
 }
 
-int recJoint(uint w7) {
-  return int((w7 >> REC_JOINT_SHIFT) & REC_JOINT_MASK);
-}
 \`;
 `;
 }
@@ -535,8 +526,6 @@ function renderRecordWgsl(schema) {
   const r = schema.splatRecord;
   return `export const splatRecordWGSL = /* wgsl */ \`
 const REC_FLAG_TILE: u32 = ${r.flagTile}u;
-const REC_JOINT_SHIFT: u32 = ${r.jointShift}u;
-const REC_JOINT_MASK: u32 = ${r.jointMask}u;
 const REC_FLAG_EMISSIVE: u32 = ${r.flagEmissive}u;
 const REC_FLAG_HAS_NORMAL: u32 = ${r.flagHasNormal}u;
 const REC_SHELL_SHIFT: u32 = ${r.shellShift}u;
@@ -609,9 +598,6 @@ fn recShell(w7: u32) -> u32 {
   return (w7 >> REC_SHELL_SHIFT) & REC_SHELL_MASK;
 }
 
-fn recJoint(w7: u32) -> u32 {
-  return (w7 >> REC_JOINT_SHIFT) & REC_JOINT_MASK;
-}
 \`;
 
 export const splatRecordWriterWGSL = /* wgsl */ \`

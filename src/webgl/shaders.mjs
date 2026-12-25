@@ -12,7 +12,7 @@ import { waterGLSL } from './water-optics.mjs';
 import { environmentMediaGLSL,environmentMediaSource } from './environment-shaders.mjs';
 import { coverageSource, policyUniforms, maskUniforms, maskVaryings, maskFragment, maskVertex, ownerMaskWrite } from './contribution-shaders.mjs';
 
-import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsGLSL, tileFrameGLSL } from '../splat-tiles.mjs';
+import { SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, tileFrameGLSL } from '../splat-tiles.mjs';
 import { splatRecordGLSL } from '../splat-record-glsl.mjs';
 
 export const scenePaletteSize = 64;
@@ -273,7 +273,7 @@ void projectGrid(vec2 ndc, vec3 screenCov, bool continuous, bool snap, vec2 view
   conic = vec4(vec3(C, -B, A) / det, 1.0);
 }
 ` : ''}
-${surfaceBuffer ? tileFrameGLSL + closeJointsGLSL + (surfaceProject ? '' : placeTileGlsl) : ''}
+${surfaceBuffer ? tileFrameGLSL + (surfaceProject ? '' : placeTileGlsl) : ''}
 ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMeta;\n' : ''}void main(){
   ${surfaceProject ? 'sfBounds = sfConic = sfColor = sfPlane = sfAxial = sfMeta = vec4(0.0);' : ''}
   ${sharedContours ? `
@@ -604,9 +604,8 @@ ${surfaceProject ? 'out vec4 sfBounds, sfConic, sfColor, sfPlane, sfAxial, sfMet
     vec3 toEye = u_camPos - pos;
     vec3 tn = FM * recB[2];
     TileFrame tile = TileFrame(FM * recB[0], FM * recB[1], dot(tn, toEye) < 0.0 ? -tn : tn, recS.xy * sc);
-    tile.halves = closeJoints(recJoint(rec1.w), tile.u, tile.v, tile.halves, length(cam.xyz));
     float facing = dot(tn, toEye);
-    if (tile.halves.x <= 0.0 || (u_cullBackfaces > 0.5 && facing <= 0.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+    if (u_cullBackfaces > 0.5 && facing <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
     v_surfaceWorldNormal = tile.n;
     v_swatch = swatch;
     v_selfLit = (flags & 2) != 0${pointWarp ? ' || isSelfLitInk(warpInk)' : ''} ? 1 : 0;

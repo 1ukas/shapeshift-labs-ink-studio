@@ -1,8 +1,6 @@
 export const SPLAT_BYTES = 32;
 export const SPLAT_WORDS = 8;
 export const REC_FLAG_TILE = 256;
-export const REC_JOINT_SHIFT = 9;
-export const REC_JOINT_MASK = 3;
 export const REC_FLAG_EMISSIVE = 2048;
 export const REC_FLAG_HAS_NORMAL = 4096;
 export const REC_SHELL_SHIFT = 13;
@@ -65,7 +63,6 @@ export const decodeFlags = w7 => w7;
 export const isTileWord = w7 => (w7 & 256) !== 0;
 export const isEmissiveWord = w7 => (w7 & 2048) !== 0;
 export const hasNormalWord = w7 => (w7 & 4096) !== 0;
-export const decodeJoint = w7 => (w7 >>> 9) & 3;
 
 export function setRecordAlpha(u32, base, alpha) {
   const code = encodeAlpha(alpha);
@@ -174,7 +171,7 @@ export function writeRecord(u32, base, x, y, z, ux, uy, uz, vx, vy, vz, nx, ny, 
   u32[base + 4] = tmpQ[1] | (f32ToUf16(sx) << 16);
   u32[base + 5] = f32ToUf16(sy) | (f32ToUf16(sz) << 16);
   u32[base + 6] = (color & 16777215) | ((aCode & 255) << 24);
-  u32[base + 7] = oCode | (flags & 7936) | ((shellSlot & 32767) << 13) | (((aCode >>> 8) & 3) << 28);
+  u32[base + 7] = oCode | (flags & 6400) | ((shellSlot & 32767) << 13) | (((aCode >>> 8) & 3) << 28);
 }
 
 export function writeRubbleRecord(u32, base, x, y, z, sx, sy, sz, color, alpha, deep, tag, index) {
@@ -251,7 +248,6 @@ export function packFromLegacy(data, normals, count, out) {
     const kint = Math.floor(kraw);
     const opacity = withdrawal > 0 ? Math.max(0, Math.min(1, 1 - withdrawal * 4)) : 1;
     const isTile = (kint & 8192) !== 0;
-    const joint = isTile ? ((kint / 16384) | 0) & 3 : 0;
     const isEmissive = (kint & 32) !== 0;
     const nx0 = normals ? normals[i * 3] : 0;
     const ny0 = normals ? normals[i * 3 + 1] : 0;
@@ -296,7 +292,7 @@ export function packFromLegacy(data, normals, count, out) {
     const sx = Math.sqrt(v0) * scaleFactor;
     const sy = Math.sqrt(v1) * scaleFactor;
     const sz = isTile ? 0 : Math.sqrt(v2);
-    const flags = (isTile ? 256 : 0) | (joint << 9) | (isEmissive ? 2048 : 0) | (hasNormal ? 4096 : 0);
+    const flags = (isTile ? 256 : 0) | (isEmissive ? 2048 : 0) | (hasNormal ? 4096 : 0);
     writeRecord(dst, d, data[s], data[s + 1], data[s + 2], ux, uy, uz, vx, vy, vz, nx, ny, nz, sx, sy, sz, Math.round(data[s + 7]), data[s + 3], opacity, flags, 0);
   }
   return dst;

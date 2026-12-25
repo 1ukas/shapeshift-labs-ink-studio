@@ -217,7 +217,6 @@ pub fn pack_record(
         .round()
         .clamp(0.0, schema::REC_OPACITY_MASK as f32) as u32;
     let flag_mask = schema::REC_FLAG_TILE
-        | (schema::REC_JOINT_MASK << schema::REC_JOINT_SHIFT)
         | schema::REC_FLAG_EMISSIVE
         | schema::REC_FLAG_HAS_NORMAL;
     [

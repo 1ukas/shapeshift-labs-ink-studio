@@ -1,7 +1,5 @@
 export const splatRecordWGSL = /* wgsl */ `
 const REC_FLAG_TILE: u32 = 256u;
-const REC_JOINT_SHIFT: u32 = 9u;
-const REC_JOINT_MASK: u32 = 3u;
 const REC_FLAG_EMISSIVE: u32 = 2048u;
 const REC_FLAG_HAS_NORMAL: u32 = 4096u;
 const REC_SHELL_SHIFT: u32 = 13u;
@@ -74,9 +72,6 @@ fn recShell(w7: u32) -> u32 {
   return (w7 >> REC_SHELL_SHIFT) & REC_SHELL_MASK;
 }
 
-fn recJoint(w7: u32) -> u32 {
-  return (w7 >> REC_JOINT_SHIFT) & REC_JOINT_MASK;
-}
 `;
 
 export const splatRecordWriterWGSL = /* wgsl */ `

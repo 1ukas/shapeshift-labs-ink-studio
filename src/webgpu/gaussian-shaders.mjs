@@ -2,7 +2,7 @@ import { captureTransparency } from './selective-transparency.mjs';
 import { pixelAreaShader } from './gaussian-pixel-area.mjs';
 import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
-import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsWGSL, tileFrameWGSL } from '../splat-tiles.mjs';
+import { SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, tileFrameWGSL } from '../splat-tiles.mjs';
 import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
 import { coveredWgsl, drawnGroupBit, hiddenSplatWgsl, markWords, surfaceGroupSplats } from './gaussian-page-cull.mjs';
 import { packedNormalWgsl } from './packed-normal-wgsl.mjs';
@@ -425,7 +425,7 @@ fn projectGroup(at: u32, lane: u32) {
     surfaceSelfLit = point.selfLit;
     ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
     let xyz = (camera.view * vec4f(point.pos, 1.0)).xyz;
-    isSeen = point.alpha > 0.0 && !(isSecond && isCovered(xyz, vec3f(reachOf(point, xyz))));
+    isSeen = point.alpha > 0.0 && !(isSecond && isCovered(xyz, vec3f(reachOf(point))));
     if (isSeen) { ellipse = project(point, xyz, -xyz.z); }
   }
   let isVisible = ellipse.alpha > 0.0;
@@ -477,7 +477,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) workers: v
 
 export const projectionShader = (ray = false, local = false, contours = false, adapter, art = contours, packed = false, radix = false,
   cullOpaque = false, surface = false) =>
-  camera(ray, local, contours, art, surface) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + (surface || adapter?.surface ? surfaceNormalWgsl : '') + (surface ? surfaceIdWgsl + tileFrameWGSL + closeJointsWGSL + splatRecordWGSL : '') + /* wgsl */ `
+  camera(ray, local, contours, art, surface) + (ray ? perspective(local) : '') + (cullOpaque ? opaqueCull : '') + (surface || adapter?.surface ? surfaceNormalWgsl : '') + (surface ? surfaceIdWgsl + tileFrameWGSL + splatRecordWGSL : '') + /* wgsl */ `
 ${surface ? `struct Point {
   w0: vec4u,
   w1: vec4u,
@@ -555,9 +555,9 @@ var<private> identity: vec4u;
 var<private> opacity: f32 = 1.0;
 ${surface || adapter?.surface ? 'var<private> surfaceIndex: u32 = 0u;\nvar<private> surfaceSelfLit: bool = false;' : ''}
 
-${surface ? `fn reachOf(point: SurfacePoint, xyz: vec3f) -> f32 {
+${surface ? `fn reachOf(point: SurfacePoint) -> f32 {
   if (point.isTile) {
-    return length(closeJoints(recJoint(point.flags), point.basis[0], point.basis[1], point.scales.xy, length(xyz)));
+    return length(point.scales.xy);
   }
   return 3.0 * sqrt(max(point.cov[0].x + point.cov[1].y + point.cov[2].z, 0.0));
 }
@@ -574,9 +574,9 @@ fn projectTile(point: SurfacePoint, xyz: vec3f, depth: f32) -> Ellipse {
   let n = select(nRaw, -nRaw, dot(nRaw, outward) < 0.0);
   let u = point.basis[0];
   let v = point.basis[1];
-  let halves = closeJoints(recJoint(point.flags), u, v, point.scales.xy, length(xyz));
+  let halves = point.scales.xy;
   let reach = length(halves);
-  if (reach <= 0.0 || point.alpha * opacity < ${gaussianOpacityCutoff} || depth + reach < camera.clip.x || depth - reach > camera.clip.y ||
+  if (point.alpha * opacity < ${gaussianOpacityCutoff} || depth + reach < camera.clip.x || depth - reach > camera.clip.y ||
       any(abs(xyz.xy) * focal - depth * viewport > reach * sqrt(focal * focal + viewport * viewport))) { return ellipse; }
   let along = turn * u * halves.x;
   return Ellipse(xyz.xy, vec2f(depth, halves.y), along.xy, bitcast<u32>(along.z), point.alpha,

@@ -1,6 +1,5 @@
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
-import { JOINT_CLOSES } from '../splat-tiles.mjs';
 import { packedNormalWgsl } from './packed-normal-wgsl.mjs';
 
 const cullLanes = 64;
@@ -12,8 +11,6 @@ const boxBytes = 32;
 const outlineBytes = 32 + surfaceGroupSplats * 8;
 const settingsBytes = 16;
 const nowhere = '1e30';
-// Seen from beyond this distance the stones of a wall grow over their joints, by this much at most.
-const jointReach = { from: '17.0', grown: '0.16' };
 
 const seenBit = 1;
 const listedBit = 2;
@@ -93,9 +90,7 @@ fn isHiddenSplat(group: u32, lane: u32, staysInPlace: bool, eye: vec3f) -> bool 
   if (facesAway(outline.x, length(size), low + size * 0.5 - eye)) { return true; }
   let place = (vec3f(vec3u(outline.y, outline.y >> 8u, outline.y >> 16u) & vec3u(255u)) + 0.5) / PLACES;
   let center = (camera.view * vec4f(low + size * place, 1.0)).xyz;
-  let shut = ${JOINT_CLOSES.reach} * smoothstep(${JOINT_CLOSES.from}, ${JOINT_CLOSES.to}, length(center) + length(size) / PLACES);
-  let grown = max(shut, select(0.0, ${JOINT_CLOSES.corner}, shut > ${JOINT_CLOSES.swallowed})) * 1.4143;
-  let reach = f32(outline.y >> 24u) / 255.0 * outlines[group].reach + length(size) / PLACES + grown;
+  let reach = f32(outline.y >> 24u) / 255.0 * outlines[group].reach + length(size) / PLACES;
   return isOffScreen(center, reach) || isCovered(center, vec3f(reach));
 }
 `;
@@ -139,8 +134,7 @@ fn listGroup(group: u32, isSecond: bool) {
   var isListed = false;
   if (box.lo.x <= box.hi.x && (isSecond || (state & ${seenBit}u) != 0u)) {
     let center = (camera.view * vec4f((box.lo + box.hi) * 0.5, 1.0)).xyz;
-    let size = (box.hi - box.lo) * 0.5;
-    let half = size + settings.margin + select(0.0, ${jointReach.grown}, length(center) + length(size) > ${jointReach.from});
+    let half = (box.hi - box.lo) * 0.5 + settings.margin;
     let extent = abs(camera.view[0].xyz) * half.x + abs(camera.view[1].xyz) * half.y + abs(camera.view[2].xyz) * half.z;
     isListed = isInFrustum(center, half, extent) && !(isSecond && isCovered(center, extent));
   }

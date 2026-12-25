@@ -1,7 +1,5 @@
 export const splatRecordGLSL = `
 const uint REC_FLAG_TILE = 256u;
-const uint REC_JOINT_SHIFT = 9u;
-const uint REC_JOINT_MASK = 3u;
 const uint REC_FLAG_EMISSIVE = 2048u;
 const uint REC_FLAG_HAS_NORMAL = 4096u;
 const uint REC_SHELL_SHIFT = 13u;
@@ -73,7 +71,4 @@ uint recShell(uint w7) {
   return (w7 >> REC_SHELL_SHIFT) & REC_SHELL_MASK;
 }
 
-int recJoint(uint w7) {
-  return int((w7 >> REC_JOINT_SHIFT) & REC_JOINT_MASK);
-}
 `;

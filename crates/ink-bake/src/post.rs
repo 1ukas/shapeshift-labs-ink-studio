@@ -12,7 +12,6 @@ const OWNER_HASH_PRIME: u32 = 2_654_435_761;
 const MIN_FOOTPRINT: f64 = 1e-12;
 const MAX_ALPHA: f64 = 0.99;
 const FACING_STEPS: f32 = 2.0;
-const FACING_BITS: u32 = 10;
 const LIKE_A_SQUARE: f64 = 0.04;
 const PAGE_SPLATS: usize = 512;
 const CHUNK_SPLATS: usize = 64;
@@ -402,11 +401,6 @@ fn is_tile(w7: u32) -> bool {
 }
 
 #[inline]
-fn joint_of(w7: u32) -> u32 {
-    (w7 >> schema::REC_JOINT_SHIFT) & schema::REC_JOINT_MASK
-}
-
-#[inline]
 fn tile_area(w4: u32, w5: u32) -> f64 {
     let s = decode_scales(w4, w5);
     let area = (s[0] as f64 * s[1] as f64) / 3.0;
@@ -484,7 +478,7 @@ pub fn coarsen(
         let has_n = (w7 & schema::REC_FLAG_HAS_NORMAL) != 0;
         let n_vec = if has_n { normal } else { [0.0, 0.0, 0.0] };
         let (facing, weight) = if is_tile(w7) {
-            (facing_of(n_vec) | (joint_of(w7) << FACING_BITS), tile_area(w4, w5))
+            (facing_of(n_vec), tile_area(w4, w5))
         } else {
             (0, 1.0)
         };
@@ -633,7 +627,7 @@ pub fn coarsen(
         let normal_len = if n_len == 0.0 { 1.0 } else { n_len };
         let avg_n = [nx / normal_len, ny / normal_len, nz / normal_len];
         let first_w7 = data[first + 7];
-        let flags = (first_w7 & (schema::REC_FLAG_TILE | (schema::REC_JOINT_MASK << schema::REC_JOINT_SHIFT) | schema::REC_FLAG_EMISSIVE))
+        let flags = (first_w7 & (schema::REC_FLAG_TILE | schema::REC_FLAG_EMISSIVE))
             | if has_n { schema::REC_FLAG_HAS_NORMAL } else { 0 };
 
         let rec = if scratch.g_facing[g] != 0 {

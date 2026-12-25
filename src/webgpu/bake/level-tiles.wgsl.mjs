@@ -27,7 +27,6 @@ const LEVELS: u32 = ${LEVELS}u;
 const LEAST_FOOTPRINT: f32 = 1e-12;
 const MOST_ALPHA: f32 = 0.99;
 const LIKE_A_SQUARE: f32 = 0.04;
-const FACING_BITS: u32 = 10u;
 const CHUNKS: u32 = 8u;
 const CHUNK_SPLATS: u32 = ${PAGE_SPLATS / 8}u;
 const FAR_AWAY: f32 = 1e30;
@@ -123,7 +122,7 @@ fn faceDetail(index: u32) {
   if (!isTile(record)) { return; }
   let normal = select(vec3f(0.0), recBasis(record[3], record[4])[2], hasNormal(record));
   let steps = vec3u(sign(normal) * floor(abs(normal) * 2.0 + 0.5) + 2.0);
-  facings[index] = ((512u + steps.x * 64u + steps.y * 8u + steps.z) & 1023u) | (recJoint(record[7]) << FACING_BITS) | (1u << 12u);
+  facings[index] = 512u + steps.x * 64u + steps.y * 8u + steps.z;
 }
 
 fn clearCell(slot: u32) { atomicStore(&cells[slot], 0u); }
@@ -307,7 +306,7 @@ fn foldCell(index: u32) {
   else if (isFacing) { shape = facingShape(cov, normal); }
   else { shape = freeShape(cov); }
   let at = origin + mean;
-  let flags = (start[7] & (REC_FLAG_TILE | (REC_JOINT_MASK << REC_JOINT_SHIFT) | REC_FLAG_EMISSIVE)) | select(0u, REC_FLAG_HAS_NORMAL, isFacing);
+  let flags = (start[7] & (REC_FLAG_TILE | REC_FLAG_EMISSIVE)) | select(0u, REC_FLAG_HAS_NORMAL, isFacing);
   let place = params.count + slot.index;
   placed[place] = recPack(at, shape.basis, shape.scales, recColor(lead[6]), alpha, flags);
   placedOwners[place] = placedOwners[first];

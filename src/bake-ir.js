@@ -3,14 +3,7 @@ const BakeIR = (() => {
   const OP = SCHEMA.opcodes;
   const PAT = SCHEMA.patterns;
   const FLAG = SCHEMA.primFlags;
-  const TILE_FLAGS = {
-    true: FLAG.TILE,
-    stone: FLAG.TILE | FLAG.STONE,
-    pier: FLAG.TILE | FLAG.STONE | FLAG.PIER_LOW | FLAG.PIER_HIGH,
-    pierLeft: FLAG.TILE | FLAG.STONE | FLAG.PIER_LOW,
-    pierRight: FLAG.TILE | FLAG.STONE | FLAG.PIER_HIGH
-  };
-  const tileFlags = ({ tile, mat }) => TILE_FLAGS[tile] ?? (mat?.tile ? FLAG.TILE : 0);
+  const tileFlags = ({ tile, mat }) => (tile || mat?.tile ? FLAG.TILE : 0);
   const HEADER_STRIDE = SCHEMA.headerStride;
   const LAYER_STRIDE = SCHEMA.layerStride;
   const PRIM_META_STRIDE = SCHEMA.primMetaStride;

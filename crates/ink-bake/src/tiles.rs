@@ -12,15 +12,6 @@ use crate::{is_claimed, painted_by};
 
 type Vec3 = [f32; 3];
 
-// What a tile does with the joint beside it once the camera is far away.
-#[derive(Clone, Copy)]
-pub enum Joint {
-    None = 0,
-    Closed = 1,
-    Side = 2,
-    Course = 3,
-}
-
 #[derive(Clone, Copy)]
 pub struct Patch {
     pub c: Vec3,
@@ -29,7 +20,6 @@ pub struct Patch {
     pub n: Vec3,
     pub hu: f32,
     pub hv: f32,
-    pub joint: Joint,
 }
 
 impl Patch {
@@ -103,39 +93,30 @@ fn faces_of(scene: &Scene, p: &Prim, faces: &mut Vec<Patch>) {
     let dir = |v: Vec3| p.axes.map_or(v, |ax| ax.to_world_dir(v[0], v[1], v[2]));
     let placed = |c: Vec3, u: Vec3, v: Vec3, n: Vec3, hu: f32, hv: f32| {
         let d = dir(c);
-        Patch { c: std::array::from_fn(|i| p.bc[i] + d[i]), u: dir(u), v: dir(v), n: dir(n), hu, hv, joint: Joint::None }
+        Patch { c: std::array::from_fn(|i| p.bc[i] + d[i]), u: dir(u), v: dir(v), n: dir(n), hu, hv }
     };
     match p.payload {
         PrimPayload::Box { hx, hy, hz, rd } => {
             let half = [hx, hy, hz];
-            let is_stone = (p.flags & schema::FLAG_STONE) != 0;
-            let side_joint = if is_stone { Joint::Side } else { Joint::None };
-            let joint_of = |axis: usize, side: f32| match axis {
-                2 if is_stone => Joint::Closed,
-                0 if (p.flags & if side > 0.0 { schema::FLAG_PIER_HIGH } else { schema::FLAG_PIER_LOW }) != 0 => Joint::Course,
-                _ => side_joint,
-            };
             let unit = |axis: usize, k: f32| -> Vec3 { std::array::from_fn(|i| if i == axis { k } else { 0.0 }) };
             for a in 0..3 {
                 let (b, c) = ((a + 1) % 3, (a + 2) % 3);
                 for side in [-1.0f32, 1.0] {
-                    let face = placed(unit(a, side * half[a]), unit(b, 1.0), unit(c, 1.0), unit(a, side), half[b] - rd, half[c] - rd);
-                    faces.push(Patch { joint: joint_of(a, side), ..face });
+                    faces.push(placed(unit(a, side * half[a]), unit(b, 1.0), unit(c, 1.0), unit(a, side), half[b] - rd, half[c] - rd));
                 }
                 if rd == 0.0 {
                     continue;
                 }
                 for (sb, sc) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
                     let across = |kb: f32, kc: f32| -> Vec3 { std::array::from_fn(|i| if i == b { kb } else if i == c { kc } else { 0.0 }) };
-                    let chamfer = placed(
+                    faces.push(placed(
                         across(sb * (half[b] - rd * 0.5), sc * (half[c] - rd * 0.5)),
                         unit(a, 1.0),
                         across(-sb * FRAC_1_SQRT_2, sc * FRAC_1_SQRT_2),
                         across(sb * FRAC_1_SQRT_2, sc * FRAC_1_SQRT_2),
                         half[a] - rd * 0.5,
                         rd * FRAC_1_SQRT_2,
-                    );
-                    faces.push(Patch { joint: side_joint, ..chamfer });
+                    ));
                 }
             }
         }
@@ -216,7 +197,6 @@ fn tube_faces(scene: &Scene, segment: usize, faces: &mut Vec<Patch>) {
             n,
             hu: along,
             hv: across,
-            joint: Joint::None,
         }
     };
     let (r0, widening) = (t.r0[segment], t.rdiff[segment]);

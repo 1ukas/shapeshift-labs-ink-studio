@@ -33,11 +33,6 @@ export const tilesWgsl = /* wgsl */ `
 ${faceKinds}
 const FACE_FLIPPED: u32 = ${FLIPPED}u;
 
-const JOINT_NONE: u32 = 0u;
-const JOINT_CLOSED: u32 = 1u;
-const JOINT_SIDE: u32 = 2u;
-const JOINT_COURSE: u32 = 3u;
-
 const OPEN: u32 = 1u;
 const SKIP_STEP: u32 = 0x100u;
 const NEAR_REACH: f32 = ${NEAR_REACH};
@@ -55,7 +50,6 @@ struct Face {
   u: vec3f, halfU: f32,
   v: vec3f, halfV: f32,
   normal: vec3f, shade: f32,
-  joint: u32, padA: u32, padB: u32, padC: u32,
 }
 struct Patch { face: u32, a: f32, b: f32, halfU: f32, halfV: f32, firstSample: u32 }
 // A change packs the steps before it, at it and beside it as three bytes.
@@ -89,15 +83,8 @@ fn unit(axis: u32, size: f32) -> vec3f {
   return v;
 }
 
-fn boxJoint(flags: u32, axis: u32, side: f32) -> u32 {
-  let isStone = (flags & FLAG_STONE) != 0u;
-  if (axis == 2u && isStone) { return JOINT_CLOSED; }
-  if (axis == 0u && (flags & select(FLAG_PIER_LOW, FLAG_PIER_HIGH, side > 0.0)) != 0u) { return JOINT_COURSE; }
-  return select(JOINT_NONE, JOINT_SIDE, isStone);
-}
-
-fn localFace(center: vec3f, u: vec3f, v: vec3f, normal: vec3f, halfU: f32, halfV: f32, joint: u32) -> Face {
-  return Face(center, 0u, u, halfU, v, halfV, normal, 0.0, joint, 0u, 0u, 0u);
+fn localFace(center: vec3f, u: vec3f, v: vec3f, normal: vec3f, halfU: f32, halfV: f32) -> Face {
+  return Face(center, 0u, u, halfU, v, halfV, normal, 0.0);
 }
 
 fn placed(shape: u32, face: Face) -> Face {
@@ -113,14 +100,13 @@ fn placed(shape: u32, face: Face) -> Face {
 fn boxFace(shape: u32, item: u32) -> Face {
   let half = prims[shape].shape.xyz;
   let round = prims[shape].shape.w;
-  let flags = prims[shape].flags;
   if (item < 6u) {
     let axis = item / 2u;
     let side = f32(item % 2u) * 2.0 - 1.0;
     let b = (axis + 1u) % 3u;
     let c = (axis + 2u) % 3u;
     return placed(shape, localFace(unit(axis, side * half[axis]), unit(b, 1.0), unit(c, 1.0), unit(axis, side),
-      half[b] - round, half[c] - round, boxJoint(flags, axis, side)));
+      half[b] - round, half[c] - round));
   }
   let edge = item - 6u;
   let axis = edge / 4u;
@@ -133,7 +119,7 @@ fn boxFace(shape: u32, item: u32) -> Face {
     unit(axis, 1.0),
     unit(b, -sb * SQRT_HALF) + unit(c, sc * SQRT_HALF),
     unit(b, sb * SQRT_HALF) + unit(c, sc * SQRT_HALF),
-    half[axis] - round * 0.5, round * SQRT_HALF, select(JOINT_NONE, JOINT_SIDE, (flags & FLAG_STONE) != 0u)));
+    half[axis] - round * 0.5, round * SQRT_HALF));
 }
 
 fn edgeFace(shape: u32, item: u32) -> Face {
@@ -146,7 +132,7 @@ fn edgeFace(shape: u32, item: u32) -> Face {
   let isInward = outline(first, prims[shape].count, middle + vec2f(u.y, -u.x) * 0.01) < 0.0;
   let side = select(1.0, -1.0, isInward);
   return placed(shape, localFace(vec3f(middle, 0.0), vec3f(u, 0.0), vec3f(0.0, 0.0, 1.0), vec3f(u.y, -u.x, 0.0) * side,
-    size * 0.5, prims[shape].shape.x * 0.5, JOINT_NONE));
+    size * 0.5, prims[shape].shape.x * 0.5));
 }
 
 fn capFace(shape: u32, item: u32) -> Face {
@@ -155,7 +141,7 @@ fn capFace(shape: u32, item: u32) -> Face {
   let hi = vec2f(f(box + 2u), f(box + 3u));
   let side = f32(item) * 2.0 - 1.0;
   return placed(shape, localFace(vec3f((lo + hi) * 0.5, side * prims[shape].shape.x * 0.5), vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0),
-    vec3f(0.0, 0.0, side), (hi.x - lo.x) * 0.5, (hi.y - lo.y) * 0.5, JOINT_NONE));
+    vec3f(0.0, 0.0, side), (hi.x - lo.x) * 0.5, (hi.y - lo.y) * 0.5));
 }
 
 fn tubeFace(shape: u32, source: Source) -> Face {
@@ -186,7 +172,7 @@ fn tubeFace(shape: u32, source: Source) -> Face {
   let out = u * cos(turn) + v * sin(turn);
   let normal = out * cos(tilt) + pole * sin(tilt);
   return localFace(f3(s) + axis * (size * middle) + normal * radius, pole * cos(tilt) - out * sin(tilt),
-    v * cos(turn) - u * sin(turn), normal, halfU, halfV, JOINT_NONE);
+    v * cos(turn) - u * sin(turn), normal, halfU, halfV);
 }
 
 fn faceOf(source: Source) -> Face {
@@ -532,7 +518,7 @@ fn packTile(index: u32) {
   let tile = tiles[index];
   let face = faces[tile.face];
   let center = pointOn(tile.face, tile.a, tile.b);
-  let flags = REC_FLAG_TILE | REC_FLAG_HAS_NORMAL | (face.joint << REC_JOINT_SHIFT) | emissiveFlag(tile.tone);
+  let flags = REC_FLAG_TILE | REC_FLAG_HAS_NORMAL | emissiveFlag(tile.tone);
   let slot = takeSlot(COUNT_SPLATS, params.splatCapacity, OVERFLOW_SPLATS);
   if (!slot.isFree) { return; }
   splats[slot.index] = recPack(center, mat3x3f(face.u, face.v, face.normal), vec3f(tile.halfU, tile.halfV, 0.0), tile.tone, REC_ALPHA_SOLID, flags);

@@ -131,7 +131,7 @@ function createWorkspace(device, capacity) {
   const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
   const allocate = (label, size, usage = STORAGE) => device.createBuffer({ label: `Tile bake ${label}`, size, usage });
   // The stages run one after the other, so they work in the same memory.
-  const tileWork = layOut({ faces: capacity.faces * 80, patches: capacity.patches * 24, next: capacity.patches * 24, mixed: capacity.patches * 24,
+  const tileWork = layOut({ faces: capacity.faces * 64, patches: capacity.patches * 24, next: capacity.patches * 24, mixed: capacity.patches * 24,
     samples: capacity.samples * 4, sights: capacity.samples * 4, touching: capacity.samples * 4 });
   const sampleWork = layOut({ candidates: BATCH * 32, settled: BATCH * 32, dabs: capacity.dabs * 32, links: capacity.dabs * 4, states: capacity.dabs * 4 });
   const buffers = {

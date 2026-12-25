@@ -390,9 +390,8 @@ pub fn tile_tone(scene: &Scene, grid: &SpatialGrid, noise: &BuilderNoise, mat: &
 }
 
 pub fn pack_tile(tone: Tone, patch: &Patch, owner_id: u32, out: &mut Splats) {
-    let Patch { c, u, v, n, hu, hv, joint } = *patch;
+    let Patch { c, u, v, n, hu, hv } = *patch;
     let flags = schema::REC_FLAG_TILE
-        | (((joint as u32) & schema::REC_JOINT_MASK) << schema::REC_JOINT_SHIFT)
         | if tone.is_emissive { schema::REC_FLAG_EMISSIVE } else { 0 }
         | schema::REC_FLAG_HAS_NORMAL;
     let rec = crate::record::pack_record(c, u, v, n, [hu, hv, 0.0], tone.rgb, SOLID_ALPHA, 1.0, flags, 0);

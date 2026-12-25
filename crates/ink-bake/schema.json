@@ -35,8 +35,6 @@
     "opacityShift": 0,
     "opacityMask": 255,
     "flagTile": 256,
-    "jointShift": 9,
-    "jointMask": 3,
     "flagEmissive": 2048,
     "flagHasNormal": 4096,
     "shellShift": 13,
@@ -85,10 +83,7 @@
     "HAS_BUMP": 16,
     "NO_SHADOW_CAST": 32,
     "HAS_MAX_THICKNESS": 64,
-    "TILE": 128,
-    "STONE": 256,
-    "PIER_LOW": 512,
-    "PIER_HIGH": 1024
+    "TILE": 128
   },
   "surfaceClaims": {
     "touch": 0.005,
