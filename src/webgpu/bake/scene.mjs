@@ -356,8 +356,8 @@ export function readShapes(packed) {
   return { ir, prims, derived };
 }
 
-// Everything a shader needs to measure the distance to a shape. `tables` go into the world buffer behind it.
-function packShapes({ ir, prims, derived }, tables = {}) {
+// Everything a shader needs to measure the distance to a shape. The world buffer holds the pieces of `world` one after the other, the `tables` last.
+function packShapes({ ir, prims, derived }, tables) {
   const { words, offsets } = joinWords({
     floats: ir.extras,
     derived: Float32Array.from(derived),
@@ -367,12 +367,16 @@ function packShapes({ ir, prims, derived }, tables = {}) {
     paths: ir.paths,
     maskPolys: ir.maskPolys,
     maskVerts: ir.maskVerts,
-    ...noiseTables(ir.settings[10]),
-    ...tables
+    ...noiseTables(ir.settings[10])
   });
+  let end = words.length;
+  for (const [name, table] of Object.entries(tables)) {
+    offsets[name] = end;
+    end += table.length;
+  }
   return {
     prims: packPrims(prims),
-    world: words,
+    world: [words, ...Object.values(tables)],
     offsets,
     pathCount: ir.settings[1],
     paletteCount: ir.settings[0],

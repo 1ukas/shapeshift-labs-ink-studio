@@ -182,10 +182,10 @@ export async function createTileBaker(device, capacity) {
     return tileGroups.get(scene);
   }
 
-  const allocateFor = (label, words) => device.createBuffer({ label: `Tile bake ${label}`, size: Math.max(ROW_WORDS * 4, words.byteLength), usage: STORAGE | COPY_DST });
+  const allocateFor = (label, byteLength) => device.createBuffer({ label: `Tile bake ${label}`, size: Math.max(ROW_WORDS * 4, byteLength), usage: STORAGE | COPY_DST });
 
   function upload(label, words) {
-    const buffer = allocateFor(label, words);
+    const buffer = allocateFor(label, words.byteLength);
     device.queue.writeBuffer(buffer, 0, words);
     return buffer;
   }
@@ -194,15 +194,21 @@ export async function createTileBaker(device, capacity) {
   // `pause` runs before each step of the upload, and the load is given up when it throws.
   async function load(scene, { opacities = null, pause = () => {} } = {}) {
     const fade = opacities && upload('owner opacities', opacities);
-    const lists = [scene.prims, scene.world, scene.sources];
-    const [prims, world, sources] = ['shapes', 'world', 'face sources'].map((label, i) => allocateFor(label, lists[i]));
+    const contents = [[scene.prims], scene.world, [scene.sources]];
+    const [prims, world, sources] = ['shapes', 'world', 'face sources'].map((label, i) => (
+      allocateFor(label, contents[i].reduce((sum, piece) => sum + piece.byteLength, 0))
+    ));
     const buffers = [prims, world, sources, fade];
     const release = () => buffers.forEach(buffer => buffer?.destroy());
     try {
-      for (const [i, words] of lists.entries()) {
-        for (let first = 0; first < words.length; first += UPLOAD_WORDS) {
-          await pause();
-          device.queue.writeBuffer(buffers[i], first * 4, words, first, Math.min(UPLOAD_WORDS, words.length - first));
+      for (const [i, pieces] of contents.entries()) {
+        let start = 0;
+        for (const words of pieces) {
+          for (let first = 0; first < words.length; first += UPLOAD_WORDS) {
+            await pause();
+            device.queue.writeBuffer(buffers[i], (start + first) * 4, words, first, Math.min(UPLOAD_WORDS, words.length - first));
+          }
+          start += words.length;
         }
       }
     } catch (error) {

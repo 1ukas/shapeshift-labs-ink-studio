@@ -82,31 +82,39 @@ impl SearchGrid {
 
     fn clear_runs(&mut self) {
         self.runs.clear();
-        self.runs.resize(self.cell_count(), Run { layer: NONE, header: 0 });
+        self.runs.reserve(self.cell_count());
+        for _ in 0..self.brick_count {
+            self.runs.extend_from_slice(&[Run { layer: NONE, header: 0 }; BRICK_CELLS]);
+        }
     }
 
     fn count_items(&mut self, members: &[Member]) {
         self.clear_runs();
         self.cells.clear();
         self.cells.resize(self.cell_count() + 1, 0);
-        let Self { dims, runs, bricks, cells, .. } = self;
         for member in members {
-            for_each_column(member, *dims, bricks, |range| {
-                for (run, count) in runs[range.clone()].iter_mut().zip(&mut cells[range.start + 1..range.end + 1]) {
-                    if run.layer == member.layer {
-                        *count += 1;
-                    } else if !member.is_negative {
-                        run.layer = member.layer;
-                        *count += 1 + RUN_HEADER;
-                    }
-                }
-            });
+            self.count_member(member);
         }
         let mut total = 0;
-        for cell in cells.iter_mut() {
-            total += *cell;
-            *cell = total;
+        for brick in self.cells.chunks_mut(BRICK_CELLS) {
+            total = sum_up(brick, total);
         }
+    }
+
+    // Browsers optimize a function between two calls but never inside a running one, so every member gets a call of its own.
+    #[inline(never)]
+    fn count_member(&mut self, member: &Member) {
+        let Self { dims, runs, bricks, cells, .. } = self;
+        for_each_column(member, *dims, bricks, |range| {
+            for (run, count) in runs[range.clone()].iter_mut().zip(&mut cells[range.start + 1..range.end + 1]) {
+                if run.layer == member.layer {
+                    *count += 1;
+                } else if !member.is_negative {
+                    run.layer = member.layer;
+                    *count += 1 + RUN_HEADER;
+                }
+            }
+        });
     }
 
     fn write_items(&mut self, members: &[Member]) {
@@ -115,25 +123,38 @@ impl SearchGrid {
         self.cursor.extend_from_slice(&self.cells[..self.cells.len() - 1]);
         self.items.clear();
         self.items.resize(self.cells[self.cells.len() - 1] as usize, 0);
-        let Self { dims, runs, bricks, cursor, items, .. } = self;
         for member in members {
-            for_each_column(member, *dims, bricks, |range| {
-                for (run, next) in runs[range.clone()].iter_mut().zip(&mut cursor[range]) {
-                    if run.layer != member.layer {
-                        if member.is_negative {
-                            continue;
-                        }
-                        *run = Run { layer: member.layer, header: *next };
-                        items[*next as usize] = member.layer;
-                        *next += RUN_HEADER;
-                    }
-                    items[run.header as usize + 1] += if member.is_negative { NEGATIVE_STEP } else { 1 };
-                    items[*next as usize] = member.index;
-                    *next += 1;
-                }
-            });
+            self.write_member(member);
         }
     }
+
+    #[inline(never)]
+    fn write_member(&mut self, member: &Member) {
+        let Self { dims, runs, bricks, cursor, items, .. } = self;
+        for_each_column(member, *dims, bricks, |range| {
+            for (run, next) in runs[range.clone()].iter_mut().zip(&mut cursor[range]) {
+                if run.layer != member.layer {
+                    if member.is_negative {
+                        continue;
+                    }
+                    *run = Run { layer: member.layer, header: *next };
+                    items[*next as usize] = member.layer;
+                    *next += RUN_HEADER;
+                }
+                items[run.header as usize + 1] += if member.is_negative { NEGATIVE_STEP } else { 1 };
+                items[*next as usize] = member.index;
+                *next += 1;
+            }
+        });
+    }
+}
+
+#[inline(never)]
+fn sum_up(counts: &mut [u32], before: u32) -> u32 {
+    counts.iter_mut().fold(before, |total, count| {
+        *count += total;
+        *count
+    })
 }
 
 // Cells of a brick that follow each other along z lie next to each other in memory.

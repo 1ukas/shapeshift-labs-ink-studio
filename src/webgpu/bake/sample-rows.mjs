@@ -9,6 +9,9 @@ const POLY_FACE_FLOATS = 11;
 const STRAIGHT_JOINT = 0.95;
 const SMALLEST_ACROSS = 1e-4;
 
+const ROWS_AT_FIRST = 1 << 14;
+const NOWHERE = [];
+
 export const ROW_WORDS = 12;
 export const SPAN_WORDS = 3;
 export const ROW = {
@@ -156,36 +159,58 @@ const ROWS_OF = {
   [OP.VAULT]: vaultRows, [OP.VAULT_DOME]: domeRows, [OP.HEIGHTFIELD]: groundRows, [OP.POLY]: polyRows
 };
 
+function createRowList() {
+  let words = new Uint32Array(ROWS_AT_FIRST * ROW_WORDS);
+  let places = new Float32Array(words.buffer);
+  let end = 0;
+  return {
+    get count() { return end / ROW_WORDS; },
+    add(root, shape, kind, item, n, m, count, at) {
+      if (end === words.length) {
+        const longer = new Uint32Array(words.length * 2);
+        longer.set(words);
+        words = longer;
+        places = new Float32Array(words.buffer);
+      }
+      words[end] = root;
+      words[end + 1] = shape;
+      words[end + 2] = kind;
+      words[end + 4] = item;
+      words[end + 5] = n;
+      words[end + 6] = m;
+      words[end + 7] = count;
+      for (let i = 0; i < at.length; i++) places[end + 8 + i] = at[i];
+      end += ROW_WORDS;
+    },
+    finish: () => words.slice(0, end)
+  };
+}
+
 // The samples of a shape in runs that a shader can count through, in the order in which Rust takes them.
 // Each shape has a span of rows with its number of samples, and the box it lies in.
 export function sampleRows(order, prims, extras, derived) {
-  const words = [];
-  const floats = [];
+  const rows = createRowList();
   const spans = new Uint32Array(order.length * SPAN_WORDS);
   const boxes = new Float64Array(order.length * 6);
   order.forEach((root, span) => {
     const prim = prims[root];
     const res = prim.bump[0] > 0 ? single(prim.res * single(0.8)) : prim.res;
-    const first = words.length / ROW_WORDS;
+    const first = rows.count;
     let samples = 0;
     const isMasked = prim.op === OP.CUT && extras[prim.extra + 1] !== 0;
     const parts = prim.op === OP.CUT ? prim.tools + 1 : 1;
     for (let part = 0; part < parts; part++) {
       const shape = prim.op === OP.CUT ? prim.children + part : root;
       const mask = isMasked ? (part === 0 ? OUTSIDE_TOOLS : INSIDE_BASE) : 0;
-      const add = (kind, { item = 0, n = 0, m = 0, count = n, at = [] }) => {
+      const add = (kind, { item = 0, n = 0, m = 0, count = n, at = NOWHERE }) => {
         if (!count) return;
-        floats[words.length / ROW_WORDS] = at;
-        words.push(root, shape, kind | mask, 0, item, n, m, count, 0, 0, 0, 0);
+        rows.add(root, shape, kind | mask, item, n, m, count, at);
         samples += count;
       };
       ROWS_OF[prims[shape].op](prims[shape], res, add, { extras, derived });
     }
-    spans.set([first, words.length / ROW_WORDS, samples], span * SPAN_WORDS);
+    spans.set([first, rows.count, samples], span * SPAN_WORDS);
     boxes.set(prim.world, span * 6);
   });
-  const rows = Uint32Array.from(words);
-  const places = new Float32Array(rows.buffer);
-  floats.forEach((at, row) => places.set(at, row * ROW_WORDS + 8));
-  return { rows, spans, boxes };
+  return { rows: rows.finish(), spans, boxes };
 }
