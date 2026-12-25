@@ -1,10 +1,19 @@
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
+import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
 
 const cullLanes = 64;
-const boxFloats = 8;
+export const surfaceGroupSplats = 128;
+export const markWords = surfaceGroupSplats / 32;
+export const drawnGroupBit = 2 ** 31;
+export const retestGroupBit = 2 ** 30;
+const pageGroups = pageSplats / surfaceGroupSplats;
+const boxBytes = 32;
 const settingsBytes = 16;
-const markWords = pageSplats / 32;
-export const drawnPageBit = 0x80000000;
+const nowhere = '1e30';
+// A drawn splat that got hidden is noticed within this many frames.
+const retestFrames = 8;
+// Seen from beyond this distance the stones of a wall grow over their joints, by this much at most.
+const jointReach = { from: '17.0', grown: '0.16' };
 
 const seenBit = 1;
 const listedBit = 2;
@@ -51,14 +60,15 @@ fn isCovered(center: vec3f, extent: vec3f) -> bool {
 
 const cullShader = /* wgsl */ `
 struct Camera { view: mat4x4f, viewport: vec4f, clip: vec4f }
-struct Box { lo: vec3f, bank: u32, hi: vec3f, spare: u32 }
-struct Settings { pages: u32, bank: u32, margin: f32, spare: u32 }
-struct Pages { count: atomic<u32>, list: array<u32> }
+struct Box { lo: vec3f, hi: vec3f }
+struct Settings { groups: u32, bank: u32, margin: f32, turn: u32 }
+struct Listed { count: atomic<u32>, list: array<u32> }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<uniform> settings: Settings;
 @group(0) @binding(2) var<storage, read> boxes: array<Box>;
 @group(0) @binding(3) var<storage, read_write> states: array<u32>;
-@group(0) @binding(4) var<storage, read_write> pages: Pages;
+@group(0) @binding(4) var<storage, read_write> listed: Listed;
+@group(0) @binding(6) var<storage, read> banks: array<u32>;
 ${coveredWgsl(5)}
 
 fn isOutside(center: vec3f, half: vec3f, plane: vec3f, reach: vec3f) -> bool {
@@ -76,74 +86,124 @@ fn isInFrustum(center: vec3f, half: vec3f, extent: vec3f) -> bool {
   return true;
 }
 
-fn listPage(page: u32, isSecond: bool) {
-  if (page >= settings.pages) { return; }
-  let box = boxes[page];
-  let state = states[page];
-  if (box.bank != settings.bank) {
-    states[page] = state & ${seenBit}u;
+fn listGroup(group: u32, isSecond: bool) {
+  if (group >= settings.groups) { return; }
+  let state = states[group];
+  if (banks[group / ${pageGroups}u] != settings.bank) {
+    states[group] = state & ${seenBit}u;
     return;
   }
+  let box = boxes[group];
   var isListed = false;
-  if (isSecond || (state & ${seenBit}u) != 0u) {
-    let half = (box.hi - box.lo) * 0.5 + settings.margin;
+  if (box.lo.x <= box.hi.x && (isSecond || (state & ${seenBit}u) != 0u)) {
     let center = (camera.view * vec4f((box.lo + box.hi) * 0.5, 1.0)).xyz;
+    let size = (box.hi - box.lo) * 0.5;
+    let half = size + settings.margin + select(0.0, ${jointReach.grown}, length(center) + length(size) > ${jointReach.from});
     let extent = abs(camera.view[0].xyz) * half.x + abs(camera.view[1].xyz) * half.y + abs(camera.view[2].xyz) * half.z;
     isListed = isInFrustum(center, half, extent) && !(isSecond && isCovered(center, extent));
   }
   let isDrawn = isSecond && (state & ${listedBit}u) != 0u;
-  if (isListed) { pages.list[atomicAdd(&pages.count, 1u)] = page | select(0u, ${drawnPageBit}u, isDrawn); }
+  if (isListed) {
+    let isRetested = (group + settings.turn) % ${retestFrames}u == 0u;
+    listed.list[atomicAdd(&listed.count, 1u)] = group | select(0u, ${drawnGroupBit}u, isDrawn) | select(0u, ${retestGroupBit}u, isRetested);
+  }
   let isSeen = select((state & ${seenBit}u) != 0u, isListed, isSecond);
-  states[page] = select(0u, ${seenBit}u, isSeen) | select(0u, ${listedBit}u, isListed);
+  states[group] = select(0u, ${seenBit}u, isSeen) | select(0u, ${listedBit}u, isListed);
 }
 
 @compute @workgroup_size(${cullLanes})
-fn listSeen(@builtin(global_invocation_id) id: vec3u) { listPage(id.x, false); }
+fn listSeen(@builtin(global_invocation_id) id: vec3u) { listGroup(id.x, false); }
 @compute @workgroup_size(${cullLanes})
-fn listUncovered(@builtin(global_invocation_id) id: vec3u) { listPage(id.x, true); }
+fn listUncovered(@builtin(global_invocation_id) id: vec3u) { listGroup(id.x, true); }
+`;
+
+const boxShader = /* wgsl */ `
+${splatRecordWGSL}
+struct Chunk { identity: vec4u, splats: array<array<u32, 8>> }
+struct Box { lo: vec3f, hi: vec3f }
+@group(0) @binding(0) var<storage, read> chunk: Chunk;
+@group(0) @binding(1) var<storage, read> changed: array<u32>;
+@group(0) @binding(2) var<storage, read_write> boxes: array<Box>;
+
+@compute @workgroup_size(${pageGroups})
+fn boxPage(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let group = changed[id.x] * ${pageGroups}u + lane;
+  var box = Box(vec3f(${nowhere}), vec3f(-${nowhere}));
+  for (var i = group * ${surfaceGroupSplats}u; i < (group + 1u) * ${surfaceGroupSplats}u; i++) {
+    let splat = chunk.splats[i];
+    if (recAlpha(splat[6], splat[7]) <= 0.0) { continue; }
+    let at = vec3f(bitcast<f32>(splat[0]), bitcast<f32>(splat[1]), bitcast<f32>(splat[2]));
+    let basis = recBasis(splat[3], splat[4]);
+    let scales = recScales(splat[4], splat[5]);
+    let isTile = (splat[7] & REC_FLAG_TILE) != 0u;
+    let disc = 3.0 * sqrt(mat3x3f(basis[0] * basis[0], basis[1] * basis[1], basis[2] * basis[2]) * (scales * scales));
+    let reach = select(disc, abs(basis[0]) * scales.x + abs(basis[1]) * scales.y, isTile) * 1.001 + 1e-5 * (1.0 + abs(at));
+    box.lo = min(box.lo, at - reach);
+    box.hi = max(box.hi, at + reach);
+  }
+  boxes[group] = box;
+}
 `;
 
 export async function createPageCull(device, camera, pyramid) {
   const usage = GPUBufferUsage;
   const buffer = (label, size, use) => device.createBuffer({ label, size, usage: use });
-  const module = device.createShaderModule({ label: 'Gaussian page cull', code: cullShader });
-  const layout = device.createBindGroupLayout({ label: 'Gaussian page cull', entries: [
-    ...['uniform', 'uniform', 'read-only-storage', 'storage', 'storage'].map((type, binding) =>
-      ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } })),
+  const module = device.createShaderModule({ label: 'Gaussian group cull', code: cullShader });
+  const layout = device.createBindGroupLayout({ label: 'Gaussian group cull', entries: [
+    ...['uniform', 'uniform', 'read-only-storage', 'storage', 'storage', null, 'read-only-storage'].flatMap((type, binding) =>
+      (type ? [{ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } }] : [])),
     { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } }
   ] });
-  const [seen, uncovered] = await Promise.all(['listSeen', 'listUncovered'].map(entryPoint => device.createComputePipelineAsync({
-    label: 'Gaussian ' + entryPoint, layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module, entryPoint } })));
-  const settings = buffer('Gaussian page cull settings', settingsBytes, usage.UNIFORM | usage.COPY_DST);
-  let capacity = 0, boxes, states, pages, marks, binding;
-  const release = () => { for (const owned of [boxes, states, pages, marks]) owned?.destroy(); };
+  const [seen, uncovered, box] = await Promise.all([
+    ...['listSeen', 'listUncovered'].map(entryPoint => device.createComputePipelineAsync({
+      label: 'Gaussian ' + entryPoint, layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module, entryPoint } })),
+    device.createComputePipelineAsync({ label: 'Gaussian group boxes', layout: 'auto', compute: {
+      module: device.createShaderModule({ label: 'Gaussian group boxes', code: boxShader }), entryPoint: 'boxPage' } })
+  ]);
+  const settings = buffer('Gaussian group cull settings', settingsBytes, usage.UNIFORM | usage.COPY_DST);
+  const changed = new Set();
+  let capacity = 0, turn = 0, boxes, states, listed, marks, banks, changedPages, binding;
+  const release = () => { for (const owned of [boxes, states, listed, marks, banks, changedPages]) owned?.destroy(); };
 
   return {
     settings,
-    get pages() { return pages; },
+    get listed() { return listed; },
     get marks() { return marks; },
     resize(pageCapacity) {
       release();
+      changed.clear();
       capacity = pageCapacity;
-      boxes = buffer('Gaussian page boxes', capacity * boxFloats * 4, usage.STORAGE | usage.COPY_DST);
-      states = buffer('Gaussian page states', capacity * 4, usage.STORAGE);
-      pages = buffer('Gaussian listed pages', (1 + capacity) * 4, usage.STORAGE | usage.COPY_SRC | usage.COPY_DST);
-      marks = buffer('Gaussian seen splats', capacity * markWords * 4, usage.STORAGE);
-      binding = device.createBindGroup({ layout, entries: [camera, settings, boxes, states, pages].map((entry, at) =>
-        ({ binding: at, resource: { buffer: entry } })).concat({ binding: 5, resource: pyramid.view }) });
+      const groups = capacity * pageGroups;
+      boxes = buffer('Gaussian group boxes', groups * boxBytes, usage.STORAGE);
+      states = buffer('Gaussian group states', groups * 4, usage.STORAGE);
+      listed = buffer('Gaussian listed groups', (1 + groups) * 4, usage.STORAGE | usage.COPY_SRC | usage.COPY_DST);
+      marks = buffer('Gaussian seen splats', groups * markWords * 4, usage.STORAGE);
+      banks = buffer('Gaussian page banks', capacity * 4, usage.STORAGE | usage.COPY_DST);
+      changedPages = buffer('Gaussian changed pages', capacity * 4, usage.STORAGE | usage.COPY_DST);
+      binding = device.createBindGroup({ layout, entries: [
+        ...[camera, settings, boxes, states, listed, null, banks].flatMap((entry, at) => (entry ? [{ binding: at, resource: { buffer: entry } }] : [])),
+        { binding: 5, resource: pyramid.view }] });
     },
-    writeBoxes(firstPage, records) {
-      device.queue.writeBuffer(boxes, firstPage * boxFloats * 4, records);
-    },
-    settingsOf: ({ bank, margin }) => {
-      const words = new Uint32Array([capacity, bank, 0, 0]);
+    refreshPages(pages) { for (const page of pages) changed.add(page); },
+    writeBanks(firstPage, words) { device.queue.writeBuffer(banks, firstPage * 4, words); },
+    settingsOf({ bank, margin }) {
+      const words = new Uint32Array([capacity * pageGroups, bank, 0, turn++]);
       new Float32Array(words.buffer)[2] = margin;
       return words;
+    },
+    encodeBoxes(pass, splats) {
+      if (!changed.size) return;
+      device.queue.writeBuffer(changedPages, 0, Uint32Array.from(changed));
+      pass.setPipeline(box);
+      pass.setBindGroup(0, device.createBindGroup({ layout: box.getBindGroupLayout(0),
+        entries: [splats, changedPages, boxes].map((entry, at) => ({ binding: at, resource: { buffer: entry } })) }));
+      pass.dispatchWorkgroups(changed.size);
+      changed.clear();
     },
     encode(pass, isSecond) {
       pass.setPipeline(isSecond ? uncovered : seen);
       pass.setBindGroup(0, binding);
-      pass.dispatchWorkgroups(Math.ceil(capacity / cullLanes));
+      pass.dispatchWorkgroups(Math.ceil(capacity * pageGroups / cullLanes));
     },
     dispose() {
       release();

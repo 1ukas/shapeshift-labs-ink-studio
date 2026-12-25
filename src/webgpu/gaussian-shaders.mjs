@@ -4,9 +4,8 @@ import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsWGSL, tileFrameWGSL } from '../splat-tiles.mjs';
 import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
-import { coveredWgsl, drawnPageBit } from './gaussian-page-cull.mjs';
+import { coveredWgsl, drawnGroupBit, markWords, retestGroupBit, surfaceGroupSplats } from './gaussian-page-cull.mjs';
 
-export const surfaceGroupSplats = 128;
 export const sortTile = 256;
 export const opaqueDepthTile = 4;
 const lanes = sortTile / 2;
@@ -33,7 +32,6 @@ const discRimDensity = 0.25;
 const discRimDepthPixels = 0.5;
 
 const tileIdBit = 512;
-const markWords = surfaceGroupSplats / 32;
 const tieShift = 10;
 const tieBits = 32 - tieShift;
 const tieReach = 1e-5;
@@ -389,9 +387,10 @@ ${coveredWgsl(pyramidBinding)}
 @group(0) @binding(${marksBinding(adapter)}) var<storage, read_write> marks: array<u32>;
 var<workgroup> seen: array<atomic<u32>, ${markWords}>;
 struct Strip { corners: u32, count: atomic<u32>, spare: vec2u }
-struct Draw { tiles: Strip, discs: Strip }
+struct Draw { tiles: Strip, discs: Strip, loaded: atomic<u32> }
 @group(0) @binding(3) var<storage, read_write> draw: Draw;
 @group(1) @binding(0) var<uniform> phase: vec4u;
+var<workgroup> loaded: atomic<u32>;
 var<workgroup> first: vec2u;
 var<workgroup> groupTotal: u32;
 var<workgroup> kept: array<atomic<u32>, 8>;
@@ -410,25 +409,27 @@ const surfaceMain = adapter => /* wgsl */ `
 fn projectGroup(at: u32, lane: u32) {
   if (lane < 8u) { atomicStore(&kept[lane], 0u); }
   if (lane < ${markWords}u) { atomicStore(&seen[lane], 0u); }
+  if (lane == 0u) { atomicStore(&loaded, 0u); }
   workgroupBarrier();
   opacity = 1.0;
   let isSecond = phase.x == ${listing.uncovered}u;
-  var source = at + lane;
-  var isInside = source < identity.z;
+  let bit = 1u << (lane % 32u);
+  var group = at;
   var wasSeen = false;
   var isDrawn = false;
+  var isRetested = false;
   if (phase.x != ${listing.none}u) {
-    isInside = source < pages.count * ${pageSplats}u;
-    if (isInside) {
-      let entry = pages.list[source / ${pageSplats}u];
-      source = (entry & ${drawnPageBit - 1}u) * ${pageSplats}u + source % ${pageSplats}u;
-      wasSeen = (marks[source / 32u] & (1u << (lane % 32u))) != 0u;
-      isDrawn = isSecond && wasSeen && (entry & ${drawnPageBit}u) != 0u;
-    }
+    let entry = pages.list[at];
+    group = entry & ${retestGroupBit - 1}u;
+    wasSeen = (marks[group * ${markWords}u + lane / 32u] & bit) != 0u;
+    isDrawn = isSecond && wasSeen && (entry & ${drawnGroupBit}u) != 0u;
+    isRetested = (entry & ${retestGroupBit}u) != 0u;
   }
+  let source = group * ${surfaceGroupSplats}u + lane;
   var ellipse: Ellipse;
-  var isSeen = false;
-  if (isInside && (wasSeen || phase.x != ${listing.seen}u)) {
+  var isSeen = isDrawn;
+  if (source < identity.z && (wasSeen || phase.x != ${listing.seen}u) && (!isDrawn || isRetested)) {
+    atomicAdd(&loaded, 1u);
     var point = loadPoint(source, identity.x == ${0x080000}u);
     surfaceIndex = point.color & 255u;
     surfaceSelfLit = point.selfLit;
@@ -438,14 +439,15 @@ fn projectGroup(at: u32, lane: u32) {
     if (isSeen && !isDrawn) { ellipse = project(point, xyz, -xyz.z); }
   }
   let isVisible = ellipse.alpha > 0.0;
-  if (isVisible || (isSeen && isDrawn)) { atomicOr(&seen[lane / 32u], 1u << (lane % 32u)); }
+  if (isVisible || (isSeen && isDrawn)) { atomicOr(&seen[lane / 32u], bit); }
   let kind = select(1u, 0u, (ellipse.surfaceId & ${tileIdBit}u) != 0u);
   if (isVisible) { atomicOr(&kept[kind * 4u + lane / 32u], 1u << (lane % 32u)); }
   workgroupBarrier();
   storageBarrier();
-  if (isSecond && isInside && lane < ${markWords}u) { marks[source / 32u + lane] = atomicLoad(&seen[lane]); }
+  if (isSecond && lane < ${markWords}u) { marks[group * ${markWords}u + lane] = atomicLoad(&seen[lane]); }
   if (lane == 0u) {
     let counts = vec2u(keptBefore(0u, ${surfaceGroupSplats}u), keptBefore(1u, ${surfaceGroupSplats}u));
+    atomicAdd(&draw.loaded, atomicLoad(&loaded));
     if (counts.x > 0u) { first.x = atomicAdd(&draw.tiles.count, counts.x); }
     if (counts.y > 0u) { first.y = atomicAdd(&draw.discs.count, counts.y); }
   }
@@ -461,12 +463,9 @@ fn projectGroup(at: u32, lane: u32) {
 @compute @workgroup_size(${surfaceGroupSplats})
 fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) workers: vec3u, @builtin(local_invocation_index) lane: u32) {
   identity = select(chunk.identity, instances.identity, instances.identity.w > 0u);
-  if (lane == 0u) {
-    let splats = select(identity.z, pages.count * ${pageSplats}u, phase.x != ${listing.none}u);
-    groupTotal = (splats + ${surfaceGroupSplats - 1}u) / ${surfaceGroupSplats}u;
-  }
+  if (lane == 0u) { groupTotal = select((identity.z + ${surfaceGroupSplats - 1}u) / ${surfaceGroupSplats}u, pages.count, phase.x != ${listing.none}u); }
   let total = workgroupUniformLoad(&groupTotal);
-  for (var i = group.x; i < total; i += workers.x) { projectGroup(i * ${surfaceGroupSplats}u, lane); }
+  for (var i = group.x; i < total; i += workers.x) { projectGroup(i, lane); }
 }
 `;
 
@@ -954,8 +953,12 @@ fn discDistance(pixel: vec2f, plane: vec4f, depth: f32, reach: f32) -> f32 {
 fn viewTurn() -> mat3x3f { return mat3x3f(camera.view[0].xyz, camera.view[1].xyz, camera.view[2].xyz); }
 
 // Splats at one depth overlap like shingles along a fixed direction, the same from every eye and in every page order.
+fn pow2(x: f32) -> f32 { return x * x; }
+// The eighth power spreads the ties over eight times as many floats, so hardly two splats meet on the same one.
 fn nearnessOf(distance: f32, surfaceId: u32) -> f32 {
-  return camera.clip.x / distance * (1.0 + ${tieReach / 2 ** tieBits} * f32(surfaceId >> ${tieShift}u));
+  let near2 = pow2(camera.clip.x / distance);
+  let near8 = pow2(pow2(near2));
+  return near8 + near8 * ${8 * tieReach / 2 ** tieBits} * f32(surfaceId >> ${tieShift}u);
 }
 
 struct TileVertex {
