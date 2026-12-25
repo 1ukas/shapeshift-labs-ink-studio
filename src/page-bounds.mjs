@@ -193,6 +193,19 @@ export function mergePageBounds(pages, page, source, from, isFirst) {
   pages[p + PAGE_KINDS] = ((a | b) & 3) | (a & b & 4);
 }
 
+export const PAGE_REACH_FLOATS = 8;
+// Seen from afar the stones of a wall grow over their joints, by this much at most, and floats are rounded.
+const REACH_SLACK = 0.17;
+
+export function writePageReach(out, page, pages) {
+  const p = page * PAGE_FIELDS, o = page * PAGE_REACH_FLOATS;
+  for (let axis = 0; axis < 3; axis++) {
+    const reach = CULL_EXTENT_SIGMAS * pages[p + PAGE_SIGMA + axis] + REACH_SLACK;
+    out[o + axis] = pages[p + PAGE_BOX + axis] - reach;
+    out[o + 4 + axis] = pages[p + PAGE_BOX + 3 + axis] + reach;
+  }
+}
+
 export function acceptsPage(accept, pages, p, reach, margin, row) {
   const box = p + PAGE_BOX, sigma = p + PAGE_SIGMA;
   const ex = reach * pages[sigma] + margin, ey = reach * pages[sigma + 1] + margin, ez = reach * pages[sigma + 2] + margin;
@@ -361,22 +374,4 @@ export function createPageBounds({ radii = false } = {}) {
     },
   };
   return state;
-}
-
-export function selectVisiblePages({ bounds, pages, view, projection, splatScale = 1, margin = 0, accept, out }) {
-  const pageData = bounds.pages;
-  const pageSlots = pageData.length / PAGE_FIELDS;
-  const px = projection[0], py = projection[5];
-  const reach = CULL_EXTENT_SIGMAS * splatScale;
-  let written = 0;
-  for (let i = 0, len = pages.length; i < len; i++) {
-    const row = pages[i];
-    if (row < 0 || row >= pageSlots) continue;
-    const p = row * PAGE_FIELDS;
-    if (pageData[p + 7] < 0) continue;
-    if (classifyPage(pageData, p, view, px, py, reach, margin) === PAGE_OUTSIDE) continue;
-    if (accept && !acceptsPage(accept, pageData, p, reach, margin, row)) continue;
-    out[written++] = row;
-  }
-  return written;
 }
