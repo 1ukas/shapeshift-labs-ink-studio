@@ -7,7 +7,7 @@ export const TILE_MARGIN_PIXELS = 2;
 
 // The front of a stone grows over its joints, the face of a pier over its courses, and the sides in the joint go.
 const JOINT = { closed: 1, side: 2, course: 3 };
-const JOINT_CLOSES = { from: '17.0', to: '25.0', reach: '0.11', swallowed: '0.06', corner: '0.05' };
+export const JOINT_CLOSES = { from: '17.0', to: '25.0', reach: '0.11', swallowed: '0.06', corner: '0.05' };
 
 export const closeJointsGLSL = `
 vec2 closeJoints(int joint, vec3 u, vec3 v, vec2 halves, float distance) {

@@ -4,7 +4,8 @@ import { gaussianFilter } from '../webgl/gaussian-filter.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { SPLAT_JOINT, SPLAT_TILE, TILE_GAP_DEPTH_PIXELS, TILE_GAP_PIXELS, TILE_MARGIN_PIXELS, TILE_OVERLAP, closeJointsWGSL, tileFrameWGSL } from '../splat-tiles.mjs';
 import { splatRecordWGSL } from '../splat-record-wgsl.mjs';
-import { coveredWgsl, drawnGroupBit, markWords, retestGroupBit, sides, surfaceGroupSplats, unseenSideWgsl } from './gaussian-page-cull.mjs';
+import { coveredWgsl, drawnGroupBit, hiddenSplatWgsl, markWords, surfaceGroupSplats } from './gaussian-page-cull.mjs';
+import { packedNormalWgsl } from './packed-normal-wgsl.mjs';
 
 export const sortTile = 256;
 export const opaqueDepthTile = 4;
@@ -24,7 +25,7 @@ export const instanceBinding = (adapter, cullOpaque = false) => (cullOpaque ? 8 
 export const pyramidBinding = 4;
 export const listedBinding = adapter => instanceBinding(adapter) + 1;
 export const marksBinding = adapter => listedBinding(adapter) + 1;
-export const facingsBinding = adapter => marksBinding(adapter) + 1;
+export const outlinesBinding = adapter => marksBinding(adapter) + 1;
 export const listing = { none: 0, seen: 1, uncovered: 2, waiting: 3 };
 const drawnEntry = '0xffffffff';
 
@@ -48,20 +49,7 @@ fn unpackSurfaceId(packed: f32) -> vec2u {
   let bits = u32(round(packed));
   return vec2u(bits & 255u, (bits >> 8u) & 1u);
 }
-fn packNormal(n: vec3f) -> vec2f {
-  let p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-12);
-  let folded = select(p, (1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0)), n.z < 0.0);
-  return folded * 0.5 + 0.5;
-}
-fn unpackNormal(packed: vec2f) -> vec3f {
-  let f = packed * 2.0 - 1.0;
-  var n = vec3f(f, 1.0 - abs(f.x) - abs(f.y));
-  let t = max(-n.z, 0.0);
-  n.x += select(t, -t, n.x >= 0.0);
-  n.y += select(t, -t, n.y >= 0.0);
-  return normalize(n);
-}
-`;
+${packedNormalWgsl}`;
 
 const surfaceNormalWgsl = /* wgsl */ `
 fn surfaceNormal(cov: mat3x3f, toEye: vec3f) -> vec3f {
@@ -385,8 +373,7 @@ struct Listed { count: u32, waiting: atomic<u32>, groups: array<u32> }
 @group(0) @binding(${listedBinding(adapter)}) var<storage, read_write> listed: Listed;
 @group(0) @binding(${marksBinding(adapter)}) var<storage, read_write> marks: array<u32>;
 
-${unseenSideWgsl(facingsBinding(adapter))}
-var<workgroup> unseen: array<atomic<u32>, ${markWords}>;
+${hiddenSplatWgsl(outlinesBinding(adapter))}
 var<workgroup> seen: array<atomic<u32>, ${markWords}>;
 struct Strip { corners: u32, count: atomic<u32>, spare: vec2u }
 struct Draw { tiles: Strip, discs: Strip, loaded: atomic<u32>, taken: atomic<u32> }
@@ -412,10 +399,7 @@ fn keptBefore(kind: u32, end: u32) -> u32 {
 const surfaceMain = adapter => /* wgsl */ `
 fn projectGroup(at: u32, lane: u32) {
   if (lane < 8u) { atomicStore(&kept[lane], 0u); }
-  if (lane < ${markWords}u) {
-    atomicStore(&seen[lane], 0u);
-    atomicStore(&unseen[lane], 0u);
-  }
+  if (lane < ${markWords}u) { atomicStore(&seen[lane], 0u); }
   if (lane == 0u) { atomicStore(&loaded, 0u); }
   workgroupBarrier();
   opacity = 1.0;
@@ -424,24 +408,17 @@ fn projectGroup(at: u32, lane: u32) {
   var group = at;
   var wasSeen = false;
   var isDrawn = false;
-  var isRetested = false;
   if (phase.x != ${listing.none}u) {
     let entry = listed.groups[at];
-    group = entry & ${retestGroupBit - 1}u;
+    group = entry & ${drawnGroupBit - 1}u;
     wasSeen = (marks[group * ${markWords}u + lane / 32u] & bit) != 0u;
     isDrawn = isSecond && wasSeen && (entry & ${drawnGroupBit}u) != 0u;
-    isRetested = (entry & ${retestGroupBit}u) != 0u;
   }
-  ${adapter?.hidesBacks ? `if (isSecond && lane < ${sides}u && hidesBacks()) {
-    let splats = unseenSide(group, lane, eyePosition());
-    for (var word = 0u; word < ${markWords}u; word++) { atomicOr(&unseen[word], splats[word]); }
-  }
-  workgroupBarrier();` : ''}
-  let isTurnedAway = (atomicLoad(&unseen[lane / 32u]) & bit) != 0u;
   let source = group * ${surfaceGroupSplats}u + lane;
   var ellipse: Ellipse;
-  var isSeen = isDrawn && !isTurnedAway;
-  if (source < identity.z && (wasSeen || phase.x != ${listing.seen}u) && (!isDrawn || isRetested) && !isTurnedAway) {
+  let isHidden = isSecond && isHiddenSplat(group, lane, ${adapter?.staysInPlace ? 'staysInPlace(), eyePosition()' : 'false, vec3f(0.0)'});
+  var isSeen = isDrawn && !isHidden;
+  if (source < identity.z && (wasSeen || phase.x != ${listing.seen}u) && !isDrawn && !isHidden) {
     atomicAdd(&loaded, 1u);
     var point = loadPoint(source, identity.x == ${0x080000}u);
     surfaceIndex = point.color & 255u;
@@ -449,7 +426,7 @@ fn projectGroup(at: u32, lane: u32) {
     ${adapter ? 'point = adaptPoint(point, identity.x);' : ''}
     let xyz = (camera.view * vec4f(point.pos, 1.0)).xyz;
     isSeen = point.alpha > 0.0 && !(isSecond && isCovered(xyz, vec3f(reachOf(point, xyz))));
-    if (isSeen && !isDrawn) { ellipse = project(point, xyz, -xyz.z); }
+    if (isSeen) { ellipse = project(point, xyz, -xyz.z); }
   }
   let isVisible = ellipse.alpha > 0.0;
   if (isVisible || (isSeen && isDrawn)) { atomicOr(&seen[lane / 32u], bit); }
@@ -466,7 +443,8 @@ fn projectGroup(at: u32, lane: u32) {
     if (fits && counts.x > 0u) { first.x = atomicAdd(&draw.tiles.count, counts.x); }
     if (fits && counts.y > 0u) { first.y = atomicAdd(&draw.discs.count, counts.y); }
   }
-  let hasRoom = workgroupUniformLoad(&fits);
+  workgroupBarrier();
+  let hasRoom = fits;
   if (lane < ${markWords}u && phase.x != ${listing.none}u && isSecond == hasRoom) {
     marks[group * ${markWords}u + lane] = select(0u, atomicLoad(&seen[lane]), isSecond);
   }
@@ -488,8 +466,11 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) workers: v
   }
   let total = workgroupUniformLoad(&groupTotal);
   for (var i = group.x; i < total; i += workers.x) {
-    if (lane == 0u) { isWaiting = phase.x != ${listing.waiting}u || listed.groups[i] != ${drawnEntry}u; }
-    if (workgroupUniformLoad(&isWaiting)) { projectGroup(i, lane); }
+    if (phase.x == ${listing.waiting}u) {
+      if (lane == 0u) { isWaiting = listed.groups[i] != ${drawnEntry}u; }
+      if (!workgroupUniformLoad(&isWaiting)) { continue; }
+    }
+    projectGroup(i, lane);
   }
 }
 `;
@@ -1012,9 +993,9 @@ fn tileFragment(input: TileVertex) -> TileFragment {
   let beyond = abs(input.chart) - input.halves - ${TILE_OVERLAP};
   if (any(beyond > gap) || (input.opacity < 1.0 && !doorOpen(input.position.xy, input.opacity))) { discard; }
   let pixelsBehind = select(0.0, ${TILE_GAP_DEPTH_PIXELS}.0, any(beyond > vec2f(0.0)));
+  let sortDistance = input.distance * (1.0 + pixelsBehind / camera.viewport.z);
   let packedId = packSurfaceId(input.surfaceId & 255u, (input.surfaceId & 256u) != 0u);
-  return TileFragment(vec4f(input.distance, 0.0, packedId, 1.0), vec4f(input.normal, 0.0, 1.0),
-    nearnessOf(input.distance * (1.0 + pixelsBehind / camera.viewport.z), input.surfaceId));
+  return TileFragment(vec4f(input.distance, sortDistance, packedId, 1.0), vec4f(input.normal, 0.0, 1.0), nearnessOf(sortDistance, input.surfaceId));
 }` : ''}
 
 @vertex
@@ -1178,7 +1159,7 @@ fn fragment(input: Vertex) -> ${contours || surface ? 'Fragment' : preview ? 'Pr
   let isRim = input.color.a >= 1.0 && coverage < ${discCoreDensity};
   let pixelSize = select(1.0, distance, camera.viewport.w == 0.0) / camera.viewport.z;
   let sortDistance = distance + select(0.0, ${discRimDepthPixels} * pixelSize, isRim);
-  return Fragment(vec4f(distance, 0.0, packedId, 1.0), vec4f(input.normal, 0.0, 1.0), nearnessOf(sortDistance, input.surfaceId));
+  return Fragment(vec4f(distance, sortDistance, packedId, 1.0), vec4f(input.normal, 0.0, 1.0), nearnessOf(sortDistance, input.surfaceId));
   ` : opaqueDepth && ray ? 'return RayFragment(color, opaqueClipDepth(eyeDepth));' : 'return color;'}
   `}
 }

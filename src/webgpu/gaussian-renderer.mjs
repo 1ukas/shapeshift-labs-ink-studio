@@ -11,7 +11,7 @@ import { decodePackedGaussianChunk, inspectPackedGaussianChunk } from '../gaussi
 import { createGaussianDepthPyramid, gaussianGroupBounds, gaussianGroupBytes } from './gaussian-opaque-cull.mjs';
 import { TEXTURE_ROW as pageSplats } from '../page-bounds.mjs';
 import { createPageCull, surfaceGroupSplats } from './gaussian-page-cull.mjs';
-import { sortTile, mergeTile, instanceFloats, instanceBinding, facingsBinding, listedBinding, listing, marksBinding, projectionShader, pyramidBinding, sortingShader, mergeDepthShader,
+import { sortTile, mergeTile, instanceFloats, instanceBinding, outlinesBinding, listedBinding, listing, marksBinding, projectionShader, pyramidBinding, sortingShader, mergeDepthShader,
   rasterShader, resolveShader } from './gaussian-shaders.mjs';
 
 const wordBytes = 4;
@@ -249,7 +249,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
   });
   const noInstances = buffer('Empty Gaussian instance table', instanceTableBytes(0), usage.STORAGE);
   const noListed = surface && buffer('Empty Gaussian group list', 3 * wordBytes, usage.STORAGE);
-  const noFacings = surface && buffer('Empty Gaussian group sides', 512, usage.STORAGE);
+  const noOutlines = surface && buffer('Empty Gaussian splat outlines', 32 + surfaceGroupSplats * 2 * wordBytes, usage.STORAGE);
   const noMarks = surface && buffer('Empty Gaussian marks', wordBytes, usage.STORAGE);
 
   const maxStorage = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
@@ -652,7 +652,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
       [instanceBinding(pointAdapter)]: chunk.instances ?? noInstances,
       [listedBinding(pointAdapter)]: isListed ? pageCull.listed : noListed,
       [marksBinding(pointAdapter)]: isListed ? pageCull.marks : noMarks,
-      [facingsBinding(pointAdapter)]: isListed ? pageCull.facings : noFacings };
+      [outlinesBinding(pointAdapter)]: isListed ? pageCull.outlines : noOutlines };
     const binding = device.createBindGroup({ layout: surfaceProject.getBindGroupLayout(0), entries: [
       ...Object.entries(buffers).map(([slot, buffer]) => ({ binding: Number(slot), resource: { buffer } })),
       { binding: pyramidBinding, resource: depthPyramid.view }, ...adapterBindings] });
@@ -1354,7 +1354,7 @@ export async function createGaussianSplatRenderer(device, { format = 'rgba8unorm
     if (surface) {
       noListed.destroy();
       noMarks.destroy();
-      noFacings.destroy();
+      noOutlines.destroy();
       emptySurfaceDraw.destroy();
       pageCull.dispose();
     }
