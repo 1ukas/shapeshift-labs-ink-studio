@@ -18,6 +18,8 @@ const jointReach = { from: '17.0', grown: '0.16' };
 const seenBit = 1;
 const listedBit = 2;
 const padPixels = 1.5;
+// The blur of a disc reaches 1.16 pixels past its outline, and only the centres of pixels count.
+const coverPixels = 0.7;
 // The projection of a disc is linear around its centre, up to this far beyond the edge of the screen.
 const slopeReach = 1.3;
 // The surface stores half floats.
@@ -36,8 +38,8 @@ fn isCovered(center: vec3f, extent: vec3f) -> bool {
   var hi = center.xy + extent.xy;
   lo /= select(vec2f(nearest), vec2f(farthest), lo >= vec2f(0.0));
   hi /= select(vec2f(farthest), vec2f(nearest), hi >= vec2f(0.0));
-  let low = max(vec2f(0.0), vec2f(lo.x, -hi.y) * focal + screen - ${padPixels});
-  let high = min(2.0 * screen - 1.0, vec2f(hi.x, -lo.y) * focal + screen + ${padPixels});
+  let low = max(vec2f(0.0), vec2f(lo.x, -hi.y) * focal + screen - ${coverPixels});
+  let high = min(2.0 * screen - 1.0, vec2f(hi.x, -lo.y) * focal + screen + ${coverPixels});
   if (!all(low <= high)) { return false; }
   let toTexel = vec2f(textureDimensions(pyramid)) / (2.0 * screen);
   let first = vec2u(low * toTexel);
