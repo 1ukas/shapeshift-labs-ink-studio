@@ -222,17 +222,14 @@ fn isCutAway(row: Row, at: vec3f) -> bool {
   return false;
 }
 
-fn isInWindow(at: vec3f, halo: f32) -> bool {
-  return at.x >= params.lo.x - halo && at.x < params.hi.x + halo && at.z >= params.lo.z - halo && at.z < params.hi.z + halo;
-}
+fn isInWindow(at: vec3f, halo: f32) -> bool { return all(at >= params.lo - halo) && all(at < params.hi + halo); }
 
 fn placeSample(index: u32) {
   let order = (atomicLoad(&counters[COUNT_BATCH]) - 1u) * ${BATCH}u + index;
   if (order >= params.sampleCount) { return; }
   let row = rows[rowOf(order)];
   let place = placeOf(row, order - row.first);
-  if (!place.isUsed || !isInWindow(place.at, HALO)) { return; }
-  if (place.at.y < params.lo.y - HALO || place.at.y >= params.hi.y + HALO || isCutAway(row, place.at)) { return; }
+  if (!place.isUsed || !isInWindow(place.at, HALO) || isCutAway(row, place.at)) { return; }
   candidates[atomicAdd(&counters[COUNT_CANDIDATES], 1u)] = Sample(place.at, order, vec3f(0.0), row.root);
 }
 

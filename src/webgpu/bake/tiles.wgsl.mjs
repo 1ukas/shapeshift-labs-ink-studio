@@ -1,4 +1,4 @@
-import { FACE, FLIPPED } from './scene.mjs';
+import { FACE, FLIPPED, NEAR_REACH } from './scene.mjs';
 import { SCHEMA } from './schema.mjs';
 import { overEach } from './stage.mjs';
 
@@ -40,6 +40,7 @@ const JOINT_COURSE: u32 = 3u;
 
 const OPEN: u32 = 1u;
 const SKIP_STEP: u32 = 0x100u;
+const NEAR_REACH: f32 = ${NEAR_REACH};
 const UNUSED: u32 = 0xffffffffu;
 const NO_CHANGE: u32 = 0u;
 const NO_EDGE: f32 = 1e9;
@@ -328,11 +329,11 @@ fn lookAt(face: u32, a: f32, b: f32) -> u32 {
 
 fn differs(a: u32, b: u32) -> bool { return a != HIDDEN && b != HIDDEN && a != b; }
 
-// The sight cannot change before the nearest surface, so the scan of a row passes over the steps up to it.
+// The sight cannot change before the nearest surface, which the grid knows only within its reach, so the scan of a row passes over the steps up to it.
 fn skippedSteps(rect: Patch, hit: Hit) -> u32 {
   if (hit.own == NONE) { return 0u; }
   let step = 2.0 * scannedHalf(rect).y / f32(stepsOf(rect).y);
-  return u32(max(abs(hit.distance) - ON_SURFACE, 0.0) / step);
+  return u32(max(min(abs(hit.distance), NEAR_REACH) - ON_SURFACE, 0.0) / step);
 }
 
 fn lookAtSample(index: u32) {
@@ -352,7 +353,7 @@ fn paintSample(entry: u32) {
 
 fn layOne(face: u32, a: f32, b: f32, halfU: f32, halfV: f32, tone: u32) {
   let center = pointOn(face, a, b);
-  if (center.x < params.lo.x || center.x >= params.hi.x || center.z < params.lo.z || center.z >= params.hi.z) { return; }
+  if (any(center < params.lo) || any(center >= params.hi)) { return; }
   let slot = takeSlot(COUNT_TILES, params.tileCapacity, OVERFLOW_TILES);
   if (slot.isFree) { tiles[slot.index] = Tile(face, a, b, halfU, halfV, tone); }
 }

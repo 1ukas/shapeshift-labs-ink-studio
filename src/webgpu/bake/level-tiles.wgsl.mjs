@@ -58,7 +58,8 @@ fn isTile(record: array<u32, 8>) -> bool { return (record[7] & REC_FLAG_TILE) !=
 fn hasNormal(record: array<u32, 8>) -> bool { return (record[7] & REC_FLAG_HAS_NORMAL) != 0u; }
 
 fn tileOf(at: vec3f) -> u32 {
-  let place = vec3i(floor((at - params.origin) * params.perTile));
+  // Scaled before the origin comes off, because a place just below a border would round onto it.
+  let place = vec3i(floor(at * params.perTile) - params.origin * params.perTile);
   if (any(place < vec3i(0)) || any(place >= vec3i(params.dims))) { return params.dims.x * params.dims.y * params.dims.z; }
   let tile = vec3u(place);
   return (tile.y * params.dims.z + tile.z) * params.dims.x + tile.x;
