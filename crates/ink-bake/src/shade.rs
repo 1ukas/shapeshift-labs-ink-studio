@@ -47,6 +47,14 @@ impl BuilderNoise {
         Self { p, g }
     }
 
+    pub fn order(&self) -> &[u8; 512] {
+        &self.p
+    }
+
+    pub fn values(&self) -> &[f32; 256] {
+        &self.g
+    }
+
     #[inline]
     pub fn n3(&self, x: f32, y: f32, z: f32) -> f32 {
         let xi_f = x.floor();

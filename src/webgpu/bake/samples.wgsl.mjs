@@ -1,10 +1,8 @@
-import { INSIDE_BASE, OUTSIDE_TOOLS, ROW } from './sample-rows.mjs';
 import { overEach } from './stage.mjs';
 
 export const BATCH = 1 << 20;
 export const HASH_SLOTS = 1 << 21;
 
-const rowKinds = Object.entries(ROW).map(([name, kind]) => `const ROW_${name}: u32 = ${kind}u;`).join('\n');
 const dabCount = 'min(atomicLoad(&counters[COUNT_DABS]), params.dabCapacity)';
 
 const kernels = [
@@ -18,10 +16,6 @@ const kernels = [
 ].join('');
 
 export const samplesWgsl = /* wgsl */ `
-${rowKinds}
-const ROW_KIND: u32 = 15u;
-const OUTSIDE_TOOLS: u32 = ${OUTSIDE_TOOLS}u;
-const INSIDE_BASE: u32 = ${INSIDE_BASE}u;
 const TURN: f32 = 6.28318531;
 const HALF_TURN: f32 = 3.14159265;
 const GOLDEN_ANGLE: f32 = 2.399963;

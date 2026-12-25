@@ -1,4 +1,3 @@
-use crate::first_hit::local_box_to_world_aabb;
 use crate::schema;
 use crate::shade::BuilderNoise;
 
@@ -19,8 +18,8 @@ pub fn hypot3(a: f32, b: f32, c: f32) -> f32 {
 
 pub const INFINITE_SOLID_RADIUS: f32 = 1e8;
 
-const LATHE_DISTANCE_SCALE: f32 = 0.8;
-const BEVEL_DISTANCE_SCALE: f32 = 0.577;
+const LATHE_DISTANCE_SCALE: f64 = 0.8;
+const BEVEL_DISTANCE_SCALE: f64 = 0.577;
 const COORDINATE_ROUNDING: f32 = 16.0 * f32::EPSILON;
 
 #[inline]
@@ -36,6 +35,20 @@ pub struct Bound {
     pub aabb: [f32; 6],
     pub slope: f32,
     pub sag: f32,
+}
+
+// Outside `aabb` the distance to a shape is at least `slope` times the way to the box, less `sag`.
+#[derive(Clone, Copy)]
+pub struct Extent {
+    pub aabb: [f64; 6],
+    pub slope: f64,
+    pub sag: f64,
+}
+
+impl Extent {
+    fn bound(&self) -> Bound {
+        Bound { aabb: self.aabb.map(|v| v as f32), slope: self.slope as f32, sag: self.sag as f32 }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -333,6 +346,16 @@ impl TubeSegs {
         self.ax.len()
     }
 
+    pub fn segment_box(&self, s: usize) -> [f64; 6] {
+        let radius = (self.r0[s] as f64).max(self.r0[s] as f64 + self.rdiff[s] as f64);
+        let from = [self.ax[s], self.ay[s], self.az[s]].map(f64::from);
+        let way = [self.bx[s], self.by[s], self.bz[s]].map(f64::from);
+        std::array::from_fn(|i| {
+            let (start, end) = (from[i % 3], from[i % 3] + way[i % 3]);
+            if i < 3 { start.min(end) - radius } else { start.max(end) + radius }
+        })
+    }
+
     pub fn push(&mut self, s: &[f32]) {
         self.ax.push(s[0]);
         self.ay.push(s[1]);
@@ -375,6 +398,10 @@ impl ExtrudeEdges {
         self.px.len()
     }
 
+    pub fn length(&self, edge: usize) -> f64 {
+        (self.ex[edge] as f64).hypot(self.ey[edge] as f64)
+    }
+
     pub fn push(&mut self, p: [f32; 2], q: [f32; 2]) {
         let ex = q[0] - p[0];
         let ey = q[1] - p[1];
@@ -387,6 +414,25 @@ impl ExtrudeEdges {
         self.inv_denom.push(if denom != 0.0 { 1.0 / denom } else { 0.0 });
         self.ex_over_ey.push(if ey != 0.0 { ex / ey } else { 0.0 });
     }
+}
+
+pub const NOWHERE: [f64; 6] = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+
+pub fn join_boxes(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    std::array::from_fn(|i| if i < 3 { a[i].min(b[i]) } else { a[i].max(b[i]) })
+}
+
+pub fn outline_box(lo: [f32; 2], hi: [f32; 2], depth: f32, round: f64) -> [f64; 6] {
+    let half = depth as f64 * 0.5;
+    [lo[0] as f64 - round, lo[1] as f64 - round, -half, hi[0] as f64 + round, hi[1] as f64 + round, half]
+}
+
+pub fn box_in_world(p: &Prim, local: [f64; 6]) -> [f64; 6] {
+    let axes = p.axes.map_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], |ax| [ax.u, ax.v, ax.w].map(|axis| axis.map(f64::from)));
+    let corner = |i: usize, further: fn(f64, f64) -> f64| {
+        (0..3).fold(p.bc[i] as f64, |sum, axis| sum + further(axes[axis][i] * local[axis], axes[axis][i] * local[axis + 3]))
+    };
+    std::array::from_fn(|i| if i < 3 { corner(i, f64::min) } else { corner(i - 3, f64::max) })
 }
 
 pub struct Sun {
@@ -962,9 +1008,7 @@ impl Scene {
             }
         }
 
-        let bound = self.lower_bound(&payload, bc, axes, bump_amp, (flags & schema::FLAG_TILE) != 0);
-
-        Prim {
+        let mut prim = Prim {
             opcode,
             flags,
             owner_id,
@@ -981,56 +1025,48 @@ impl Scene {
             reach,
             aabb,
             has_aabb,
-            bound,
+            bound: None,
             extra_off: e_off,
             extra_len: e_len,
             axes,
             payload,
-        }
+        };
+        prim.bound = self.extent(&prim).map(|extent| extent.bound());
+        prim
     }
 
-    fn lower_bound(&self, payload: &PrimPayload, bc: [f32; 3], axes: Option<Axes>, bump_amp: f32, is_beveled: bool) -> Option<Bound> {
-        let placed = |local: [f32; 6], slope: f32| Bound {
-            aabb: local_box_to_world_aabb(bc, axes, local),
-            slope,
-            sag: bump_amp,
-        };
-        let centered = |x: f32, y: f32, z: f32, slope: f32| placed([-x, -y, -z, x, y, z], slope);
-        match *payload {
-            PrimPayload::Box { hx, hy, hz, .. } => Some(centered(hx, hy, hz, if is_beveled { BEVEL_DISTANCE_SCALE } else { 1.0 })),
-            PrimPayload::Ball { rx, ry, rz, .. } => Some(centered(rx, ry, rz, rx.min(ry).min(rz) / rx.max(ry).max(rz))),
+    pub fn extent(&self, p: &Prim) -> Option<Extent> {
+        let sag = p.bump_amp as f64;
+        let placed = |local: [f64; 6], slope: f64| Extent { aabb: box_in_world(p, local), slope, sag };
+        let centered = |x: f64, y: f64, z: f64, slope: f64| placed([-x, -y, -z, x, y, z], slope);
+        match p.payload {
+            PrimPayload::Box { hx, hy, hz, .. } => {
+                let is_beveled = (p.flags & schema::FLAG_TILE) != 0;
+                Some(centered(hx as f64, hy as f64, hz as f64, if is_beveled { BEVEL_DISTANCE_SCALE } else { 1.0 }))
+            }
+            PrimPayload::Ball { rx, ry, rz, .. } => {
+                let slope = rx.min(ry).min(rz) as f64 / rx.max(ry).max(rz) as f64;
+                Some(centered(rx as f64, ry as f64, rz as f64, slope))
+            }
             PrimPayload::Lathe { h, radii_off, radii_len } => {
-                let r = self.extra_floats[radii_off..radii_off + radii_len].iter().fold(0.0f32, |a, &b| a.max(b));
-                Some(centered(r, h * 0.5, r, LATHE_DISTANCE_SCALE))
+                let r = self.extra_floats[radii_off..radii_off + radii_len].iter().fold(0.0f32, |a, &b| a.max(b)) as f64;
+                Some(centered(r, h as f64 * 0.5, r, LATHE_DISTANCE_SCALE))
             }
-            PrimPayload::Torus { major, minor } => Some(centered(major + minor, minor, major + minor, 1.0)),
-            PrimPayload::Extrude { depth, lo, hi, edges_len, .. } if edges_len > 0 => {
-                Some(placed([lo[0], lo[1], -depth * 0.5, hi[0], hi[1], depth * 0.5], 1.0))
+            PrimPayload::Torus { major, minor } => {
+                let (across, minor) = (major as f64 + minor as f64, minor as f64);
+                Some(centered(across, minor, across, 1.0))
             }
-            PrimPayload::Tube { segs_off, segs_len, .. } if segs_len > 0 => Some(Bound {
-                aabb: self.tube_box(segs_off, segs_len),
-                slope: 1.0,
-                sag: bump_amp,
-            }),
+            PrimPayload::Extrude { depth, lo, hi, edges_len, .. } if edges_len > 0 => Some(placed(outline_box(lo, hi, depth, 0.0), 1.0)),
+            PrimPayload::Tube { segs_off, segs_len, .. } if segs_len > 0 => {
+                let aabb = (segs_off..segs_off + segs_len).map(|segment| self.tube_segs.segment_box(segment)).fold(NOWHERE, join_boxes);
+                Some(Extent { aabb, slope: 1.0, sag })
+            }
             PrimPayload::Cut { base_idx, .. } => {
-                let base = self.cut_children[base_idx].bound?;
-                Some(Bound { sag: base.sag + bump_amp, ..base })
+                let base = self.extent(&self.cut_children[base_idx])?;
+                Some(Extent { sag: base.sag + sag, ..base })
             }
             _ => None,
         }
-    }
-
-    fn tube_box(&self, segs_off: usize, segs_len: usize) -> [f32; 6] {
-        let t = &self.tube_segs;
-        let mut b = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-        for s in segs_off..segs_off + segs_len {
-            let r = t.r0[s].max(t.r0[s] + t.rdiff[s]);
-            for (i, (a, d)) in [(t.ax[s], t.bx[s]), (t.ay[s], t.by[s]), (t.az[s], t.bz[s])].into_iter().enumerate() {
-                b[i] = b[i].min(a.min(a + d) - r);
-                b[i + 3] = b[i + 3].max(a.max(a + d) + r);
-            }
-        }
-        b
     }
 
     #[inline]
@@ -1080,7 +1116,7 @@ impl Scene {
     }
 
     #[inline]
-    fn eval_lathe_radius(&self, radii_off: usize, radii_len: usize, t: f32) -> f32 {
+    pub fn eval_lathe_radius(&self, radii_off: usize, radii_len: usize, t: f32) -> f32 {
         if radii_len == 0 {
             return 0.0;
         }
@@ -1345,7 +1381,7 @@ impl Scene {
                     None => (dx, dy, dz),
                 };
                 let tc = (ly / h + 0.5).clamp(0.0, 1.0);
-                let dr = (hypot2(lx, lz) - self.eval_lathe_radius(radii_off, radii_len, tc)) * LATHE_DISTANCE_SCALE;
+                let dr = (hypot2(lx, lz) - self.eval_lathe_radius(radii_off, radii_len, tc)) * LATHE_DISTANCE_SCALE as f32;
                 let ady = ly.abs() - h * 0.5;
                 let mx = dr.max(0.0);
                 let my = ady.max(0.0);

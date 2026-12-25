@@ -1,4 +1,3 @@
-import { aimCasters } from './moon-casters.mjs';
 import { BLOCK_COLUMNS, moonWgsl } from './moon.wgsl.mjs';
 import { PARAM_BYTES, writeTablePlaces } from './scene.mjs';
 import { createStage } from './stage.mjs';
@@ -94,7 +93,7 @@ export async function createMoonBaker(device) {
   }
 
   const bakeDepths = (scene, frame) => read(frame.width, frame.height, target => (
-    trace([{ scene, aimed: aimCasters(scene.casters, frame) }], frame, (encoder, depths) => encoder.copyBufferToBuffer(depths.buffer, 0, target.buffer, 0, target.buffer.size))
+    trace([scene], frame, (encoder, depths) => encoder.copyBufferToBuffer(depths.buffer, 0, target.buffer, 0, target.buffer.size))
   ));
 
   const readDepths = texture => read(texture.width, texture.height, target => {

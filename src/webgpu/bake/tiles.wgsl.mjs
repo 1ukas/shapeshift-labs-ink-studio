@@ -1,4 +1,3 @@
-import { FACE, FLIPPED, NEAR_REACH } from './scene.mjs';
 import { SCHEMA } from './schema.mjs';
 import { overEach } from './stage.mjs';
 
@@ -16,8 +15,6 @@ const scanLimits = Array.from({ length: SCHEMA.tileCounts.maxScan + 1 }, (_, ste
   return `${size}f`;
 }).join(', ');
 
-const faceKinds = Object.entries(FACE).map(([name, kind]) => `const FACE_${name}: u32 = ${kind}u;`).join('\n');
-
 const kernels = [
   overEach('openFaces', 'openFace', 'params.sourceCount'),
   overEach('cutStrips', 'cutStrip', 'atomicLoad(&counters[COUNT_FACES])'),
@@ -30,9 +27,6 @@ const kernels = [
 ].join('');
 
 export const tilesWgsl = /* wgsl */ `
-${faceKinds}
-const FACE_FLIPPED: u32 = ${FLIPPED}u;
-
 const JOINT_NONE: u32 = 0u;
 const JOINT_CLOSED: u32 = 1u;
 const JOINT_SIDE: u32 = 2u;
@@ -40,7 +34,6 @@ const JOINT_COURSE: u32 = 3u;
 
 const OPEN: u32 = 1u;
 const SKIP_STEP: u32 = 0x100u;
-const NEAR_REACH: f32 = ${NEAR_REACH};
 const UNUSED: u32 = 0xffffffffu;
 const NO_CHANGE: u32 = 0u;
 const NO_EDGE: f32 = 1e9;

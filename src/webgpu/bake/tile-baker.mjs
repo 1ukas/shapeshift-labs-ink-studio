@@ -2,7 +2,6 @@ import { splatRecordWGSL, splatRecordWriterWGSL } from '../../splat-record-wgsl.
 import { COUNTERS, LISTS, countersWgsl } from './counters.mjs';
 import { fieldWgsl } from './field.wgsl.mjs';
 import { createLevelStages, createLevelTiles, levelMemory } from './level-tiles.mjs';
-import { ROW_WORDS, SPAN_WORDS } from './sample-rows.mjs';
 import { BATCH, HASH_SLOTS, samplesWgsl } from './samples.wgsl.mjs';
 import { PARAM_BYTES, writeTablePlaces } from './scene.mjs';
 import { SCHEMA, schemaWgsl } from './schema.mjs';
@@ -10,6 +9,7 @@ import { shadeWgsl } from './shade.wgsl.mjs';
 import { createStage, layOut, mapValues } from './stage.mjs';
 import { DIVIDE_GROUPS, tilesWgsl } from './tiles.wgsl.mjs';
 
+const { sampleRowStride: ROW_WORDS, sampleSpanStride: SPAN_WORDS, faceSourceStride: SOURCE_WORDS } = SCHEMA;
 const ROUNDS_PER_SUBMIT = 32;
 const MOST_ROUNDS = 512;
 const PACED_SUBMIT_MS = 6;
@@ -48,26 +48,24 @@ const SAMPLE_KERNELS = {
 const SAMPLE_BATCH = ['placeSamples', 'approachOwnShape', 'settleSamples', 'dropClaimed'];
 
 function writeParams(scene, bounds, capacity, { sampleCount, rowCount }) {
-  const { offsets, grids, light, hasSun, sources, sourceWords } = scene;
+  const { offsets, grids, light, sources } = scene;
   const words = new Uint32Array(PARAM_BYTES / 4);
   const floats = new Float32Array(words.buffer);
   floats.set(bounds.slice(0, 3), 0);
   words[3] = capacity.samples;
   floats.set(bounds.slice(3, 6), 4);
   words[7] = capacity.patches;
-  if (hasSun) floats.set(light.subarray(2, 6), 8);
-  floats.set(light.subarray(6, 9), 12);
+  floats.set(light.subarray(0, 7), 8);
   for (const [at, grid, name] of [[16, grids.near, 'near'], [28, grids.sky, 'sky']]) {
-    floats.set([...grid.origin, 1 / grid.cell], at);
-    words.set([...grid.dims, offsets[`${name}Bricks`], offsets[`${name}Cells`], offsets[`${name}Items`]], at + 4);
+    words.set([...grid, offsets[`${name}Bricks`], offsets[`${name}Cells`], offsets[`${name}Items`]], at);
   }
   writeTablePlaces(words, scene);
   words.set([
-    sources.length / sourceWords,
+    sources.length / SOURCE_WORDS,
     capacity.faces, capacity.tiles, capacity.splats, capacity.dabs,
     sampleCount, rowCount
   ], 51);
-  floats[58] = light[9];
+  floats[58] = light[7];
   return words;
 }
 
@@ -194,21 +192,15 @@ export async function createTileBaker(device, capacity) {
   // `pause` runs before each step of the upload, and the load is given up when it throws.
   async function load(scene, { opacities = null, pause = () => {} } = {}) {
     const fade = opacities && upload('owner opacities', opacities);
-    const contents = [[scene.prims], scene.world, [scene.sources]];
-    const [prims, world, sources] = ['shapes', 'world', 'face sources'].map((label, i) => (
-      allocateFor(label, contents[i].reduce((sum, piece) => sum + piece.byteLength, 0))
-    ));
+    const contents = [scene.prims, scene.world, scene.sources];
+    const [prims, world, sources] = ['shapes', 'world', 'face sources'].map((label, i) => allocateFor(label, contents[i].byteLength));
     const buffers = [prims, world, sources, fade];
     const release = () => buffers.forEach(buffer => buffer?.destroy());
     try {
-      for (const [i, pieces] of contents.entries()) {
-        let start = 0;
-        for (const words of pieces) {
-          for (let first = 0; first < words.length; first += UPLOAD_WORDS) {
-            await pause();
-            device.queue.writeBuffer(buffers[i], (start + first) * 4, words, first, Math.min(UPLOAD_WORDS, words.length - first));
-          }
-          start += words.length;
+      for (const [i, words] of contents.entries()) {
+        for (let first = 0; first < words.length; first += UPLOAD_WORDS) {
+          await pause();
+          device.queue.writeBuffer(buffers[i], first * 4, words, first, Math.min(UPLOAD_WORDS, words.length - first));
         }
       }
     } catch (error) {

@@ -1,19 +1,14 @@
 import { fieldWgsl } from './field.wgsl.mjs';
 import { maskWgsl } from './mask.wgsl.mjs';
-import { BLOCK, CASTER } from './moon-casters.mjs';
 import { schemaWgsl } from './schema.mjs';
 import { overEach } from './stage.mjs';
 
 export const BLOCK_COLUMNS = 256;
 
-const kinds = Object.entries(CASTER).map(([name, kind]) => `const CASTER_${name}: u32 = ${kind}u;`).join('\n');
-
 export const moonWgsl = /* wgsl */ `
 ${schemaWgsl}
 ${fieldWgsl}
 ${maskWgsl}
-${kinds}
-const BLOCK: u32 = ${BLOCK}u;
 const HIT: f32 = 0.005;
 const LEAST_STEP: f32 = 0.005;
 const MOST_STEPS: u32 = 96u;
