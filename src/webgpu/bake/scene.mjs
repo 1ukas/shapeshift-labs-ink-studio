@@ -388,6 +388,8 @@ export function writeTablePlaces(words, { offsets, pathCount, paletteCount, mask
   ], 40);
 }
 
+const placeOf = ({ origin, cell, dims }) => ({ origin, cell, dims });
+
 export function prepareScene(shapes, wasm) {
   const { ir, prims } = shapes;
   const near = buildSearchGrid(wasm, ir.layers, prims, NEAR_REACH, NEAR_CELL);
@@ -406,8 +408,7 @@ export function prepareScene(shapes, wasm) {
     sources: faceSources(ir, prims),
     sourceWords: SOURCE_WORDS,
     samples,
-    boxes: prims.map(prim => prim.world),
-    grids: { near, sky },
+    grids: { near: placeOf(near), sky: placeOf(sky) },
     light: ir.light.slice(),
     hasSun: ir.settings[11] === 1
   };

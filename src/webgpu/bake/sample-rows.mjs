@@ -1,6 +1,6 @@
 import { SCHEMA } from './schema.mjs';
 
-const { opcodes: OP, primFlags: FLAG } = SCHEMA;
+const { opcodes: OP } = SCHEMA;
 const TURN = Math.fround(2 * Math.PI);
 const ROW_SPACING = Math.fround(0.87);
 const EDGE_FLOATS = 8;
@@ -10,6 +10,7 @@ const STRAIGHT_JOINT = 0.95;
 const SMALLEST_ACROSS = 1e-4;
 
 export const ROW_WORDS = 12;
+export const SPAN_WORDS = 3;
 export const ROW = {
   BALL: 0, SPHERE: 1, BOX: 2, RING: 3, TORUS: 4, TUBE_RING: 5, EDGE: 6, CAP: 7, VAULT: 8, ARC: 9, GROUND: 10, FACE: 11
 };
@@ -156,11 +157,13 @@ const ROWS_OF = {
 };
 
 // The samples of a shape in runs that a shader can count through, in the order in which Rust takes them.
+// Each shape has a span of rows with its number of samples, and the box it lies in.
 export function sampleRows(order, prims, extras, derived) {
   const words = [];
   const floats = [];
-  const spans = [];
-  for (const root of order) {
+  const spans = new Uint32Array(order.length * SPAN_WORDS);
+  const boxes = new Float64Array(order.length * 6);
+  order.forEach((root, span) => {
     const prim = prims[root];
     const res = prim.bump[0] > 0 ? single(prim.res * single(0.8)) : prim.res;
     const first = words.length / ROW_WORDS;
@@ -178,10 +181,11 @@ export function sampleRows(order, prims, extras, derived) {
       };
       ROWS_OF[prims[shape].op](prims[shape], res, add, { extras, derived });
     }
-    spans.push({ root, first, end: words.length / ROW_WORDS, samples, isWhole: (prim.flags & FLAG.WHOLE) !== 0 });
-  }
+    spans.set([first, words.length / ROW_WORDS, samples], span * SPAN_WORDS);
+    boxes.set(prim.world, span * 6);
+  });
   const rows = Uint32Array.from(words);
   const places = new Float32Array(rows.buffer);
   floats.forEach((at, row) => places.set(at, row * ROW_WORDS + 8));
-  return { rows, spans };
+  return { rows, spans, boxes };
 }
