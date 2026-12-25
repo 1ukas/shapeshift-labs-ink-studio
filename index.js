@@ -49,13 +49,18 @@ const prebuiltNode = path.join(__dirname, 'dist', 'ink-studio.node.cjs');
 const playbackSource = path.join(__dirname, 'src', 'scene-replay.js');
 const playbackExports = 'mountSceneReplay, sampleReplayFrame, validateSceneReplay';
 const workerKit = new Set(['k0-math.js', 'k0-ownership.js', 'k1-stage.js', 'k3-shapes.js', 'k7-particles.js']);
-// What the game and its editor run on. The renderers do without the rest of the kit.
-const gameKit = new Set([...bakeKit, ...workerKit, 'pu0-world-data.js', 'pu1-world-query.js', 'pu67-spatial-audio.js']);
 const soundKit = new Set([
   'k0-math.js', 'p00-procedural.js', 'p04-take-timecode.js', 'p05-musical-timing.js', 'p06g-music-instruments.js', 'p06h-focus-track.js',
   'pap-graph-types.js', 'par-audio-clock.js', 'par-audio-mixer-design.js', 'par-audio-mixer-processors.js', 'par-audio-mixer-sampling.js',
   'par-audio-mixer-time.js', 'par-audio-mixer.js', 'par-audio-pcm-reader.js', 'par-audio-sample-kit-mix.js', 'par-audio-signal.js',
   'par-audio-sound-controls.js', 'par-audio-sound-recipe.js'
+]);
+// What the game and its editor run on: baking, sounds and their place in the level. The renderers do without the rest of the kit.
+const gameKit = new Set([
+  ...bakeKit, ...workerKit, ...soundKit,
+  'pu0-world-data.js', 'pu1-world-query.js', 'pu16-world-committed-events.js', 'pu186-world-timed-events.js',
+  'pu66a-room-response.js', 'pu66b-directional-audio.js', 'pu66c-audio-propagation.js', 'pu66d-stick-slip.js', 'pu67-contact-audio.js',
+  'pu67-early-reflections.js', 'pu67-sound-processing.js', 'pu67-sound-selection.js', 'pu67-spatial-audio.js', 'pu68-sound-events.js'
 ]);
 const filesWithKit = kit =>
   files().filter(file =>
