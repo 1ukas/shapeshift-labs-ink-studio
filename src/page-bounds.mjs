@@ -179,20 +179,6 @@ function pageBounds(bounds, pages, row, chunks) {
   pages[p + 6] = half + pad;
 }
 
-export function mergePageBounds(pages, page, source, from, isFirst) {
-  const p = page * PAGE_FIELDS, q = from * PAGE_FIELDS;
-  if (isFirst) {
-    for (let k = 0; k < PAGE_FIELDS; k++) pages[p + k] = source[q + k];
-    return;
-  }
-  for (let k = 0; k < PAGE_FIELDS; k++) {
-    const isLow = k < 3 || (k >= PAGE_BOX && k < PAGE_BOX + 3);
-    if (k !== PAGE_KINDS) pages[p + k] = isLow ? Math.min(pages[p + k], source[q + k]) : Math.max(pages[p + k], source[q + k]);
-  }
-  const [a, b] = [pages[p + PAGE_KINDS], source[q + PAGE_KINDS]];
-  pages[p + PAGE_KINDS] = ((a | b) & 3) | (a & b & 4);
-}
-
 export function acceptsPage(accept, pages, p, reach, margin, row) {
   const box = p + PAGE_BOX, sigma = p + PAGE_SIGMA;
   const ex = reach * pages[sigma] + margin, ey = reach * pages[sigma + 1] + margin, ez = reach * pages[sigma + 2] + margin;
