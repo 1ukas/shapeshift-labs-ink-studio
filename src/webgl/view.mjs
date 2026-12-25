@@ -403,6 +403,37 @@ function fillInstanceTable({ instanceSource, instanceRef }, instances, count) {
 const emptyOrder = new Int32Array(0);
 const emptyInstances = [];
 
+const kindsByData = new WeakMap();
+
+// A prototype's splats never change, so they are told apart once and not on every frame.
+function splatKinds({ data, count, materialPixelStyles: styles }, coverageStride, softMode) {
+  const known = kindsByData.get(data);
+  if (known?.coverageStride === coverageStride && known.softMode === softMode) return known;
+  const { packed, stride } = splatSource(data);
+  const live = [], opaque = [], soft = [];
+  for (let m = 0, o = 0; m < count; m++, o += stride) {
+    const alpha = packed ? decodeAlpha(data[o + 6], data[o + 7]) : data[o + 3];
+    if (alpha <= 0) continue;
+    const blend = packed ? (data[o + 7] & 255) < 255 : needsAlphaBlend(data[o + 11]);
+    const isSoft = alpha < 1 || blend || styles && isSoftStyle(styles, m, coverageStride, softMode);
+    live.push(m);
+    (isSoft ? soft : opaque).push(m);
+  }
+  const kinds = { coverageStride, softMode, live: Int32Array.from(live), opaque: Int32Array.from(opaque), soft: Int32Array.from(soft) };
+  kindsByData.set(data, kinds);
+  return kinds;
+}
+
+// Its own function because the engine never fully optimizes a loop inside the large sort.
+function appendInstance(order, count, splats, base, ref) {
+  const { length } = splats;
+  for (let k = 0, j = count * 2; k < length; k++, j += 2) {
+    order[j] = base + splats[k];
+    order[j + 1] = ref;
+  }
+  return count + length;
+}
+
 function instancedSplats(instances) {
   let total = 0;
   if (instances) for (let r = 0; r < instances.length; r++) total += instances[r].asset.count;
@@ -817,37 +848,30 @@ export function createDepthSorter() {
         }
       }
       for (const row of instances ?? emptyInstances) {
-        const src = row.asset.data, n = row.asset.count, ref = row.index + 1, base = count + row.start;
-        const rowOpaque = row.authored.opacity >= 1, rowStyles = row.asset.materialPixelStyles, isFront = Boolean(row.authored.front);
-        const rowSource = splatSource(src);
-        const srcPacked = rowSource.packed;
-        const srcStride = rowSource.stride;
-        const srcF32 = rowSource.f32;
-        for (let m = 0, o = 0; m < n; m++, o += srcStride, nextInstance++) {
-          const alpha = srcPacked ? decodeAlpha(src[o + 6], src[o + 7]) : src[o + 3];
-          if (alpha <= 0) continue;
-          const blend = srcPacked ? (src[o + 7] & 255) < 255 : needsAlphaBlend(src[o + 11]);
-          if (!rowOpaque || alpha < 1 || blend || rowStyles && isSoftStyle(rowStyles, m, coverageStride, softMode)) {
-            depth[nextInstance] = placedDepth(row, o, project, srcF32);
-            instanceSource[nextInstance - count] = base + m;
-            instanceRef[nextInstance - count] = ref;
-            if (isFront) {
-              if (dynamicCache.frontTrans.length <= frontTransCount) {
-                const next = new Int32Array(Math.max(64, frontTransCount * 2));
-                next.set(dynamicCache.frontTrans);
-                dynamicCache.frontTrans = next;
-              }
-              dynamicCache.frontTrans[frontTransCount++] = nextInstance;
-            } else if (gpuCull) {
-              const dynamicVisible = grownCopy(buffers, 'dynamicVisible', Int32Array, instNonFrontTransCount + 1);
-              dynamicVisible[instNonFrontTransCount++] = nextInstance;
-            } else transVisible[transCount++] = nextInstance;
-          } else {
-            const j = opaqueCount++ * 2;
-            order[j] = base + m;
-            order[j + 1] = ref;
-          }
+        const ref = row.index + 1, base = count + row.start, isFront = Boolean(row.authored.front);
+        const { live, opaque, soft } = splatKinds(row.asset, coverageStride, softMode);
+        const isOpaqueRow = row.authored.opacity >= 1;
+        const rowSource = splatSource(row.asset.data);
+        const blended = isOpaqueRow ? soft : live, solid = isOpaqueRow ? opaque : emptyOrder;
+        for (let k = 0; k < blended.length; k++) {
+          const m = blended[k], at = nextInstance + m;
+          depth[at] = placedDepth(row, m * rowSource.stride, project, rowSource.f32);
+          instanceSource[at - count] = base + m;
+          instanceRef[at - count] = ref;
+          if (isFront) {
+            if (dynamicCache.frontTrans.length <= frontTransCount) {
+              const next = new Int32Array(Math.max(64, frontTransCount * 2));
+              next.set(dynamicCache.frontTrans);
+              dynamicCache.frontTrans = next;
+            }
+            dynamicCache.frontTrans[frontTransCount++] = at;
+          } else if (gpuCull) {
+            const dynamicVisible = grownCopy(buffers, 'dynamicVisible', Int32Array, instNonFrontTransCount + 1);
+            dynamicVisible[instNonFrontTransCount++] = at;
+          } else transVisible[transCount++] = at;
         }
+        opaqueCount = appendInstance(order, opaqueCount, solid, base, ref);
+        nextInstance += row.asset.count;
       }
       const dynFrontRows = gpuCull && livePages ? Math.ceil(frontEnd / TEXTURE_ROW) : 0;
       let transKept;
