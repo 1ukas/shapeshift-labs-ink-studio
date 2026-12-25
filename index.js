@@ -49,6 +49,8 @@ const prebuiltNode = path.join(__dirname, 'dist', 'ink-studio.node.cjs');
 const playbackSource = path.join(__dirname, 'src', 'scene-replay.js');
 const playbackExports = 'mountSceneReplay, sampleReplayFrame, validateSceneReplay';
 const workerKit = new Set(['k0-math.js', 'k0-ownership.js', 'k1-stage.js', 'k3-shapes.js', 'k7-particles.js']);
+// What the game and its editor run on. The renderers do without the rest of the kit.
+const gameKit = new Set([...bakeKit, ...workerKit, 'pu0-world-data.js', 'pu1-world-query.js', 'pu67-spatial-audio.js']);
 const soundKit = new Set([
   'k0-math.js', 'p00-procedural.js', 'p04-take-timecode.js', 'p05-musical-timing.js', 'p06g-music-instruments.js', 'p06h-focus-track.js',
   'pap-graph-types.js', 'par-audio-clock.js', 'par-audio-mixer-design.js', 'par-audio-mixer-processors.js', 'par-audio-mixer-sampling.js',
@@ -76,11 +78,11 @@ function bundle({ format = 'script', profile = 'development' } = {}) {
     if (format === 'commonjs') return sources + '\nmodule.exports = { ' + workerExports + ' };\n';
     return sources;
   }
-  if (profile === 'sound') {
-    if (format !== 'script') throw Error('The sound profile is a script for workers');
-    return filesWithKit(soundKit).map(read).join('\n');
+  if (profile === 'sound' || profile === 'game') {
+    if (format !== 'script') throw Error(`The ${profile} profile is a script`);
+    return filesWithKit(profile === 'game' ? gameKit : soundKit).map(read).join('\n');
   }
-  if (profile !== 'development' && profile !== 'bake') throw Error('Ink bundle profile must be development, bake, worker, sound or playback');
+  if (profile !== 'development' && profile !== 'bake') throw Error('Ink bundle profile must be development, bake, worker, game, sound or playback');
   const inputs = files();
   const sources = (profile === 'bake' ? inputs.filter(file => !['story-document.js', 'story-analysis.js', 'story-inventory.js'].includes(path.basename(file)) &&
     (path.dirname(file) !== KIT_DIR || bakeKit.has(path.basename(file)))) : inputs)
