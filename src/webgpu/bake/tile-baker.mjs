@@ -2,7 +2,7 @@ import { splatRecordWGSL, splatRecordWriterWGSL } from '../../splat-record-wgsl.
 import { COUNTERS, LISTS, countersWgsl } from './counters.mjs';
 import { fieldWgsl } from './field.wgsl.mjs';
 import { createLevelTiles, levelMemory } from './level-tiles.mjs';
-import { ROW_WORDS } from './sample-rows.mjs';
+import { ROW_WORDS, SPAN_WORDS } from './sample-rows.mjs';
 import { BATCH, HASH_SLOTS, samplesWgsl } from './samples.wgsl.mjs';
 import { PARAM_BYTES, writeTablePlaces } from './scene.mjs';
 import { SCHEMA, schemaWgsl } from './schema.mjs';
@@ -14,6 +14,7 @@ const ROUNDS_PER_SUBMIT = 32;
 const MOST_SUBMITS = 16;
 const HALO = 1;
 const SAMPLES_PER_DAB = 0.85;
+const UPLOAD_WORDS = 1 << 20;
 
 const TILE_KERNELS = {
   advance: [0, 11],
@@ -68,34 +69,42 @@ function writeParams(scene, bounds, capacity, { sampleCount, rowCount }) {
   return words;
 }
 
-function spansWithin({ samples: { spans }, boxes }, bounds) {
-  const reaches = box => [0, 1, 2].every(i => box[i] <= bounds[i + 3] + HALO && box[i + 3] >= bounds[i] - HALO);
-  return spans.filter(({ root }) => reaches(boxes[root]));
-}
-
 // About how many samples lie inside the bounds, as if every shape spread them evenly through its box in the level.
-function samplesWithin({ samples: { spans }, boxes }, bounds, level) {
-  const overlap = (box, i) => Math.max(0, Math.min(box[i + 3], bounds[i + 3]) - Math.max(box[i], bounds[i]));
-  const extent = (box, i) => Math.max(1e-6, Math.min(box[i + 3], level[i + 3]) - Math.max(box[i], level[i]));
-  return spans.reduce((sum, { root, samples }) =>
-    sum + samples * [0, 1, 2].reduce((share, i) => share * overlap(boxes[root], i) / extent(boxes[root], i), 1), 0);
+function samplesWithin({ samples: { spans, boxes } }, bounds, level) {
+  let sum = 0;
+  for (let span = 0; span * SPAN_WORDS < spans.length; span++) {
+    let inside = spans[span * SPAN_WORDS + 2];
+    for (let i = 0; i < 3; i++) {
+      const [low, high] = [boxes[span * 6 + i], boxes[span * 6 + i + 3]];
+      const overlap = Math.max(0, Math.min(high, bounds[i + 3]) - Math.max(low, bounds[i]));
+      inside *= overlap / Math.max(1e-6, Math.min(high, level[i + 3]) - Math.max(low, level[i]));
+    }
+    sum += inside;
+  }
+  return sum;
 }
 
 // The rows of the shapes that reach into the bounds, numbered through so that a sample's number is its place in Rust's order.
-function rowsWithin(scene, bounds) {
-  const { rows } = scene.samples;
-  const near = spansWithin(scene, bounds);
-  const words = new Uint32Array(near.reduce((sum, { first, end }) => sum + end - first, 0) * ROW_WORDS);
+function rowsWithin({ samples: { rows, spans, boxes } }, bounds) {
+  const near = [];
+  let rowCount = 0;
+  for (let span = 0; span * SPAN_WORDS < spans.length; span++) {
+    if (![0, 1, 2].every(i => boxes[span * 6 + i] <= bounds[i + 3] + HALO && boxes[span * 6 + i + 3] >= bounds[i] - HALO)) continue;
+    const [first, end] = spans.subarray(span * SPAN_WORDS);
+    near.push([first, end]);
+    rowCount += end - first;
+  }
+  const words = new Uint32Array(rowCount * ROW_WORDS);
   let at = 0;
   let sampleCount = 0;
-  for (const { first, end } of near) {
+  for (const [first, end] of near) {
     words.set(rows.subarray(first * ROW_WORDS, end * ROW_WORDS), at);
     for (const last = at + (end - first) * ROW_WORDS; at < last; at += ROW_WORDS) {
       words[at + 3] = sampleCount;
       sampleCount += words[at + 7];
     }
   }
-  return { words, sampleCount, rowCount: at / ROW_WORDS };
+  return { words, sampleCount, rowCount };
 }
 
 class NoRoomError extends Error {}
@@ -146,16 +155,32 @@ export async function createTileBaker(device, capacity = DEFAULT_CAPACITY) {
     return buffer;
   }
 
+  async function uploadInSteps(buffer, words, pause) {
+    for (let first = 0; first < words.length; first += UPLOAD_WORDS) {
+      await pause();
+      device.queue.writeBuffer(buffer, first * 4, words, first, Math.min(UPLOAD_WORDS, words.length - first));
+    }
+  }
+
   // Takes what `prepareScene` made of a level. `opacities` lists an opacity from 0 to 255 for every owner.
-  function load(scene, { opacities = null } = {}) {
+  // `pause` runs before each step of the upload, and the load is given up when it throws.
+  async function load(scene, { opacities = null, pause = () => {} } = {}) {
     const fade = opacities && upload('owner opacities', opacities);
-    const buffers = [upload('shapes', scene.prims), upload('world', scene.world), upload('face sources', scene.sources)];
-    const [prims, world, sources] = buffers;
+    const world = allocate('world', scene.world.byteLength, STORAGE | COPY_DST);
+    const [prims, sources] = [upload('shapes', scene.prims), upload('face sources', scene.sources)];
+    const buffers = [prims, world, sources, fade];
+    const release = () => buffers.forEach(buffer => buffer?.destroy());
+    try {
+      await uploadInSteps(world, scene.world, pause);
+    } catch (error) {
+      release();
+      throw error;
+    }
     const { faces, patches, next, samples, sights, touching, mixed } = forTiles;
     const tileGroups = [[patches, next], [next, patches]].map(lists => tileStage.bind(
       [params, prims, world, faces, ...lists, samples, sights, touching, mixed, tiles, counters, sources, splats, owners]
     ));
-    return { ...scene, buffers: { prims, world }, opacities: fade, tileGroups, dispose: () => [...buffers, fade].forEach(buffer => buffer?.destroy()) };
+    return { ...scene, buffers: { prims, world }, opacities: fade, tileGroups, dispose: release };
   }
 
   async function submit(label, timestampWrites, encodePass, encodeBefore, encodeAfter) {
